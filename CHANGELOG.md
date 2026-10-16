@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Native OpenGL ES 3.2 / GL rendering (`WGPU_BACKEND=gl`), preserving the PS2's screen-space colour and fog interpolation, with a Linux dev container and backend validation workflow.
+
 ## v0.3.4-alpha
 
 Fixes from playing v0.3.3.

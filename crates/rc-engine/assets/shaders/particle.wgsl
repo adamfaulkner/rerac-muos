@@ -55,7 +55,11 @@ struct ParticleVertexOutput {
     @location(0) uv: vec2<f32>,
     // Vertex RGBA bytes (0..255, 0x80 = 1.0): one value on a sprite (PRIM 0x54, flat), Gouraud on the lines and
     // ribbons (screen-linear like the GS).
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
     @location(2) @interpolate(flat) tag: u32,
 }
 
@@ -117,11 +121,20 @@ fn vertex(v: ParticleVertex) -> ParticleVertexOutput {
     out.uv = st;
     out.color = vec4<f32>(f32(c & 0xffu), f32((c >> 8u) & 0xffu), f32((c >> 16u) & 0xffu), f32(c >> 24u));
     out.tag = s.c.y;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+#endif
     return out;
 }
 
 @fragment
-fn fragment(in: ParticleVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: ParticleVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+#endif
     let layer = i32(in.tag & 0xffffu);
     let additive = ((in.tag >> 16u) & 1u) != 0u;
     var t = textureSample(tex, tex_sampler, in.uv, layer);

@@ -107,7 +107,11 @@ struct ShrubVertex {
 struct ShrubVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
     @location(2) @interpolate(flat) fog: f32,
     // Camera depth in integer units, perspective-correct (= n / Q per pixel).
     @location(3) depth: f32,
@@ -167,6 +171,10 @@ fn vertex(v: ShrubVertex) -> ShrubVertexOutput {
     let origin_depth = -position_world_to_view((*inst).origin.xyz).z;
     let fv = min(max(origin_depth * 1024.0 * fog.params.x + fog.params.y, fog.params.z), fog.params.w);
     out.fog = trunc(fv) / 255.0;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+#endif
     return out;
 }
 
@@ -177,7 +185,12 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: ShrubVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: ShrubVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+#endif
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
     let t = sample_world(in.uv, log2(in.depth / params.misc.z) + in.k, params.misc.y, duv);
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));

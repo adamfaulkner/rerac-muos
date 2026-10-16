@@ -69,8 +69,16 @@ struct MetalVertex {
 struct MetalVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) st: vec2<f32>,
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
 }
 
 fn s16(x: i32) -> i32 { return (x << 16u) >> 16u; }
@@ -119,6 +127,11 @@ fn vertex(v: MetalVertex) -> MetalVertexOutput {
     let depth = -position_world_to_view(world).z * 1024.0;
     let fg = max(min(depth * fog.params.x + fog.params.y, fog.params.w), fog.params.z);
     out.fog = trunc(fg) / 255.0;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
@@ -129,7 +142,13 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: MetalVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: MetalVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let t = textureSample(tex, tex_sampler, in.st);
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));
     if (fog.color.w > 0.5) {

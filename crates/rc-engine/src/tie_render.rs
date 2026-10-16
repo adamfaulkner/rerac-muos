@@ -166,6 +166,7 @@ impl Material for TieMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize(descriptor);
         descriptor.vertex.buffers = vec![layout.0.get_layout(&[

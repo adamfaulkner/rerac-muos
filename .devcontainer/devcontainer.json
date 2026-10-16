@@ -1,0 +1,28 @@
+{
+  "name": "ReRAC (Fedora, Mesa, Rust)",
+  "build": { "dockerfile": "Dockerfile", "context": "." },
+  "remoteUser": "dev",
+  "workspaceFolder": "/workspace/rerac",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/rerac,type=bind",
+  "runArgs": [
+    "--userns=keep-id",
+    "--group-add=keep-groups",
+    "--device=/dev/dri",
+    "--security-opt=label=disable"
+  ],
+  "mounts": [
+    "source=rerac-cargo,target=/home/dev/.cargo,type=volume",
+    "source=${localEnv:HOME}/.local/share/rerac/games/rac1/data,target=/game-data,type=bind,readonly",
+    "source=/tmp/.X11-unix,target=/tmp/.X11-unix,type=bind,readonly"
+  ],
+  "containerEnv": {
+    "DISPLAY": "${localEnv:DISPLAY}",
+    "RC_DATA_DIR": "/game-data",
+    "RC_SETTINGS_FILE": "0",
+    "RC_SAVE_DIR": "0",
+    "RC_CACHE": "0"
+  },
+  "customizations": {
+    "vscode": { "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"] }
+  }
+}

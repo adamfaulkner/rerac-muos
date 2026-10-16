@@ -283,6 +283,7 @@ impl Material for ParticleMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         if let Some(ds) = descriptor.depth_stencil.as_mut() { ds.depth_write_enabled = Some(key.bind_group_data.z_write); }
         crate::display_blend::specialize(descriptor);
@@ -358,8 +359,10 @@ fn setup(
         if (t.width, t.height) == (w, h) { rgba.extend_from_slice(&t.rgba) } else { rgba.extend(std::iter::repeat_n(0u8, (w * h * 4) as usize)) }
     }
     for a in rgba.iter_mut().skip(3).step_by(4) { *a = if *a == 0xff { 0x80 } else { *a / 2 }; }
+    let layers = crate::render_compat::array_texture_layers(tex.textures.len() as u32);
+    rgba.resize(layers as usize * (w * h * 4) as usize, 0);
     let mut img = Image::new_uninit(
-        Extent3d { width: w, height: h, depth_or_array_layers: tex.textures.len() as u32 },
+        Extent3d { width: w, height: h, depth_or_array_layers: layers },
         TextureDimension::D2,
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,

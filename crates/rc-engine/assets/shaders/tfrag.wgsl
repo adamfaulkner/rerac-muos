@@ -175,9 +175,17 @@ struct TfragVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     // Gouraud RGBA / 128, screen-space linear like the GS.
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
     // GS F / 255, screen-space linear like the GS.
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
     // Camera depth in raw units, perspective-correct (= n / Q per pixel).
     @location(3) depth: f32,
     // Debug tint: 0 none, 1 LOD 1, 2 LOD 2, 3 clipping path.
@@ -266,6 +274,11 @@ fn vertex(v: TfragVertex) -> TfragVertexOutput {
     out.fog = trunc(f) / 255.0;
     out.k = f32(bitcast<i32>(v.tref.y << 2u) >> 20u) / 16.0;
     out.tint = select(0u, select(list, 3u, m == 2u), lod.misc.y > 0.5);
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
@@ -276,7 +289,13 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: TfragVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: TfragVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
     // GS mip level: round(log2(z / n) + K), clamped to 0..MXL (or the texture option's level: sample_world).
     let t = sample_world(in.uv, log2(in.depth / lod.misc.z) + in.k, lod.tex.y, duv);

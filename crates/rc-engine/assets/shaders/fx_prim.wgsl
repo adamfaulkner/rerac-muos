@@ -33,8 +33,16 @@ struct FxVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     // RGBA bytes / 128 and GS F / 255, screen-space linear like the GS.
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
 }
 
 @vertex
@@ -46,11 +54,22 @@ fn vertex(v: FxVertex) -> FxVertexOutput {
     let depth = -position_world_to_view(v.position).z * 1024.0;
     let f = max(min(depth * fog.params.x + fog.params.y, fog.params.w), fog.params.z);
     out.fog = trunc(f) / 255.0;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
 @fragment
-fn fragment(in: FxVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: FxVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let t = textureSample(tex, tex_sampler, in.uv);
     let ct = round(t * 255.0);
     // MODULATE on the bytes: floor(Ct·Cv / 128) (colour clamped to 255), A likewise.

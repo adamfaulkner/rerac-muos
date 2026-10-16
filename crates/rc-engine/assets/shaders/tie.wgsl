@@ -104,7 +104,11 @@ struct TieVertex {
 struct TieVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
     @location(2) @interpolate(flat) fog: f32,
     // Camera depth in raw units, perspective-correct (= n / Q per pixel).
     @location(3) depth: f32,
@@ -209,6 +213,10 @@ fn vertex(v: TieVertex) -> TieVertexOutput {
     out.fog = f32(lod.x >> 8u) / 255.0;
     out.k = f32(bitcast<i32>(v.info) >> 20u) / 16.0;
     out.tint = select(0u, vlod, params.misc.z > 0.5);
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+#endif
     return out;
 }
 
@@ -219,7 +227,12 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: TieVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: TieVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+#endif
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
     let t = sample_world(in.uv, log2(in.depth / params.misc.x) + in.k, params.misc.y, duv);
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));

@@ -70,8 +70,16 @@ struct BillboardVertex {
 struct BillboardVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
     // Camera depth in integer units, perspective-correct (= n / Q per pixel).
     @location(3) depth: f32,
 }
@@ -138,6 +146,11 @@ fn vertex(v: BillboardVertex) -> BillboardVertexOutput {
     let depth = -position_world_to_view(world).z * 1024.0;
     out.depth = depth;
     out.fog = trunc(min(max(depth * fog.params.x + fog.params.y, fog.params.z), fog.params.w)) / 255.0;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
@@ -148,7 +161,13 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: BillboardVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: BillboardVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
     let t = sample_world(in.uv, log2(in.depth / params.misc.w) + params.misc.z, params.misc.y, duv);
     let a_s = min(floor(round(t.a * 255.0) * round(in.color.a * 128.0) / 128.0), 255.0);

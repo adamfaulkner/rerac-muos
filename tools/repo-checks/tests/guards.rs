@@ -87,7 +87,7 @@ fn personal_patterns_match_segments_only() {
     assert!(test_only_hits("o::HOME, std::env::temp_dir()").is_empty());
 }
 
-/// Rule: the top level holds only crates tools docs extracted work target dist, dotfiles, and the Cargo /
+/// Rule: the top level holds only crates tools docs vendor extracted work target dist, dotfiles, and the Cargo /
 /// README / CHANGELOG / LICENSE files.
 #[test]
 fn top_level_holds_only_the_agreed_folders() {

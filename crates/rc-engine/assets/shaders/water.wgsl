@@ -55,8 +55,16 @@ struct WaterVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     // Gouraud RGB bytes / 128 and GS F / 255, screen-space linear like the GS.
+#ifdef RERAC_GLES
+    @location(1) color: vec3<f32>,
+#else
     @location(1) @interpolate(linear) color: vec3<f32>,
+#endif
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
 }
 
 fn wobble(f: FrameRecord, g: u32) -> vec2<f32> {
@@ -105,6 +113,11 @@ fn vertex(v: WaterVertex) -> WaterVertexOutput {
         // All vertices of the sub-block on one point outside the clip volume: no fragments.
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
@@ -115,7 +128,13 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: WaterVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: WaterVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let t = textureSample(tex, tex_sampler, in.uv);
     // MODULATE on the display bytes: floor(Ct·Cv / 128), clamped to 255.
     let ct = round(t.rgb * 255.0);

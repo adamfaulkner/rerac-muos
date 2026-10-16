@@ -5,6 +5,7 @@
 // applied the way the GS blends it: ALPHA_1 0x44 on the frame buffer's 8-bit display values,
 // `Cd + ((0 − Cd)·As >> 7)`. The source is read back to its display byte (re-encoded when its view is sRGB),
 // blended in integers and written through a UNORM view of the snapshot, so the stored byte is exact.
+// GL (DST_SRGB) decodes those bytes before the sRGB attachment's encoding, avoiding view reinterpretation.
 // `copy`: passes a texture through unchanged (the window's frame, rendered offscreen on that frame, back to
 // the swap chain).
 
@@ -28,7 +29,15 @@ fn darken(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 #endif
     let cd = vec3<i32>(round(clamp(e, vec3(0.0), vec3(1.0)) * 255.0));
     let d = cd + ((-cd * #{DARKEN}) >> vec3<u32>(7u));
-    return vec4<f32>(vec3<f32>(d) / 255.0, s.a);
+    let encoded = vec3<f32>(d) / 255.0;
+#ifdef DST_SRGB
+    // GL cannot reinterpret an sRGB texture as UNORM. Decode the exact GS
+    // display byte here so framebuffer sRGB encoding stores it unchanged.
+    let decoded_color = select(pow((encoded + 0.055) / 1.055, vec3(2.4)), encoded / 12.92, encoded <= vec3(0.04045));
+    return vec4<f32>(decoded_color, s.a);
+#else
+    return vec4<f32>(encoded, s.a);
+#endif
 }
 
 @fragment

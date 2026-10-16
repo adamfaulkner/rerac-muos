@@ -1,0 +1,452 @@
+--- a/vendor/naga/src/back/glsl/conv.rs
++++ b/vendor/naga/src/back/glsl/conv.rs
+@@ -96,7 +96,7 @@
+         Bi::PrimitiveIndex => "uint(gl_PrimitiveID)",
+         Bi::Barycentric { perspective: true } => "gl_BaryCoordEXT",
+         Bi::Barycentric { perspective: false } => "gl_BaryCoordNoPerspEXT",
+-        Bi::SampleIndex => "gl_SampleID",
++        Bi::SampleIndex => "uint(gl_SampleID)",
+         Bi::SampleMask => {
+             if options.output {
+                 "gl_SampleMask"
+--- a/vendor/wgpu-hal/src/gles/adapter.rs
++++ b/vendor/wgpu-hal/src/gles/adapter.rs
+@@ -851,6 +851,15 @@
+             super::Workarounds::EMULATE_BUFFER_MAP,
+             cfg!(any(webgl, Emscripten)),
+         );
++        #[cfg(not(any(windows, webgl, Emscripten)))]
++        workarounds.set(
++            super::Workarounds::CPU_WRITE_STAGING,
++            context.is_owned() && es_ver.is_some()
++                && std::env::var("WGPU_GLES_CPU_STAGING").map_or(true, |v| v.trim() != "0"),
++        );
++        if workarounds.contains(super::Workarounds::CPU_WRITE_STAGING) {
++            log::info!("GLES upload staging: CPU memory for pure MAP_WRITE | COPY_SRC buffers");
++        }
+ 
+         let r = renderer.to_lowercase();
+         // Check for Mesa sRGB clear bug. See
+@@ -1265,12 +1274,17 @@
+                 formats.push(wgt::TextureFormat::Rgba16Float)
+             }
+ 
++            #[cfg(any(windows, webgl))]
++            let supports_immediate = cfg!(windows);
++            #[cfg(not(any(windows, webgl)))]
++            let supports_immediate = surface.supports_immediate();
++
+             Some(crate::SurfaceCapabilities {
+                 formats,
+-                present_modes: if cfg!(windows) {
++                present_modes: if supports_immediate {
+                     vec![wgt::PresentMode::Fifo, wgt::PresentMode::Immediate]
+                 } else {
+-                    vec![wgt::PresentMode::Fifo] //TODO
++                    vec![wgt::PresentMode::Fifo]
+                 },
+                 composite_alpha_modes: vec![wgt::CompositeAlphaMode::Opaque], //TODO
+                 maximum_frame_latency: 2..=2, //TODO, unused currently
+--- a/vendor/wgpu-hal/src/gles/conv.rs
++++ b/vendor/wgpu-hal/src/gles/conv.rs
+@@ -423,7 +423,7 @@
+ 
+ pub(super) fn is_layered_target(target: u32) -> bool {
+     match target {
+-        glow::TEXTURE_2D | glow::TEXTURE_CUBE_MAP => false,
++        glow::TEXTURE_2D | glow::TEXTURE_2D_MULTISAMPLE | glow::TEXTURE_CUBE_MAP => false,
+         glow::TEXTURE_2D_ARRAY | glow::TEXTURE_CUBE_MAP_ARRAY | glow::TEXTURE_3D => true,
+         _ => unreachable!(),
+     }
+--- a/vendor/wgpu-hal/src/gles/device.rs
++++ b/vendor/wgpu-hal/src/gles/device.rs
+@@ -551,7 +551,10 @@
+                 .private_caps
+                 .contains(PrivateCapabilities::BUFFER_ALLOCATION);
+ 
+-        if emulate_map && desc.usage.intersects(wgt::BufferUses::MAP_WRITE) {
++        let cpu_write_staging = self.shared.workarounds.contains(super::Workarounds::CPU_WRITE_STAGING)
++            && desc.usage == (wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC);
++        if cpu_write_staging || (emulate_map && desc.usage.intersects(wgt::BufferUses::MAP_WRITE)) {
++            self.counters.buffers.add(1);
+             return Ok(super::Buffer {
+                 raw: None,
+                 target,
+@@ -603,11 +606,17 @@
+                     map_flags |= glow::MAP_COHERENT_BIT;
+                 }
+             }
+-            // TODO: may also be required for other calls involving `buffer_sub_data_u8_slice` (e.g. copy buffer to buffer and clear buffer)
+-            if desc.usage.intersects(wgt::BufferUses::QUERY_RESOLVE) {
+-                map_flags |= glow::DYNAMIC_STORAGE_BIT;
+-            }
+-            unsafe { gl.buffer_storage(target, raw_size, None, map_flags) };
++            // DYNAMIC_STORAGE_BIT permits sub-updates of immutable storage, but
++            // is not a legal MapBufferRange access flag. Keep it out of the
++            // buffer's map_flags, including for MAP_READ | COPY_DST readback.
++            let mut storage_flags = map_flags;
++            if desc.usage.intersects(wgt::BufferUses::QUERY_RESOLVE)
++                || (self.shared.workarounds.contains(super::Workarounds::CPU_WRITE_STAGING)
++                    && desc.usage.contains(wgt::BufferUses::COPY_DST))
++            {
++                storage_flags |= glow::DYNAMIC_STORAGE_BIT;
++            }
++            unsafe { gl.buffer_storage(target, raw_size, None, storage_flags) };
+         } else {
+             assert!(!is_coherent);
+             let usage = if is_host_visible {
+@@ -815,7 +824,7 @@
+                     wgt::TextureSampleType::Float { filterable: false }
+                     | wgt::TextureSampleType::Uint
+                     | wgt::TextureSampleType::Sint,
+-                ) => {
++                ) if desc.sample_count == 1 => {
+                     // reset default filtering mode
+                     unsafe {
+                         gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)
+@@ -1303,7 +1312,7 @@
+                     let sampler = desc.samplers[entry.resource_index as usize];
+                     super::RawBinding::Sampler(sampler.raw)
+                 }
+-                wgt::BindingType::Texture { view_dimension, .. } => {
++                wgt::BindingType::Texture { view_dimension, multisampled, .. } => {
+                     let view = desc.textures[entry.resource_index as usize].view;
+                     if view.array_layers.start != 0 {
+                         log::error!("Unable to create a sampled texture binding for non-zero array layer.\n{}",
+@@ -1311,7 +1320,7 @@
+                     }
+                     let (raw, target) = view.inner.as_native();
+ 
+-                    super::Texture::log_failing_target_heuristics(view_dimension, target);
++                    super::Texture::log_failing_target_heuristics(view_dimension, target, multisampled);
+ 
+                     super::RawBinding::Texture {
+                         raw,
+--- a/vendor/wgpu-hal/src/gles/egl.rs
++++ b/vendor/wgpu-hal/src/gles/egl.rs
+@@ -1,6 +1,11 @@
+ use alloc::{string::String, sync::Arc, vec::Vec};
+-use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
++use core::{
++    ffi, mem::ManuallyDrop, ptr,
++    sync::atomic::{AtomicBool, Ordering},
++    time::Duration,
++};
+ use std::sync::LazyLock;
++use std::time::Instant;
+ 
+ use glow::HasContext;
+ use hashbrown::HashMap;
+@@ -1082,6 +1087,36 @@
+     format_desc: super::TextureFormatDesc,
+     #[allow(unused)]
+     sample_type: wgt::TextureSampleType,
++    swap_interval: i32,
++    swap_interval_applied: AtomicBool,
++    timings: Option<Mutex<PresentTimings>>,
++}
++
++#[derive(Debug)]
++struct PresentTimings {
++    start: Instant,
++    count: u32,
++    swap_time: Duration,
++}
++
++impl PresentTimings {
++    fn new() -> Self {
++        Self { start: Instant::now(), count: 0, swap_time: Duration::ZERO }
++    }
++
++    fn record(&mut self, swap_time: Duration) {
++        self.count += 1;
++        self.swap_time += swap_time;
++        let elapsed = self.start.elapsed();
++        if elapsed >= Duration::from_secs(5) {
++            log::info!(
++                "GLES completed presents: {:.1}/s; {} in {:.3}s; mean eglSwapBuffers {:.3}ms",
++                self.count as f64 / elapsed.as_secs_f64(), self.count,
++                elapsed.as_secs_f64(), self.swap_time.as_secs_f64() * 1000.0 / self.count as f64,
++            );
++            *self = Self::new();
++        }
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -1122,6 +1157,25 @@
+                 log::error!("make_current(surface) failed: {e}");
+                 crate::SurfaceError::Lost
+             })?;
++
++        // ReRAC patch: EGL defaults to interval 1 independently of wgpu's
++        // present mode. The interval belongs to the current draw surface;
++        // apply it after make_current, once for each (re)configuration, including
++        // when a previously immediate surface is changed back to FIFO.
++        if !sc.swap_interval_applied.load(Ordering::Relaxed) {
++            self.egl
++                .instance
++                .swap_interval(self.egl.display, sc.swap_interval)
++                .map_err(|e| {
++                    log::error!("swap_interval({}) failed: {e}", sc.swap_interval);
++                    if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
++                        log::error!("make_current(null) after swap interval failure: {e}");
++                    }
++                    crate::SurfaceError::Lost
++                })?;
++            sc.swap_interval_applied.store(true, Ordering::Relaxed);
++            log::info!("EGL surface swap interval: {}", sc.swap_interval);
++        }
+ 
+         unsafe { gl.disable(glow::SCISSOR_TEST) };
+         unsafe { gl.color_mask(true, true, true, true) };
+@@ -1159,14 +1213,18 @@
+ 
+         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+ 
++        let swap_start = sc.timings.as_ref().map(|_| Instant::now());
+         self.egl
+             .instance
+             .swap_buffers(self.egl.display, sc.surface)
+             .map_err(|e| {
+                 log::error!("swap_buffers failed: {e}");
++                if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
++                    log::error!("make_current(null) after swap failure: {e}");
++                }
+                 crate::SurfaceError::Lost
+-                // TODO: should we unset the current context here?
+             })?;
++        let swap_elapsed = swap_start.map(|start| start.elapsed());
+         self.egl
+             .instance
+             .make_current(self.egl.display, None, None, None)
+@@ -1174,6 +1232,9 @@
+                 log::error!("make_current(null) failed: {e}");
+                 crate::SurfaceError::Lost
+             })?;
++        if let (Some(timings), Some(elapsed)) = (&sc.timings, swap_elapsed) {
++            timings.lock().record(elapsed);
++        }
+ 
+         Ok(())
+     }
+@@ -1201,6 +1262,22 @@
+             SrgbFrameBufferKind::None => false,
+             _ => true,
+         }
++    }
++
++    pub(super) fn supports_immediate(&self) -> bool {
++        // EGL silently clamps eglSwapInterval to the config's supported range.
++        // Advertising Immediate just because the call succeeds is insufficient.
++        let min = self.egl.instance.get_config_attrib(
++            self.egl.display,
++            self.config,
++            khronos_egl::MIN_SWAP_INTERVAL,
++        );
++        let max = self.egl.instance.get_config_attrib(
++            self.egl.display,
++            self.config,
++            khronos_egl::MAX_SWAP_INTERVAL,
++        );
++        matches!((min, max), (Ok(0), Ok(max)) if max >= 1)
+     }
+ }
+ 
+@@ -1291,23 +1368,10 @@
+                     }
+                 };
+ 
+-                let mut attributes = vec![
+-                    khronos_egl::RENDER_BUFFER,
+-                    // We don't want any of the buffering done by the driver, because we
+-                    // manage a swapchain on our side.
+-                    // Some drivers just fail on surface creation seeing `EGL_SINGLE_BUFFER`.
+-                    if cfg!(any(
+-                        target_os = "android",
+-                        target_os = "macos",
+-                        target_env = "ohos"
+-                    )) || cfg!(windows)
+-                        || self.wsi.kind == WindowKind::AngleX11
+-                    {
+-                        khronos_egl::BACK_BUFFER
+-                    } else {
+-                        khronos_egl::SINGLE_BUFFER
+-                    },
+-                ];
++                // The rendered image is blitted from our internal renderbuffer
++                // before swapping. EGL_SINGLE_BUFFER makes eglSwapBuffers a
++                // no-op by specification, so request real back-buffer swaps.
++                let mut attributes = vec![khronos_egl::RENDER_BUFFER, khronos_egl::BACK_BUFFER];
+                 if config.format.is_srgb() {
+                     match self.srgb_kind {
+                         SrgbFrameBufferKind::None => {}
+@@ -1364,6 +1428,30 @@
+                 }
+             }
+         };
++
++        let render_buffer = self.egl.instance.query_surface(
++            self.egl.display, surface, khronos_egl::RENDER_BUFFER,
++        );
++        let min_interval = self.egl.instance.get_config_attrib(
++            self.egl.display, self.config, khronos_egl::MIN_SWAP_INTERVAL,
++        );
++        let max_interval = self.egl.instance.get_config_attrib(
++            self.egl.display, self.config, khronos_egl::MAX_SWAP_INTERVAL,
++        );
++        log::info!(
++            "EGL surface: present mode {:?}, render buffer {:?} (BACK_BUFFER={}), swap interval range {:?}..{:?}",
++            config.present_mode, render_buffer, khronos_egl::BACK_BUFFER, min_interval, max_interval,
++        );
++        if render_buffer != Ok(khronos_egl::BACK_BUFFER) {
++            log::error!("EGL window surface is not back buffered; cannot honor swap-based presentation");
++            let _ = self.egl.instance.destroy_surface(self.egl.display, surface);
++            if let Some(window) = wl_window {
++                wayland_sys::ffi_dispatch!(
++                    wayland_sys::egl::wayland_egl_handle(), wl_egl_window_destroy, window,
++                );
++            }
++            return Err(crate::SurfaceError::Other("EGL window surface must be back buffered"));
++        }
+ 
+         let format_desc = device.shared.describe_texture_format(config.format);
+         let gl = &device.shared.context.lock();
+@@ -1406,6 +1494,13 @@
+             format: config.format,
+             format_desc,
+             sample_type: wgt::TextureSampleType::Float { filterable: false },
++            swap_interval: match config.present_mode {
++                wgt::PresentMode::Immediate => 0,
++                _ => 1,
++            },
++            swap_interval_applied: AtomicBool::new(false),
++            timings: std::env::var_os("WGPU_GLES_TIMINGS")
++                .map(|_| Mutex::new(PresentTimings::new())),
+         });
+ 
+         Ok(())
+--- a/vendor/wgpu-hal/src/gles/mod.rs
++++ b/vendor/wgpu-hal/src/gles/mod.rs
+@@ -250,6 +250,9 @@
+         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
+         /// Buffer map must emulated because it is not supported natively
+         const EMULATE_BUFFER_MAP = 1 << 1;
++        /// Use CPU memory for pure write staging, avoiding EGL context migration
++        /// and driver allocations/maps for each queue upload.
++        const CPU_WRITE_STAGING = 1 << 2;
+     }
+ }
+ 
+@@ -449,6 +452,11 @@
+ 
+     /// Returns the `target`, whether the image is 3d and whether the image is a cubemap.
+     fn get_info_from_desc(desc: &TextureDescriptor) -> u32 {
++        // Sampled multisample textures use their own target, rather than the
++        // ordinary 2D target used by single-sample textures and cube heuristics.
++        if desc.sample_count > 1 {
++            return glow::TEXTURE_2D_MULTISAMPLE;
++        }
+         match desc.dimension {
+             // WebGL (1 and 2) as well as some GLES versions do not have 1D textures, so we are
+             // doing `TEXTURE_2D` instead
+@@ -467,9 +475,14 @@
+     }
+ 
+     /// More information can be found in issues #1614 and #1574
+-    fn log_failing_target_heuristics(view_dimension: wgt::TextureViewDimension, target: u32) {
++    fn log_failing_target_heuristics(
++        view_dimension: wgt::TextureViewDimension,
++        target: u32,
++        multisampled: bool,
++    ) {
+         let expected_target = match view_dimension {
+             wgt::TextureViewDimension::D1 => glow::TEXTURE_2D,
++            wgt::TextureViewDimension::D2 if multisampled => glow::TEXTURE_2D_MULTISAMPLE,
+             wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
+             wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
+             wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
+--- a/vendor/wgpu-hal/src/gles/queue.rs
++++ b/vendor/wgpu-hal/src/gles/queue.rs
+@@ -36,7 +36,7 @@
+     ];
+ 
+     match target {
+-        glow::TEXTURE_2D => target,
++        glow::TEXTURE_2D | glow::TEXTURE_2D_MULTISAMPLE => target,
+         glow::TEXTURE_CUBE_MAP => CUBEMAP_FACES[array_layer as usize],
+         _ => unreachable!(),
+     }
+@@ -157,7 +157,7 @@
+                 } else {
+                     unsafe {
+                         assert_eq!(view.mip_levels.len(), 1);
+-                        if sample_count != 1 {
++                        if sample_count != 1 && target != glow::TEXTURE_2D_MULTISAMPLE {
+                             gl.framebuffer_texture_2d_multisample(
+                                 fbo_target,
+                                 attachment,
+@@ -1569,34 +1569,37 @@
+                 unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
+                 unsafe { gl.bind_texture(target, Some(texture)) };
+ 
+-                unsafe {
+-                    gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32)
+-                };
+-                unsafe {
+-                    gl.tex_parameter_i32(
+-                        target,
+-                        glow::TEXTURE_MAX_LEVEL,
+-                        (mip_levels.end - 1) as i32,
+-                    )
+-                };
+-
+-                let version = gl.version();
+-                let is_min_es_3_1 = version.is_embedded && (version.major, version.minor) >= (3, 1);
+-                let is_min_4_3 = !version.is_embedded && (version.major, version.minor) >= (4, 3);
+-                if is_min_es_3_1 || is_min_4_3 {
+-                    let mode = match aspects {
+-                        crate::FormatAspects::DEPTH => Some(glow::DEPTH_COMPONENT),
+-                        crate::FormatAspects::STENCIL => Some(glow::STENCIL_INDEX),
+-                        _ => None,
++                // Multisample textures have no mip/filter parameters.
++                if target != glow::TEXTURE_2D_MULTISAMPLE {
++                    unsafe {
++                        gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32)
+                     };
+-                    if let Some(mode) = mode {
+-                        unsafe {
+-                            gl.tex_parameter_i32(
+-                                target,
+-                                glow::DEPTH_STENCIL_TEXTURE_MODE,
+-                                mode as _,
+-                            )
++                    unsafe {
++                        gl.tex_parameter_i32(
++                            target,
++                            glow::TEXTURE_MAX_LEVEL,
++                            (mip_levels.end - 1) as i32,
++                        )
++                    };
++
++                    let version = gl.version();
++                    let is_min_es_3_1 = version.is_embedded && (version.major, version.minor) >= (3, 1);
++                    let is_min_4_3 = !version.is_embedded && (version.major, version.minor) >= (4, 3);
++                    if is_min_es_3_1 || is_min_4_3 {
++                        let mode = match aspects {
++                            crate::FormatAspects::DEPTH => Some(glow::DEPTH_COMPONENT),
++                            crate::FormatAspects::STENCIL => Some(glow::STENCIL_INDEX),
++                            _ => None,
+                         };
++                        if let Some(mode) = mode {
++                            unsafe {
++                                gl.tex_parameter_i32(
++                                    target,
++                                    glow::DEPTH_STENCIL_TEXTURE_MODE,
++                                    mode as _,
++                                )
++                            };
++                        }
+                     }
+                 }
+             }

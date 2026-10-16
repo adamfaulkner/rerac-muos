@@ -37,8 +37,8 @@ works today.
 
 ## Building from source
 
-You need Rust, installed through [rustup](https://rustup.rs), and an image (`.iso`) of your own disc. macOS on Apple
-Silicon is the only platform tested so far. Run every command from the repository root.
+You need Rust, installed through [rustup](https://rustup.rs), and an image (`.iso`) of your own disc. Development has
+been tested on macOS with Apple Silicon and Linux with Mesa on a Radeon 760M. Run every command from the repository root.
 
 First, extract the game data from your disc into `extracted/`. This builds `rerac-extract`, checks that your disc is
 supported, and verifies every extracted file:
@@ -64,6 +64,8 @@ cargo xtask test-full       # the full suite
 More detail is in [`docs/workflows/`](docs/workflows/), for example
 [`game-data.md`](docs/workflows/game-data.md) for the extractor and
 [`dev-switches.md`](docs/workflows/dev-switches.md) for debugging options.
+For Linux development with container-only build dependencies and native GLES 3.2,
+see [`render-backends.md`](docs/workflows/render-backends.md).
 
 ## Repository layout
 
@@ -72,6 +74,7 @@ More detail is in [`docs/workflows/`](docs/workflows/), for example
 | `crates/` | The game itself: file formats, game logic, the engine (`rerac`) and the extractor (`rerac-extract`) |
 | `tools/` | Development tools that never ship, including `cargo xtask` |
 | `docs/` | [Developer documentation](docs/): format specs, plans and workflows |
+| `vendor/` | Exact upstream dependency sources with [focused GLES fixes](vendor/README.md) and retained licenses |
 
 ## Related
 
@@ -81,3 +84,4 @@ More detail is in [`docs/workflows/`](docs/workflows/), for example
 ## License
 
 ReRAC is released under the ISC license. See [LICENSE](LICENSE).
+Vendored dependencies retain their own license grants; see [`vendor/README.md`](vendor/README.md).

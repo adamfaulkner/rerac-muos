@@ -33,6 +33,7 @@ module that reads it: `grep -rn '"RC_' crates/` lists them all.
 | `RC_DATA_DIR` | Game data folder when `--data-dir` is not given (see "Command line") |
 | `RC_EXTRACTED` | Development data tree (default `<repo>/extracted`); the engine's fallback when neither `--data-dir` nor `RC_DATA_DIR` is set, and the tests' root |
 | `RC_CACHE` | `0`: do not use or write the engine cache `<data>/cache/v1` (decompress in memory, once per process) |
+| `WGPU_BACKEND` | `gl`: native OpenGL ES 3.2 / GL; `vulkan`: Vulkan; unset: normal automatic selection. GL requires at least eight storage buffers per shader stage ([backend and container guide](render-backends.md)) |
 | `RC_PERF_LOG` | `1`: print one line per game-data lump request (engine cache, memory or decompressed; MiB, ms) |
 | `RC_AUDIO` | `0`: no audio (the level's sound bank and music are not loaded); the `cargo xtask test-*` commands set it |
 | `RC_LEVEL` | Start straight in this level (skips the front end unless `RC_FRONTEND=1`). Without it the game boots into the front end; the level loaded behind it is Novalis (1) |
@@ -48,10 +49,13 @@ module that reads it: `grep -rn '"RC_' crates/` lists them all.
 | `RC_DUMP_DIR` | Folder for `RC_DUMP_FRAMES` |
 | `RC_DUMP_REALTIME` | `1`: `RC_DUMP_FRAMES` in real-time mode (wall-clock ticks as in play, not frame-exact; dev only) |
 | `RC_DUMP_TICKS` | `n,m,…`: in frame-exact mode, update k runs the k-th entry's game ticks, cycled (`1,0` = a 120 Hz display, `2` = 30 Hz; dev only, for real-time pacing repros) |
-| `RC_NOVSYNC` | `1`: present without vsync, so `fps:` measures headroom |
+| `RC_NOVSYNC` | `1`: request presentation without vsync and disable the 60 fps limiter; EGL GL exposes Immediate when the actual config supports interval zero (see [render backends](render-backends.md)) |
 | `RC_FRAME_CAP` | `0`: no 60 fps limiter (`crate::frame_pace`; also off with `RC_NOVSYNC=1`); ticks then follow the wall clock. `1`: the limiter in frame-exact runs too (`RC_DUMP_FRAMES` / `RC_SCREENSHOT_FRAME` otherwise render as fast as they can) |
 | `RC_THREADS` | `n`: Bevy's task pools share n threads (fewer idle workers waking: ~25% less CPU at 3 on a Mac); default and `0`: Bevy's default by core count (3 was the default in v0.3.1 and showed a black window on a Windows PC on Vulkan) |
 | `RC_RENDER_DIAG` | `1`: Bevy's per-pass render timings (CPU only on Metal) every 5 s, and the number of views rendered |
+| `RC_GL_SINGLE_THREAD` | GL defaults to serial render schedules for its single context; `0` restores parallel render scheduling for comparison. Gameplay stays parallel. |
+| `WGPU_GLES_CPU_STAGING` | Native EGL ES defaults to CPU memory for pure write staging; `0` restores mapped GL staging for comparison. |
+| `WGPU_GLES_TIMINGS` | Set to report successful EGL presents/s and mean CPU time inside `eglSwapBuffers` every 5 s; these do not measure physical refreshes or asynchronous GPU completion. |
 | `RC_DRAW_STATS` | `1`: every 300 frames, per material type the mesh entities, the visible ones and their distinct materials / meshes, and the active cameras (`crate::draw_stats`) |
 | `RC_MOBY_DUMP_AT` | `<tick>`: print the **F9** moby dump once at that gameplay tick (headless runs); `RC_MOBY_DUMP_RADIUS` = its distance from the hero (default 12) |
 | `RC_RESPAWN_PROBE_AT` | `<tick>`: print the respawn state once at that gameplay tick, as **F10** does in dev builds (the format of `work/scratch/respawn_probe.py`, which reads the same tables from a running PCSX2 over PINE: compare the two line by line) |

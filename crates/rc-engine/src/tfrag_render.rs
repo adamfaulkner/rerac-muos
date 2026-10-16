@@ -115,6 +115,7 @@ impl Material for TfragMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize(descriptor);
         // Own position (bounds only) and the (vertex-info, tfrag | list) reference; everything else is in storage.

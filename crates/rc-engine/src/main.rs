@@ -102,10 +102,12 @@ mod aa_blit;
 mod afterimage_render;
 mod thruster_render;
 mod world_lights;
+mod render_compat;
 
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::RenderPlugin;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -148,7 +150,9 @@ fn main() -> anyhow::Result<()> {
 
     let mut app = App::new();
     app.add_plugins(
-        DefaultPlugins
+        DefaultPlugins.build()
+            .add_before::<RenderPlugin>(render_compat::NativeRenderPlugin)
+            .disable::<RenderPlugin>()
             .set(WindowPlugin {
                 // 4:3, as the TV showed the 512x416 GS draw buffer (crate::display; docs/plan/render_pipeline.md).
                 primary_window: Some(Window { title: "ReRAC".into(), resolution: (1024u32, 768u32).into(), ..default() }),
@@ -168,6 +172,7 @@ fn main() -> anyhow::Result<()> {
     )
     // The game frame every camera renders into and its presentation in the window (before anything spawns a camera,
     // and before the capture, which captures the frame).
+    .add_plugins(render_compat::RenderCompatPlugin)
     .add_plugins(display::DisplayPlugin)
     // Frame-exact ticks / capture and the deterministic phase order, before anything spawns a camera.
     .add_plugins(determinism::DeterminismPlugin)
