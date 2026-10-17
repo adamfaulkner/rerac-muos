@@ -1,5 +1,11 @@
 # Orchestration handbook
 
+> **Historical context:** this handbook records the 2026-09 methods and snapshot.
+> Read current [AGENTS.md](../../AGENTS.md) and the
+> [Linux/Codex handoff](../workflows/codex-handoff.md) before operating this checkout.
+> Current user/session instructions supersede the historical model, tool,
+> commit and environment rules below. Its fidelity/design history is retained.
+
 How this project has been run since 2026-09-26, written so another model (Opus 5.5) can take over the orchestrator role without loss. The orchestrator does no engineering itself: it writes briefs, dispatches Opus 5.5 subagents, relays their reports to the user, and keeps the dependency graph moving.
 
 ## 1. The standing rules (from the user)

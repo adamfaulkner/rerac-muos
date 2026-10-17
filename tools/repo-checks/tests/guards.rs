@@ -88,7 +88,7 @@ fn personal_patterns_match_segments_only() {
 }
 
 /// Rule: the top level holds only crates tools docs vendor extracted work target dist, dotfiles, and the Cargo /
-/// README / CHANGELOG / LICENSE files.
+/// README / AGENTS / CHANGELOG / LICENSE files.
 #[test]
 fn top_level_holds_only_the_agreed_folders() {
     let root = repo_root();
@@ -104,11 +104,11 @@ fn top_level_holds_only_the_agreed_folders() {
 }
 
 /// Rule 4: tests run only through `cargo xtask test-*` (docs/workflows/testing.md §1). No Cargo alias runs tests, and
-/// no doc, README or source comment recommends the retired alias or (in a workflow doc) a by-hand `cargo test`.
+/// no doc, README, AGENTS or source comment recommends the retired alias or (in a workflow doc) a by-hand `cargo test`.
 #[test]
 fn tests_run_only_through_xtask() {
     let root = repo_root();
-    let mut files: Vec<std::path::PathBuf> = ["README.md", ".cargo/config.toml", ".config/nextest.toml"].iter().map(|f| root.join(f)).collect();
+    let mut files: Vec<std::path::PathBuf> = ["README.md", "AGENTS.md", ".cargo/config.toml", ".config/nextest.toml"].iter().map(|f| root.join(f)).collect();
     for d in ["crates", "tools", "docs"] { files.extend(files_under(&root.join(d))); }
     let (mut hits, mut scanned) = (Vec::new(), 0);
     for f in &files {
@@ -133,9 +133,10 @@ fn stale_test_command_matcher() {
     assert!(stale_test_command_hits("docs/workflows/testing.md", &format!("the old `{alias}` alias was removed")).is_empty());
     let ws = format!("cargo test --{}", "workspace");
     assert_eq!(stale_test_command_hits("README.md", &format!("Run `{ws}`.")).len(), 1);
+    assert_eq!(stale_test_command_hits("AGENTS.md", &format!("Run `{ws}`.")).len(), 1);
     assert!(stale_test_command_hits("README.md", &format!("plain `{ws}` rebuilds Bevy")).is_empty());
     assert!(stale_test_command_hits("docs/plan/particles.md", &format!("`{ws}` green")).is_empty(), "plan records are history");
     assert_eq!(stale_test_command_hits(".cargo/config.toml", &format!("t{} = \"test --workspace\"", "a")).len(), 1);
     assert!(stale_test_command_hits(".cargo/config.toml", "check-all = \"check --workspace --all-targets\"").is_empty());
-    assert!(is_workflow_doc("tools/trace/README.md") && !is_workflow_doc("docs/plan/particles.md"));
+    assert!(is_workflow_doc("AGENTS.md") && is_workflow_doc("tools/trace/README.md") && !is_workflow_doc("docs/plan/particles.md"));
 }

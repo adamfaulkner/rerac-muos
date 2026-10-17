@@ -35,6 +35,30 @@ ReRAC is in early, active development and is not yet playable from start to fini
 more of the game comes to life with each update. See the [status page](https://re-rac.github.io/status/) for what
 works today.
 
+## Codex and this Linux workspace
+
+Start future coding tasks with [AGENTS.md](AGENTS.md) and the
+[current handoff](docs/workflows/codex-handoff.md). This checkout uses rootless
+Podman dev containers for all builds and dependency installation; host packages
+are not needed. The [backend/container guide](docs/workflows/render-backends.md)
+documents initial setup, controllers, persistent cards and isolated testing.
+
+With the image and extracted data ready, normal play starts from the **host**,
+at this checkout's root:
+
+```sh
+MESA_GL_VERSION_OVERRIDE=3.2 .devcontainer/play.sh gl
+```
+
+Tests follow [testing.md](docs/workflows/testing.md), with fixture-enabled
+container commands in the guide. Dependency patch provenance and licenses are
+in [vendor/README.md](vendor/README.md). Run the generic Cargo examples below
+inside `rerac-dev` for this workspace; its image already provides Rust.
+The existing `/game-data` mount contains extracted files only. Extraction needs
+an additional read-only ISO mount at an explicit container path, such as
+`/disc/game.iso`; pass that container path to `--iso`. When reusing `/game-data`
+for fixture tests, first set `export RC_EXTRACTED=/game-data` inside the container.
+
 ## Building from source
 
 You need Rust, installed through [rustup](https://rustup.rs), and an image (`.iso`) of your own disc. Development has

@@ -149,6 +149,14 @@ retains the isolated no-card behavior. The development `run.sh` and automated
 rendering checks continue to default to no card; the persistent default belongs
 to the normal play workflow.
 
+An independent ES 3.2 UI check used a separate validation card: New Game created
+the card files and saved slot 0, then a new process displayed that occupied slot
+and loaded it into Veldin with zero card errors. The resulting 59,912-byte save
+passed all 21 section CRC checks. The user's play card was not used for this
+check; captures, traces and file validation are recorded in
+`work/memory-card-validation/RESULTS.md`. The launcher's timezone context was
+also checked against the host's PDT date, separately from this earlier UTC card.
+
 ### Standalone builds
 
 For a standalone development binary (optimized game code and dependencies, no
@@ -183,14 +191,18 @@ development or performance run, `run.sh` can build and run the release profile:
 podman exec -e RC_NOVSYNC=1 rerac-dev .devcontainer/run.sh gl --release
 ```
 
-For a standalone release copy with matching assets:
+For a standalone release copy with matching assets, create a fresh candidate
+directory. Keep existing frozen references such as `work/build/gles32-release/`
+and their manifests intact; the example generates a unique destination:
 
 ```sh
 podman exec rerac-dev cargo build --release --locked -p rc-engine
-mkdir -p work/build/gles32-release/assets
-cp target/release/rerac work/build/gles32-release/
-cp -R crates/rc-engine/assets/. work/build/gles32-release/assets/
-podman exec -e WGPU_BACKEND=gl -e RC_NOVSYNC=1 rerac-dev work/build/gles32-release/rerac
+mkdir -p work/build
+candidate_dir=$(mktemp -d work/build/gles32-release-candidate.XXXXXX)
+mkdir "$candidate_dir/assets"
+cp target/release/rerac "$candidate_dir/"
+cp -R crates/rc-engine/assets/. "$candidate_dir/assets/"
+podman exec -e WGPU_BACKEND=gl -e RC_NOVSYNC=1 rerac-dev "$candidate_dir/rerac"
 ```
 
 ## GL presentation and uploads
@@ -277,7 +289,8 @@ Run checks inside the container:
 
 ```sh
 podman exec rerac-dev cargo check-all
-podman exec rerac-dev cargo xtask test-quick rc-engine
+podman exec -e RC_EXTRACTED=/game-data -e RC_SETTINGS_FILE=0 -e RC_SAVE_DIR=0 -e RC_CACHE=0 \
+  rerac-dev cargo xtask test-quick rc-engine
 ```
 
 The engine's compatibility tests compose the real varying declarations and

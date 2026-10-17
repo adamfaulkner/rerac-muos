@@ -4,7 +4,7 @@
 //! 1. No product crate (`crates/*/Cargo.toml`) depends on anything under `tools/`.
 //! 2. No test and no product file names personal material or dev output ([`PERSONAL_PATTERNS`]; test files also
 //!    [`TEST_ONLY_PATTERNS`]). No allow-list: tests never rely on the user's personal files (docs/workflows/testing.md §10).
-//! 3. The top level holds only the agreed folders ([`TOP_LEVEL_DIRS`]), dotfiles and the Cargo / README / CHANGELOG / LICENSE files.
+//! 3. The top level holds only the agreed folders ([`TOP_LEVEL_DIRS`]), dotfiles and the Cargo / README / AGENTS / CHANGELOG / LICENSE files.
 //! 4. Tests run only through `cargo xtask test-*` (docs/workflows/testing.md §1): no Cargo alias runs tests, and no doc
 //!    or source comment recommends the retired alias or a by-hand `cargo test` ([`stale_test_command_hits`]).
 
@@ -17,8 +17,8 @@ pub fn repo_root() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("
 // vendor/ holds exact upstream dependency sources with focused compatibility
 // patches and their own licenses; it is not another home for product code.
 pub const TOP_LEVEL_DIRS: &[&str] = &["crates", "tools", "docs", "vendor", "extracted", "work", "target", "dist"];
-/// Allowed top-level files (besides dotfiles).
-pub const TOP_LEVEL_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE"];
+/// Allowed top-level files (besides dotfiles); AGENTS.md is the coding-agent entrypoint.
+pub const TOP_LEVEL_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "README.md", "AGENTS.md", "CHANGELOG.md", "LICENSE"];
 
 /// Text no product or test file may contain: savestates, the personal folder, dev output, recordings, the personal
 /// env var. `work/`, `/traces/` and `.mov` count only as a path segment / extension ([`personal_hits`]).
@@ -124,10 +124,10 @@ pub const BY_HAND_TEST_COMMANDS: &[&str] = &["cargo test --workspace", "cargo te
 /// Words that mark a line as explaining why not (or naming the xtask fallback's flags), not recommending.
 pub const EXPLAINING_WORDS: &[&str] = &["plain", "never", "Never", "by-hand", "rc-engine/dev"];
 
-/// The workflow docs: where commands are recommended (README.md, docs/workflows/, the orchestration handbook, the tool
+/// The workflow docs: where commands are recommended (README.md, AGENTS.md, docs/workflows/, the orchestration handbook, the tool
 /// READMEs). Plan docs elsewhere keep their historical records.
 pub fn is_workflow_doc(rel: &str) -> bool {
-    rel == "README.md" || rel.starts_with("docs/workflows/") || rel == "docs/plan/orchestration.md" || (rel.starts_with("tools/") && rel.ends_with("/README.md"))
+    rel == "README.md" || rel == "AGENTS.md" || rel.starts_with("docs/workflows/") || rel == "docs/plan/orchestration.md" || (rel.starts_with("tools/") && rel.ends_with("/README.md"))
 }
 
 /// Stale test commands on one line of `rel` (rule 4): the retired alias anywhere (a line about the alias itself, naming
