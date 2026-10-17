@@ -62,10 +62,10 @@ cookie also need their Xauthority file mounted read-only and `XAUTHORITY` set to
 its container path. The `devcontainer.json` provides the same GPU, data and X11
 mounts for a compatible Dev Containers client.
 
-The default boot starts with the memory-card check. Since these development
-runs use `RC_SAVE_DIR=0`, the game displays its no-card warning; press Enter or
-Space to continue through the publisher logos to the title. This preserves the
-game's normal startup flow while keeping personal saves untouched.
+The default boot starts with the memory-card check. These isolated development
+runs use `RC_SAVE_DIR=0`, so the game displays its no-card warning; press Enter
+or Space to continue through the publisher logos to the title. For normal play
+with a persistent card, use the play launcher below.
 
 Switch backend with `.devcontainer/run.sh vulkan` or `.devcontainer/run.sh auto`.
 The helper runs Cargo inside the container, uses the matching source shaders,
@@ -81,8 +81,13 @@ on the host from the repository root:
 
 ```sh
 .devcontainer/start-play.sh --list-controllers
-.devcontainer/start-play.sh
-podman exec -it -e RC_NOVSYNC=1 rerac-play .devcontainer/run.sh gl --release
+.devcontainer/play.sh gl
+```
+
+For actual GLES on the validated Mesa setup:
+
+```sh
+MESA_GL_VERSION_OVERRIDE=3.2 .devcontainer/play.sh gl
 ```
 
 The host helper discovers evdev nodes whose udev properties identify them as
@@ -93,15 +98,16 @@ mouse event nodes are not passed through; their normal window input remains
 available. The game maps the controller's South button to Cross, East to Circle,
 and Start to the pause/menu button.
 
-`rerac-play` starts idle and stays available for subsequent `podman exec` launches.
-The helper leaves `rerac-dev` and any running games untouched. Podman fixes device
-access when creating the container: if the controller node list changes, close
+`play.sh` starts or reuses the separate `rerac-play` container and runs the
+release build. `start-play.sh` alone prepares an idle container and prints the
+normal play launch command. Both leave `rerac-dev` and any running games untouched.
+Podman fixes device access when creating the container: if the controller node list changes, close
 the play container's game, explicitly stop/remove only `rerac-play`, then run
 the helper again. It reports a changed list and never replaces a container
 automatically. `RERAC_PLAY_CONTAINER` chooses another play-container name;
 `RERAC_GAME_DATA` overrides the host data folder and `RERAC_DEV_IMAGE` the image.
-Settings, saves and caches remain isolated with their existing zero-valued
-switches. The standard Dev Containers configuration does not dynamically add
+Settings and caches remain isolated with their existing zero-valued switches.
+The standard Dev Containers configuration does not dynamically add
 controller nodes; use this host helper for controller play.
 
 On the initial Fedora setup, the helper-selected 8BitDo SF30 Pro in USB XInput
@@ -109,6 +115,41 @@ mode was detected inside `rerac-play` as `Microsoft X-Box 360 pad`. Both gilrs
 and Bevy logged a connected gamepad while the renderer used actual ES 3.2.
 This verifies discovery and device access; it does not replace checking the
 physical controls during play.
+
+### Persistent play memory card
+
+The normal play launcher enables a separate memory card at host
+`work/play/memcard`, exposed through the workspace bind as
+`/workspace/rerac/work/play/memcard`. Its save files survive game exits and
+container restarts. The folder is ignored by Git and is independent of the
+launcher-installed game's native memory card. Use the game's New Game, Save
+Game and Load Game menus; on an empty card, accept its prompt to create the
+Ratchet & Clank save data and choose a slot.
+
+The launcher supplies this path on every `podman exec`, so it also works with
+an existing `rerac-play` container originally created with `RC_SAVE_DIR=0`.
+It also forwards the host's explicit `TZ`, or derives the host timezone from
+its `/etc/localtime` zoneinfo symlink, so new save timestamps use local time.
+An already running game keeps its current card selection; use the play launcher
+for the next session. To enable the card with the direct command:
+
+```sh
+podman exec -it -e RC_SAVE_DIR=/workspace/rerac/work/play/memcard \
+  -e MESA_GL_VERSION_OVERRIDE=3.2 -e RC_NOVSYNC=1 \
+  rerac-play .devcontainer/run.sh gl --release
+```
+
+For direct `podman exec` launches, also supply `-e TZ=<your IANA timezone>` when
+the container's timezone differs from the host. `play.sh` handles this for the
+normal launch command above.
+
+An explicitly supplied `RC_SAVE_DIR` overrides the play default; `0` or an empty
+value still means no card. For example, `RC_SAVE_DIR=0 .devcontainer/play.sh gl`
+retains the isolated no-card behavior. The development `run.sh` and automated
+rendering checks continue to default to no card; the persistent default belongs
+to the normal play workflow.
+
+### Standalone builds
 
 For a standalone development binary (optimized game code and dependencies, no
 dynamic Bevy library), build without the `dev` feature and keep its shaders together:
@@ -135,7 +176,8 @@ the dev-container helper is the supported local run path for this setup.
 Use a release build for performance measurements and normal play. The opt-level
 3 development build above still retains development assertions and overflow
 checks; the `dev` feature also dynamically links Bevy for quicker iteration.
-The same helper can build and run the release profile:
+Normal play uses `play.sh` above with its persistent card. For an isolated
+development or performance run, `run.sh` can build and run the release profile:
 
 ```sh
 podman exec -e RC_NOVSYNC=1 rerac-dev .devcontainer/run.sh gl --release

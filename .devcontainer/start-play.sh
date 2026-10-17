@@ -13,6 +13,8 @@ RERAC_PLAY_CONTAINER  container name (default: rerac-play)
 RERAC_DEV_IMAGE       image (default: localhost/rerac-dev:latest)
 RERAC_GAME_DATA       host extracted data folder
                      (default: ~/.local/share/rerac/games/rac1/data)
+RC_SAVE_DIR           container memory-card folder (default:
+                     /workspace/rerac/work/play/memcard); 0 disables it
 EOF
 }
 
@@ -62,6 +64,7 @@ rerac_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 container=${RERAC_PLAY_CONTAINER:-rerac-play}
 image=${RERAC_DEV_IMAGE:-localhost/rerac-dev:latest}
 data=${RERAC_GAME_DATA:-$HOME/.local/share/rerac/games/rac1/data}
+play_save_dir=${RC_SAVE_DIR-/workspace/rerac/work/play/memcard}
 if [ "$container" = rerac-dev ]; then
   echo 'Use a separate play container name; rerac-dev is left untouched.' >&2
   exit 2
@@ -95,7 +98,7 @@ else
     -v "$data:/game-data:ro" -v /tmp/.X11-unix:/tmp/.X11-unix:ro
     -v /run/udev/data:/run/udev/data:ro
     -e "DISPLAY=$DISPLAY" -e RC_DATA_DIR=/game-data
-    -e RC_SETTINGS_FILE=0 -e RC_SAVE_DIR=0 -e RC_CACHE=0
+    -e RC_SETTINGS_FILE=0 -e "RC_SAVE_DIR=$play_save_dir" -e RC_CACHE=0
     --workdir /workspace/rerac)
   for node in "${controller_nodes[@]}"; do args+=(--device "$node:$node:rw"); done
   if [ -n "${XAUTHORITY:-}" ] && [ -r "$XAUTHORITY" ]; then
@@ -104,4 +107,4 @@ else
   podman "${args[@]}" "$image" sleep infinity >/dev/null
 fi
 printf 'Play container ready: %s\n' "$container"
-printf 'Launch: podman exec -it -e RC_NOVSYNC=1 %q .devcontainer/run.sh gl --release\n' "$container"
+printf 'Launch: RC_SAVE_DIR=%q RERAC_PLAY_CONTAINER=%q %q gl\n' "$play_save_dir" "$container" "$rerac_root/.devcontainer/play.sh"
