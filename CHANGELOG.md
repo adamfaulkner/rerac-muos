@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Native OpenGL ES 3.2 / GL rendering (`WGPU_BACKEND=gl`), preserving the PS2's screen-space colour and fog interpolation, with a Linux dev container and backend validation workflow.
+- Boot: the memory-card warning and loading picture display correctly instead of becoming transparent over a black screen.
+- A host-side play-container helper passes connected controller devices through without replacing an existing development container.
 
 ## v0.3.4-alpha
 

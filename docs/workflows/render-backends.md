@@ -62,12 +62,53 @@ cookie also need their Xauthority file mounted read-only and `XAUTHORITY` set to
 its container path. The `devcontainer.json` provides the same GPU, data and X11
 mounts for a compatible Dev Containers client.
 
+The default boot starts with the memory-card check. Since these development
+runs use `RC_SAVE_DIR=0`, the game displays its no-card warning; press Enter or
+Space to continue through the publisher logos to the title. This preserves the
+game's normal startup flow while keeping personal saves untouched.
+
 Switch backend with `.devcontainer/run.sh vulkan` or `.devcontainer/run.sh auto`.
 The helper runs Cargo inside the container, uses the matching source shaders,
 and supplies the dynamic Bevy library path automatically. Initial compilation is
 substantial; subsequent rebuilds reuse the Cargo volume and workspace target.
 The container can be stopped and restarted with `podman stop rerac-dev` and
 `podman start rerac-dev`.
+
+### Controllers in a separate play container
+
+Connect controllers before creating the play container, then run these commands
+on the host from the repository root:
+
+```sh
+.devcontainer/start-play.sh --list-controllers
+.devcontainer/start-play.sh
+podman exec -it -e RC_NOVSYNC=1 rerac-play .devcontainer/run.sh gl --release
+```
+
+The host helper discovers evdev nodes whose udev properties identify them as
+joysticks, passes only those nodes with read/write access, and mounts udev's
+device metadata read-only so Bevy's gilrs backend can identify them. It retains
+the GPU, extracted-data, Cargo and display mounts described above. Keyboard and
+mouse event nodes are not passed through; their normal window input remains
+available. The game maps the controller's South button to Cross, East to Circle,
+and Start to the pause/menu button.
+
+`rerac-play` starts idle and stays available for subsequent `podman exec` launches.
+The helper leaves `rerac-dev` and any running games untouched. Podman fixes device
+access when creating the container: if the controller node list changes, close
+the play container's game, explicitly stop/remove only `rerac-play`, then run
+the helper again. It reports a changed list and never replaces a container
+automatically. `RERAC_PLAY_CONTAINER` chooses another play-container name;
+`RERAC_GAME_DATA` overrides the host data folder and `RERAC_DEV_IMAGE` the image.
+Settings, saves and caches remain isolated with their existing zero-valued
+switches. The standard Dev Containers configuration does not dynamically add
+controller nodes; use this host helper for controller play.
+
+On the initial Fedora setup, the helper-selected 8BitDo SF30 Pro in USB XInput
+mode was detected inside `rerac-play` as `Microsoft X-Box 360 pad`. Both gilrs
+and Bevy logged a connected gamepad while the renderer used actual ES 3.2.
+This verifies discovery and device access; it does not replace checking the
+physical controls during play.
 
 For a standalone development binary (optimized game code and dependencies, no
 dynamic Bevy library), build without the `dev` feature and keep its shaders together:
@@ -333,7 +374,7 @@ It completed 30 presents per phase and logged applied intervals 0 → 1 → 0 on
 the same back-buffered ES 3.2 surface. This checks interval restoration without
 adding a game setting or test hook.
 
-The final container checks passed workspace type checking, the build without the
+The performance-pass container checks passed workspace type checking, the build without the
 GLES feature, Clippy (with warnings), and 1,034 unit/bin tests (four ignored), with
 `RC_EXTRACTED=/game-data` pointing at the read-only data mount. Two focused,
 data-backed Swingshot integration tests also passed. The ignored GPU upload and
@@ -343,3 +384,18 @@ can still make individual existing tests return early; the fixture-free GLES
 tests and actual rendered captures provide separate evidence. Seven of eight
 repository guards passed; the remaining personal-path guard fails on unchanged
 baseline references in `gameplay.rs` and `input_map.rs`.
+
+A subsequent startup fix adapts the boot's direct-frame pictures for sampled
+menu rendering: their unused stored alpha becomes opaque GS alpha, preserving
+RGB and the genuine transparency of the title logo. Its standalone artifact is
+`work/build/gles32-release-bootfix/rerac`, SHA-256
+`70a105656f5165b76367dfe659e380c02d64a6ee9fdc0833dae0230f1730be4c`.
+Two focused decode/presentation regressions passed, including actual extracted
+boot pictures. True-default presented-window captures on ES 3.2 and Vulkan
+showed byte-identical readable no-card warnings, and a scripted ES run continued
+through the complete publisher movie to the title menu. The original release
+reproduced the blank warning under the same conditions. This startup-only
+change leaves the rendering and upload optimizations above intact; the recorded
+performance measurements belong to the preceding `8688461a…` artifact.
+See `work/gles-performance/startup-fixed/startup-validation-results.md` for the
+full startup evidence, including a preserved unsuccessful exploratory capture.
