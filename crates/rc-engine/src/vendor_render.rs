@@ -34,7 +34,7 @@ use crate::screen_canvas::{CanvasId, CanvasView, Canvases};
 use crate::text_render::TextState;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass, Rows};
 use rc_formats::moby_light::{self, V4};

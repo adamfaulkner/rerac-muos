@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "id": "rg40xxh-muos-2601.0-bc38efa0",
+  "target": "aarch64-unknown-linux-gnu",
+  "cpu": "cortex-a53",
+  "identity": {
+    "board": "rg40xx-h",
+    "firmware": "2601.0_JACARANDA",
+    "build": "bc38efa0",
+    "machine": "aarch64",
+    "kernel": "4.9.170",
+    "libc": "glibc 2.38",
+    "portmaster": "2026.06.23-0015"
+  },
+  "identity_evidence": {
+    "kind": "prior-session-observation",
+    "date": "2026-10-16",
+    "source": "docs/workflows/handheld.md",
+    "note": "Recheck on connection. The earlier verbal 2601.1 label is not this target."
+  },
+  "display": {
+    "width": 640,
+    "height": 480,
+    "evidence": "prior-session-observation"
+  },
+  "storage": {
+    "primary": "SD2",
+    "mount": "/mnt/sdcard",
+    "device": "/dev/mmcblk1p1",
+    "root": "/mnt/sdcard/rerac",
+    "policy": "User instruction: SD2 is the main drive; verify mounted before writes; unique lab runs and manifests; preserve user data; no fallback"
+  },
+  "requirements": {
+    "gles": "3.2",
+    "storage_buffers_per_stage": 8,
+    "graphics_evidence": "unverified",
+    "stack_budget_mib": 650,
+    "budget_evidence": "provisional-plan"
+  },
+  "pins": {
+    "firmware_image": {
+      "path": "/input/firmware.img",
+      "sha256": "e9cc2fabf6e51a401197af6c9fe5e8e69906dd4b5cd0d9b68bcd8c5d2e872540",
+      "origin": "User confirmed official muOS 2601.0 release image on 2026-10-17 UTC; release index https://muos.dev/release/archive/2601_0; original mounted read-only",
+      "version": "2601.0_JACARANDA-bc38efa0; partition 5 rootfs; image retains stale pre-boot os-release metadata"
+    },
+    "runtime_rootfs": {
+      "path": "work/handheld/20261017T053513Z-runtime-1d7ccc076883/runtime-index.json",
+      "sha256": "39deb43e6a7ce476516deef90653a8a4ea8a5107865eba709e6476d4990c4440",
+      "origin": "User-confirmed official image e9cc2fabf6e51a401197af6c9fe5e8e69906dd4b5cd0d9b68bcd8c5d2e872540 plus exact observed os-release; original extracted tree preserved",
+      "version": "2601.0_JACARANDA-bc38efa0"
+    },
+    "development_sysroot": {
+      "path": "work/handheld/20261017T053244Z-index-8d97452cbd13/tree-index.json",
+      "sha256": "10ebc8bc745b9bd92873809d5a5a1c172c8476864fc9d313ab8b8af48e733281",
+      "origin": "https://snapshot.debian.org/archive/debian/20261016T000000Z; compatible-build candidate, not target runtime",
+      "version": "Debian 12 ARM64 glibc 2.36; package hashes in cross image /opt/handheld/sysroot-packages.sha256"
+    },
+    "cross_container": {
+      "path": "work/handheld/20261017T062433Z-build-0f27ed158fd7/source.json",
+      "sha256": "d7646d23e2d3ff43991fc36b4b4aa5754f161fea3acb0ea29baca41fbf5cdc80",
+      "origin": "Inspected Podman image f2aedb2030ac03e82d9d5a8d870e361bf39e08db0fec18116df03cf6c7def82d; pinned Rust base and Debian snapshot; source manifest records tool versions and SDK/wrapper hashes; adjacent source.tar.gz freezes this worktree",
+      "version": "Rust 1.99.1, AArch64 GCC 12.2.0, QEMU 7.2.22, pinned PRoot 5.5.0; device lab image"
+    },
+    "device_inventory": {
+      "path": "work/handheld/20261017T052037Z-inventory-fedd5f7f13dc/inventory.json",
+      "sha256": "45b7c9f725153c7bdb202fae052dd43897069ae5d739b7e3c52b49438e823de1",
+      "origin": "SSH inventory, enrolled host key; see adjacent inventory-check.json",
+      "version": "rg40xx-h 2601.0_JACARANDA bc38efa0; 2026-10-17T05:20Z"
+    },
+    "native_baseline": {
+      "path": "work/handheld/20261017T053444Z-baseline-df38785f369c/native-baseline.json",
+      "sha256": "5b3e85709aee54457c94054d36949be7f28f18f6eb42c3f2546132537aea5550",
+      "origin": "Fixture-required native dev-container units plus formats/data/video/world/UI integration; complete artifact hashes in baseline report",
+      "version": "2026-10-17; rc-engine/rc-game 0.3.4; all 19 levels and Gemlik 3000 ticks; 1146 passed"
+    }
+  },
+  "sources": {
+    "firmware": "https://muos.dev/release/archive/2601_0",
+    "firmware_download_index": "https://gofile.io/d/p6sSJd",
+    "portmaster_build_reference": "https://portmaster.games/build-environments.html",
+    "westonpack": "https://github.com/binarycounter/Westonpack/wiki"
+  },
+  "unknowns": [
+    "Full engine and runtime-loaded library ABI closure (portable closure is audited)",
+    "PortMaster/Westonpack bridge behavior (input hashes are pinned)",
+    "Actual EGL/GLES versions, extensions, limits and presentation compatibility",
+    "Physical controller mapping, audio output and suspend/resume behavior",
+    "Usable memory and sustained performance of the complete port stack"
+  ]
+}

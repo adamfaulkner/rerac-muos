@@ -50,44 +50,124 @@ struct TieInst {
     normals: array<vec2<u32>, 64>,
 }
 
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::world_atlas::sample_atlas
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var tex: texture_2d_array<f32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var tex: texture_2d<f32>;
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var tex_sampler: sampler;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: TieFog;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<storage, read> fog: TieFog;
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> params: TieParams;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var insts_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<storage, read> insts: array<TieInst>;
+#endif
 
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var lods_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> lods: array<vec4<u32>>;
+#endif
 
-// The texture option (crate::graphics, `fog.tex_mode.x`): 0 Original = the GS level round(L) clamped to 0..MXL (one
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_record_vec4u, data_vec2f, data_vec3f, data_record_vec4f, data_record_mat4f}
+#endif
+
+fn read_fog() -> TieFog {
+    return fog;
+}
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+struct TieTextureInst { model: mat4x4<f32>, centre: vec4<f32>, misc: vec4<f32>, }
+fn read_inst(index: u32) -> TieTextureInst {
+    let o = index * 216u;
+    return TieTextureInst(data_record_mat4f(insts_data, o), data_record_vec4f(insts_data, o + 16u), data_record_vec4f(insts_data, o + 20u));
+}
+#endif
+
+fn read_inst_color(instance: u32, index: u32) -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    if index >= 64u { return 0u; }
+    return data_u32(insts_data, instance * 216u + 24u + index);
+#else
+    return insts[instance].colors[index];
+#endif
+}
+
+fn read_inst_normal(instance: u32, index: u32) -> vec2<u32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    if index >= 64u { return vec2<u32>(0u); }
+    return data_vec2u(insts_data, instance * 216u + 88u + index * 2u);
+#else
+    return insts[instance].normals[index];
+#endif
+}
+
+fn read_inst_model(instance: u32) -> mat4x4<f32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_record_mat4f(insts_data, instance * 216u);
+#else
+    return insts[instance].model;
+#endif
+}
+
+fn lods_length() -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_words(lods_data) / 4u;
+#else
+    return arrayLength(&lods);
+#endif
+}
+
+fn read_lod(index: u32) -> vec4<u32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_record_vec4u(lods_data, index * 4u);
+#else
+    return lods[index];
+#endif
+}
+
+
+// The texture option (crate::graphics, `read_fog().tex_mode.x`): 0 Original = the GS level round(L) clamped to 0..MXL (one
 // level, bilinear inside it); 1 Smooth = L unrounded, the two nearest levels blended by the sampler (no switch line);
 // 2 Sharp = the GPU's own level from the UV footprint `duv` (dx, dy), anisotropic. The sampler's mip filter is linear:
 // an integer level reads that level alone, as the GS does.
-fn sample_world(uv: vec2<f32>, l: f32, mxl: f32, duv: vec4<f32>) -> vec4<f32> {
-    let mode = fog.tex_mode.x;
+fn sample_world(uv: vec2<f32>, l: f32, mxl: f32, duv: vec4<f32>, metadata: u32) -> vec4<f32> {
+    let mode = read_fog().tex_mode.x;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return sample_atlas(tex, tex_sampler, uv, l, mxl, duv, mode, metadata);
+#else
     if mode > 1.5 {
         return textureSampleGrad(tex, tex_sampler, uv, duv.xy, duv.zw);
     }
     let level = select(clamp(floor(l + 0.5), 0.0, mxl), clamp(l, 0.0, mxl), mode > 0.5);
     return textureSampleLevel(tex, tex_sampler, uv, level);
+#endif
 }
 
 // `lods` = n instance words, n (nibble list, -, -, -), then the bank.
-fn tie_count() -> u32 { return (arrayLength(&lods) - 16u) / 2u; }
+fn tie_count() -> u32 { return (lods_length() - 16u) / 2u; }
 
 fn bank() -> array<WorldLight, 8> {
     let b = 2u * tie_count();
     var ls: array<WorldLight, 8>;
     for (var k = 0u; k < 8u; k += 1u) {
-        ls[k] = WorldLight(bitcast<vec4<f32>>(lods[b + 2u * k]), bitcast<vec4<f32>>(lods[b + 2u * k + 1u]));
+        ls[k] = WorldLight(bitcast<vec4<f32>>(read_lod(b + 2u * k)), bitcast<vec4<f32>>(read_lod(b + 2u * k + 1u)));
     }
     return ls;
 }
 
 // Slot `j`'s colour with the instance's merged point light.
 fn lit_slot(rgba: u32, j: u32, il: InstanceLight, tag: u32) -> u32 {
-    let p = insts[tag].normals[j];
+    let p = read_inst_normal(tag, j);
     let n = vec3<f32>(f32(bitcast<i32>(p.x << 16u) >> 16u), f32(bitcast<i32>(p.x) >> 16u), f32(bitcast<i32>(p.y << 16u) >> 16u)) / 32768.0;
-    return instance_lit_packed(rgba, il, n, insts[tag].model, 243.0);
+    return instance_lit_packed(rgba, il, n, read_inst_model(tag), 243.0);
 }
 
 struct TieVertex {
@@ -99,6 +179,12 @@ struct TieVertex {
     // morph slot 1 | slot 2 << 6 | fat << 12 | LOD << 13
     @location(3) morph: u32,
     @location(4) delta: vec3<f32>,
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    @location(5) texture_meta: u32,
+#endif
+#ifdef RERAC_BAKED_TIE
+    @location(6) baked: vec4<u32>,
+#endif
 }
 
 struct TieVertexOutput {
@@ -115,6 +201,9 @@ struct TieVertexOutput {
     @location(4) @interpolate(flat) k: f32,
     // Debug tint: 0 none, 1 LOD 1, 2 LOD 2.
     @location(5) @interpolate(flat) tint: u32,
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    @location(6) @interpolate(flat) texture_meta: u32,
+#endif
 }
 
 // VU FMAC product of two non-negative floats, truncated (rc_formats ps2::mul; tie_lod::vu_mul).
@@ -174,45 +263,89 @@ fn vu_fat_lane(c0: u32, c1: u32, c2: u32, w: u32, z: u32) -> u32 {
 @vertex
 fn vertex(v: TieVertex) -> TieVertexOutput {
     var out: TieVertexOutput;
+#ifdef RERAC_BAKED_TIE
+    let tag = v.baked.w;
+#else
     let tag = mesh_functions::get_tag(v.instance_index);
-    let inst = &insts[tag];
-    let lod = lods[tag];
+#endif
+    let lod = read_lod(tag);
     let vlod = (v.morph >> 13u) & 3u;
     if ((lod.x & 3u) != vlod) {
-        // Culled this frame (3), or a vertex of another LOD: the triangle is clipped away.
+        // Reject other LODs before fetching the instance matrix/centre.
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
     let k = bitcast<f32>(lod.y);
+#ifdef RERAC_BAKED_TIE
+    let world = v.position + k * v.delta;
+#else
+    #ifdef RERAC_VERTEX_DATA_TEXTURES
+    var inst_value = read_inst(tag);
+    let inst = &inst_value;
+    #else
+    let inst = &insts[tag];
+    #endif
     let world = ((*inst).model * vec4<f32>(v.position + k * v.delta, 1.0)).xyz;
+#endif
     out.position = position_world_to_clip(world);
     out.uv = v.uv;
-    var c0 = (*inst).colors[v.info & 63u];
-    let list = lods[tie_count() + tag].x & 0xffffu;
+#ifdef RERAC_BAKED_TIE
+    var c0 = v.baked.x;
+#else
+    var c0 = read_inst_color(tag, v.info & 63u);
+    let list = read_lod(tie_count() + tag).x & 0xffffu;
     var il = InstanceLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
     if (list != NO_LIGHTS) {
         il = instance_light(list, bank(), (*inst).centre.xyz);
         if (il.hit) { c0 = lit_slot(c0, v.info & 63u, il, tag); }
     }
+#endif
     var rgba = c0;
-    if (((v.morph >> 12u) & 1u) != 0u) {
-        var c1 = (*inst).colors[v.morph & 63u];
-        var c2 = (*inst).colors[(v.morph >> 6u) & 63u];
+#ifdef RERAC_BAKED_TIE
+    var baked_color = round(unpack4x8unorm(c0) * 255.0);
+#endif
+    // A fixed LOD has weights (0,256), whose exact VU result is c0.
+    // Avoid the four-lane integer float emulation for these static colors.
+    // Morphing vertices retain the original bit-exact calculation below.
+    if (((v.morph >> 12u) & 1u) != 0u && (lod.z != 0u || lod.w != 0x43800000u)) {
+#ifdef RERAC_BAKED_TIE
+        var c1 = v.baked.y;
+        var c2 = v.baked.z;
+#else
+        var c1 = read_inst_color(tag, v.morph & 63u);
+        var c2 = read_inst_color(tag, (v.morph >> 6u) & 63u);
         if (il.hit) {
             c1 = lit_slot(c1, v.morph & 63u, il, tag);
             c2 = lit_slot(c2, (v.morph >> 6u) & 63u, il, tag);
         }
+#endif
+#ifdef RERAC_BAKED_TIE
+        // Handheld quality tradeoff: blend the baked palette bytes directly.
+        // This avoids emulating VU floating-point operations in integer ALU
+        // for every morphing vertex. Fixed colors and both endpoints remain
+        // exact; intermediate morph colors may differ by a few byte steps.
+        let average = floor((round(unpack4x8unorm(c1) * 255.0) + round(unpack4x8unorm(c2) * 255.0)) * 0.5);
+        baked_color = floor(mix(baked_color, average, k));
+#else
         rgba = 0u;
         for (var i = 0u; i < 32u; i += 8u) {
             let lane = vu_fat_lane((c0 >> i) & 0xffu, (c1 >> i) & 0xffu, (c2 >> i) & 0xffu, lod.z, lod.w);
             rgba |= lane << i;
         }
+#endif
     }
+#ifdef RERAC_BAKED_TIE
+    out.color = baked_color / 128.0;
+#else
     out.color = unpack4x8unorm(rgba) * (255.0 / 128.0);
+#endif
     out.depth = -position_world_to_view(world).z * 1024.0;
     out.fog = f32(lod.x >> 8u) / 255.0;
     out.k = f32(bitcast<i32>(v.info) >> 20u) / 16.0;
     out.tint = select(0u, vlod, params.misc.z > 0.5);
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    out.texture_meta = v.texture_meta;
+#endif
 #ifdef RERAC_GLES
     // Cancel perspective interpolation for the GS screen-space attributes.
     out.color *= out.position.w;
@@ -234,10 +367,15 @@ fn fragment(raw: TieVertexOutput) -> @location(0) vec4<f32> {
     in.color *= raw.position.w;
 #endif
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
-    let t = sample_world(in.uv, log2(in.depth / params.misc.x) + in.k, params.misc.y, duv);
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    let metadata = in.texture_meta;
+#else
+    let metadata = 0u;
+#endif
+    let t = sample_world(in.uv, log2(in.depth / params.misc.x) + in.k, params.misc.y, duv, metadata);
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));
-    if (fog.color.w > 0.5) {
-        rgb = mix(fog.color.rgb, rgb, in.fog);
+    if (read_fog().color.w > 0.5) {
+        rgb = mix(read_fog().color.rgb, rgb, in.fog);
     }
     if (in.tint == 1u) { rgb = mix(rgb, vec3<f32>(1.0, 0.0, 0.0), 0.5); }
     if (in.tint == 2u) { rgb = mix(rgb, vec3<f32>(0.0, 0.2, 1.0), 0.5); }

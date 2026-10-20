@@ -1,5 +1,11 @@
 # Roadmap
 
+The [RG40XX H / muOS port plan and task queue](rg40xxh-muos.md) tracks build,
+hardware-free test lab, PortMaster integration and device-acceptance milestones.
+The [hardware-access workflow](../workflows/handheld.md) records verified remote
+access, capture and input procedures. Read the plan's current-position table
+before choosing the next handheld task.
+
 ## Status (2026-10-12)
 
 Where the port stands; the milestone lists below are the historical record (their "Since" notes say where an item

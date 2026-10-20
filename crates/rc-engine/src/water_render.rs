@@ -62,6 +62,8 @@
 //! Elsewhere: 1848's env overlay is drawn by crate::sea_render (the shared liquid mesh path), the drips 787 are mobys
 //! (`rc_game::moby_update::classes::units::drip`) drawn by the moby renderer.
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::game_camera::{game_eye, GameFog, GameProjection, TfragFog};
 use crate::fx_draw::{FxPrimMaterial, FxPrimParams, PrimBuf};
 use crate::gs_state::GsPass;
@@ -73,9 +75,9 @@ use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, Primit
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+    RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::level_overlay::{LevelOverlay, Relocation};
 use rc_formats::water::{self as wf, StripAnim, StripClass, StripDescriptor, SUB_STRIP_LEN};
@@ -176,24 +178,38 @@ const RIPPLE_VERTEX: usize = 6;
 const RIPPLE_UV_AT: usize = RIPPLE_HEAD + VG * VG * RIPPLE_VERTEX;
 const RIPPLE_WORDS: usize = RIPPLE_UV_AT + SUB_STRIP_LEN * 2;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
 pub struct WaterMaterial {
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
-    #[uniform(2)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(2))]
     pub fog: TfragFog,
-    #[uniform(3)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub params: WaterParams,
     /// Per-frame values of every slot (see [`FRAME_RECORD`]).
-    #[storage(4, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(4, read_only, visibility(vertex)))]
     pub frame: Handle<ShaderBuffer>,
     /// Per-frame ripple patch data (see [`RIPPLE_WORDS`]).
-    #[storage(5, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(5, read_only, visibility(vertex)))]
     pub ripple: Handle<ShaderBuffer>,
     /// Callback-order slot (Transparent3d position).
     pub slot: u32,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(WaterMaterial, WaterMaterialTextureBindings, (), |_: &WaterMaterial| (),
+    {
+        #[texture(0)] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(2)] fog: TfragFog,
+        #[uniform(3)] params: WaterParams,
+    },
+    {
+        4 => frame: bevy::render::render_resource::ShaderStages::VERTEX,
+        5 => ripple: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
+);
 
 impl Material for WaterMaterial {
     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }

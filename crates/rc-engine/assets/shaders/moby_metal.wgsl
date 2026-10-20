@@ -50,11 +50,68 @@ struct MobyLod {
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var tex: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var tex_sampler: sampler;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: MobyFog;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<storage, read> fog: MobyFog;
+#endif
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(3) var insts_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<storage, read> insts: array<MobyInst>;
+#endif
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var palette_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<storage, read> palette: array<mat4x4<f32>>;
+#endif
+#ifndef RERAC_VERTEX_DATA_TEXTURES
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> normal_table: array<vec2<f32>>;
+#endif
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(6) var lods_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var<storage, read> lods: array<MobyLod>;
+#endif
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_record_vec4u, data_vec2f, data_vec3f, data_record_vec4f, data_record_mat4f}
+#import rerac::actor_data::actor_normal
+#endif
+
+fn read_fog() -> MobyFog {
+    return fog;
+}
+
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+fn read_inst(index: u32) -> MobyInst {
+    let o = index * 52u;
+    return MobyInst(data_record_mat4f(insts_data, o), array<vec4<f32>, 3>(data_record_vec4f(insts_data, o + 16u), data_record_vec4f(insts_data, o + 20u), data_record_vec4f(insts_data, o + 24u)), array<vec4<f32>, 3>(data_record_vec4f(insts_data, o + 28u), data_record_vec4f(insts_data, o + 32u), data_record_vec4f(insts_data, o + 36u)), data_record_vec4f(insts_data, o + 40u), data_record_vec4f(insts_data, o + 44u), data_record_vec4u(insts_data, o + 48u));
+}
+
+fn read_lod(index: u32) -> MobyLod {
+    let o = index * 16u;
+    return MobyLod(data_record_vec4u(lods_data, o), array<vec4<f32>, 3>(data_record_vec4f(lods_data, o + 4u), data_record_vec4f(lods_data, o + 8u), data_record_vec4f(lods_data, o + 12u)));
+}
+#endif
+
+fn read_palette(index: u32) -> mat4x4<f32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_record_mat4f(palette_data, index * 16u);
+#else
+    return palette[index];
+#endif
+}
+
+fn read_normal(index: u32) -> vec2<f32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return actor_normal(index);
+#else
+    return normal_table[index];
+#endif
+}
+
 
 // 1000·n / 1024 / 2^24 with n = 32 (NEAR, integer units).
 const METAL_Z_BIAS: f32 = 1000.0 * 32.0 / 1024.0 / 16777216.0;
@@ -87,18 +144,28 @@ fn s16(x: i32) -> i32 { return (x << 16u) >> 16u; }
 fn vertex(v: MetalVertex) -> MetalVertexOutput {
     var out: MetalVertexOutput;
     let tag = mesh_functions::get_tag(v.instance_index);
+    #ifdef RERAC_VERTEX_DATA_TEXTURES
+    var inst_value = read_inst(tag);
+    let inst = &inst_value;
+    #else
     let inst = &insts[tag];
+    #endif
+    #ifdef RERAC_VERTEX_DATA_TEXTURES
+    var lod_value = read_lod(tag);
+    let lod = &lod_value;
+    #else
     let lod = &lods[tag];
+    #endif
     let base = (*inst).misc.x;
 
     let count = (v.skin.x >> 16u) & 0xffu;
     let j = vec3<u32>(v.skin.y & 0xffu, (v.skin.y >> 8u) & 0xffu, (v.skin.y >> 16u) & 0xffu);
-    var m = palette[base + j.x];
+    var m = read_palette(base + j.x);
     if (count >= 2u) {
         let w = vec3<f32>(f32(v.skin.z & 0x3ffu), f32((v.skin.z >> 10u) & 0x3ffu), f32((v.skin.z >> 20u) & 0x3ffu)) / 256.0;
-        m = palette[base + j.x] * w.x + palette[base + j.y] * w.y;
+        m = read_palette(base + j.x) * w.x + read_palette(base + j.y) * w.y;
         if (count >= 3u) {
-            m = m + palette[base + j.z] * w.z;
+            m = m + read_palette(base + j.z) * w.z;
         }
     }
 
@@ -108,8 +175,8 @@ fn vertex(v: MetalVertex) -> MetalVertexOutput {
     out.position = position_world_to_clip(world);
     out.position.z = out.position.z + METAL_Z_BIAS;
 
-    let ta = normal_table[v.skin.x & 0xffu];
-    let te = normal_table[(v.skin.x >> 8u) & 0xffu];
+    let ta = read_normal(v.skin.x & 0xffu);
+    let te = read_normal((v.skin.x >> 8u) & 0xffu);
     let n = vec3<f32>(ta.x * te.x, ta.y * te.x, te.y);
     let np = (m[0] * n.x + m[1] * n.y + m[2] * n.z).xyz;
     let d = max((*inst).light_rows[0] * np.x + (*inst).light_rows[1] * np.y + (*inst).light_rows[2] * np.z, vec4<f32>(0.0));
@@ -125,7 +192,7 @@ fn vertex(v: MetalVertex) -> MetalVertexOutput {
     out.st = vec2<f32>(q) / 4096.0;
 
     let depth = -position_world_to_view(world).z * 1024.0;
-    let fg = max(min(depth * fog.params.x + fog.params.y, fog.params.w), fog.params.z);
+    let fg = max(min(depth * read_fog().params.x + read_fog().params.y, read_fog().params.w), read_fog().params.z);
     out.fog = trunc(fg) / 255.0;
 #ifdef RERAC_GLES
     // Cancel perspective interpolation for the GS screen-space attributes.
@@ -151,8 +218,8 @@ fn fragment(raw: MetalVertexOutput) -> @location(0) vec4<f32> {
 #endif
     let t = textureSample(tex, tex_sampler, in.st);
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));
-    if (fog.color.w > 0.5) {
-        rgb = mix(fog.color.rgb, rgb, in.fog);
+    if (read_fog().color.w > 0.5) {
+        rgb = mix(read_fog().color.rgb, rgb, in.fog);
     }
     let a_s = min(floor(round(t.a * 255.0) * round(in.color.a * 128.0) / 128.0), 255.0);
 #ifdef GS_ATEST_PASS

@@ -1363,8 +1363,6 @@ dependencies = [
 [[package]]
 name = "bevy_render"
 version = "0.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc86a32b2eef9859e1e7d323c6d1a9150fe77aa17c30fd05abebc12f645929dc"
 dependencies = [
  "async-channel",
  "bevy_app",
@@ -4385,6 +4383,8 @@ version = "0.3.4"
 dependencies = [
  "anyhow",
  "bevy",
+ "bevy_utils",
+ "bytemuck",
  "libc",
  "naga",
  "naga_oil",
@@ -4530,6 +4530,18 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 [[package]]
 name = "repo-checks"
 version = "0.3.4"
+
+[[package]]
+name = "rerac-surface-probe"
+version = "0.3.4"
+dependencies = [
+ "anyhow",
+ "bevy_tasks",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "winit",
+]
 
 [[package]]
 name = "rodio"
@@ -5519,6 +5531,7 @@ dependencies = [
  "smallvec",
  "static_assertions",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "wgpu-core",
  "wgpu-hal",

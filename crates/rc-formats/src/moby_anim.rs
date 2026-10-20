@@ -25,6 +25,7 @@ use crate::buf::{invalid, Buf, Result};
 use crate::moby::MobyClass;
 use crate::tfrag_light::ps2;
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 
 /// Four VU lanes as raw f32 bits.
 pub type V4 = [u32; 4];
@@ -115,7 +116,7 @@ pub struct TransRec {
 
 /// One keyframe: the header, one quaternion per joint (s16 x, y, z, w in 1.15) and the sparse scale
 /// and translation records in disc order (the order matters for the post-scale list quirk).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MobyFrame {
     pub header: MobyFrameHeader,
     pub quats: Vec<[i16; 4]>,
@@ -138,11 +139,27 @@ impl MobyFrame {
     }
 }
 
+impl Clone for MobyFrame {
+    fn clone(&self) -> Self {
+        Self { header: self.header, quats: self.quats.clone(), scales: self.scales.clone(), trans: self.trans.clone(), payload: self.payload.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.header = source.header;
+        self.quats.clone_from(&source.quats);
+        self.scales.clone_from(&source.scales);
+        self.trans.clone_from(&source.trans);
+        self.payload.clone_from(&source.payload);
+    }
+}
+
 /// One animation sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MobySequence {
     pub header: MobySequenceHeader,
-    pub frames: Vec<MobyFrame>,
+    /// Immutable keys shared by class copies (gameplay, menus and scene actors).
+    /// Playback state and installed sequence slots remain owned by each user.
+    pub frames: Arc<[MobyFrame]>,
     /// Trigger words after the frame pointers: lo16 = sound id, hi16 = time in 1/16 of a key interval
     /// units (`index·16 + ⌊16·t⌋`). Not played by the port.
     pub triggers: Vec<u32>,
@@ -164,7 +181,7 @@ pub fn parse_sequence(base: &[u8], offset: usize) -> Result<MobySequence> {
         if p >> 28 != 0 { return invalid(format!("moby sequence: frame pointer {p:#x} has a non-zero top nibble")); }
         frames.push(parse_frame(b, p as usize)?);
     }
-    Ok(MobySequence { header, frames, triggers })
+    Ok(MobySequence { header, frames: frames.into(), triggers })
 }
 
 fn parse_frame(b: Buf, at: usize) -> Result<MobyFrame> {
@@ -233,6 +250,20 @@ pub struct MobyAnimClass {
 }
 
 impl MobyAnimClass {
+    /// Bytes reachable through this class, including shared immutable keys.
+    /// Excludes the class object, Arc/allocator metadata and other class copies;
+    /// summing classes can count the same shared frame storage more than once.
+    pub fn retained_bytes(&self) -> usize {
+        fn reserved<T>(values: &Vec<T>) -> usize { values.capacity() * std::mem::size_of::<T>() }
+        reserved(&self.skeleton) + reserved(&self.rest) + reserved(&self.parent_word) + reserved(&self.sequences)
+            + self.sequences.iter().flatten().map(|sequence| {
+                std::mem::size_of_val(sequence.frames.as_ref()) + reserved(&sequence.triggers)
+                    + sequence.frames.iter().map(|frame| {
+                        reserved(&frame.quats) + reserved(&frame.scales) + reserved(&frame.trans) + reserved(&frame.payload)
+                    }).sum::<usize>()
+            }).sum::<usize>()
+    }
+
     pub fn new(class: &MobyClass, sequences: Vec<Option<MobySequence>>) -> Self {
         let jc = class.header.joint_count as usize;
         let sk = &class.skeleton;
@@ -1163,7 +1194,7 @@ mod tests {
         );
         let seq = MobySequence {
             header: MobySequenceHeader { frame_count: 2, loop_sound: 0xff, rate_override: 0.0, ..Default::default() },
-            frames: vec![f0, f1],
+            frames: vec![f0, f1].into(),
             triggers: vec![],
         };
         MobyAnimClass {
@@ -1173,6 +1204,25 @@ mod tests {
             parent_word: vec![0, 0x7000_0000],
             sequences: vec![Some(seq)],
         }
+    }
+
+    #[test]
+    fn class_copies_share_keys_with_independent_sequence_slots_and_lifetimes() {
+        let original = class747();
+        let mut copy = original.clone();
+        let state = AnimState { seq_a: 0, frame_a: 1, seq_b: 0, frame_b: 1, t: 0.0, ..AnimState::spawn(&original) };
+        let expected = evaluate(&original, &state);
+        assert_eq!(evaluate(&copy, &state), expected);
+        assert!(Arc::ptr_eq(&original.sequence(0).unwrap().frames, &copy.sequence(0).unwrap().frames));
+        copy.sequences[0].as_mut().unwrap().header.loop_sound = 7;
+        assert_eq!(original.sequence(0).unwrap().header.loop_sound, 0xff);
+        let keys = copy.sequence(0).unwrap().frames.clone();
+        copy.sequences[0] = None;
+        assert_eq!(evaluate(&original, &state), expected);
+        drop(copy);
+        drop(original);
+        assert_eq!(keys[0].quat_at(0), Q_ID);
+        assert_eq!(keys[1].scales[0].scale, [0x1000, 0x1000, 0x0cd6]);
     }
 
     #[test]
@@ -1211,7 +1261,7 @@ mod tests {
         assert_eq!((s.frame_a, s.frame_b, s.flags), (14, 0, 3));
         assert!(close(s.t, 0.875, 1e-6), "{}", s.t);
         // Static class: one sequence with ≤ 1 frame and no loop sound → speed 0 and mode 0x40.
-        let st = MobySequence { header: MobySequenceHeader { frame_count: 1, loop_sound: 0xff, ..Default::default() }, frames: vec![frame(vec![Q_ID], vec![], vec![], 1.0)], triggers: vec![] };
+        let st = MobySequence { header: MobySequenceHeader { frame_count: 1, loop_sound: 0xff, ..Default::default() }, frames: vec![frame(vec![Q_ID], vec![], vec![], 1.0)].into(), triggers: vec![] };
         let sc = MobyAnimClass { sequences: vec![Some(st)], ..c.clone() };
         let s = AnimState::spawn(&sc);
         assert!(s.speed == 0.0 && s.skip_advance);
@@ -1256,7 +1306,7 @@ mod tests {
             frame(vec![Q_ID, Q_ID], vec![], vec![], 0.5),
             frame(vec![q24, Q_ID], vec![], vec![TransRec { trans: [0, 0, 21000], joint: 1, pad: 0 }], 0.75),
         ];
-        c.sequences.push(Some(MobySequence { header: MobySequenceHeader { frame_count: 3, loop_sound: 0xff, ..Default::default() }, frames, triggers: vec![] }));
+        c.sequences.push(Some(MobySequence { header: MobySequenceHeader { frame_count: 3, loop_sound: 0xff, ..Default::default() }, frames: frames.into(), triggers: vec![] }));
         c
     }
 
@@ -1648,7 +1698,7 @@ mod chain_tests {
             vec![ScaleRec { scale: [0x1000, 0x1000, 0x0cd6], joint: 0, flags: 0 }, ScaleRec { scale: [0x1200, 0x1000, 0x1000], joint: 0, flags: 0x80 }],
             vec![TransRec { trans: [0, 0, 21048], joint: 1, pad: 0 }],
         );
-        let seq = MobySequence { header: MobySequenceHeader { frame_count: 2, loop_sound: 0xff, ..Default::default() }, frames: vec![f0, f1], triggers: vec![] };
+        let seq = MobySequence { header: MobySequenceHeader { frame_count: 2, loop_sound: 0xff, ..Default::default() }, frames: vec![f0, f1].into(), triggers: vec![] };
         let mut s1 = IDENTITY;
         s1[3] = [0.0, 0.0, -27067.32, 1.0];
         MobyAnimClass {

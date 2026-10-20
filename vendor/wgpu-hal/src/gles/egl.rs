@@ -740,7 +740,25 @@ impl crate::Instance for Instance {
                 )
             }
         } else {
-            unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
+            // A scoped EGL interposer may supplement a platform bridge's
+            // entry points. Opening libEGL directly bypasses that interposer.
+            // Opt in only when the launcher owns the complete process scope.
+            #[cfg(unix)]
+            if std::env::var_os("WGPU_GLES_USE_GLOBAL_EGL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                unsafe {
+                    khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required_from(
+                        libloading::os::unix::Library::this().into(),
+                    )
+                }
+            } else {
+                unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
+            }
+            #[cfg(not(unix))]
+            unsafe {
+                khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required()
+            }
         };
         let egl = egl_result
             .map(Arc::new)

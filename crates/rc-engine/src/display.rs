@@ -18,6 +18,7 @@
 //! 1440p / 2160p; the width follows the aspect) scaled to the window — and fullscreen (borderless on the current
 //! monitor). `RC_ASPECT=4:3|16:10|16:9`, `RC_RESOLUTION=window|416|720|1080|1440|2160` and
 //! `RC_FULLSCREEN=0|1` override the file at start; F11 toggles fullscreen and saves it.
+//! Lower 360p / 300p / 240p / 192p internal resolutions are also available for handheld performance tradeoffs.
 //!
 //! The frame's format is the window's swap-chain format (`Bgra8UnormSrgb`), so every pipeline is specialised as it
 //! was for the window; it can be copied (screenshots) and sampled (the present sprite, linear filtering).
@@ -31,6 +32,19 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureFormat, TextureUsages};
 use bevy::render::view::Msaa;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowRef};
+
+/// An explicit initial size avoids allocating desktop-sized targets before a
+/// handheld's first fullscreen update. Ordinary desktop startup keeps 1024×768.
+pub fn startup_window_size() -> anyhow::Result<UVec2> {
+    let Some(value) = std::env::var_os("RC_WINDOW_SIZE") else {
+        return Ok(UVec2::new(1024, 768));
+    };
+    let value = value.to_str().ok_or_else(|| anyhow::anyhow!("RC_WINDOW_SIZE must be UTF-8 WIDTHxHEIGHT"))?;
+    let (width, height) = value.split_once('x').ok_or_else(|| anyhow::anyhow!("RC_WINDOW_SIZE must be WIDTHxHEIGHT"))?;
+    let size = UVec2::new(width.trim().parse()?, height.trim().parse()?);
+    anyhow::ensure!((1..=8192).contains(&size.x) && (1..=8192).contains(&size.y), "RC_WINDOW_SIZE dimensions must be in 1..=8192");
+    Ok(size)
+}
 
 use crate::game_camera::SCREEN_W;
 
@@ -93,13 +107,17 @@ pub enum Resolution {
 
 impl Resolution {
     /// The Port Options row's values, in order.
-    pub const ALL: [Resolution; 6] = [
+    pub const ALL: [Resolution; 10] = [
         Resolution::Window,
         Resolution::Height(416),
         Resolution::Height(720),
         Resolution::Height(1080),
         Resolution::Height(1440),
         Resolution::Height(2160),
+        Resolution::Height(360),
+        Resolution::Height(300),
+        Resolution::Height(240),
+        Resolution::Height(192),
     ];
 
     pub fn index(self) -> u8 { Self::ALL.iter().position(|&r| r == self).unwrap_or(0) as u8 }
@@ -206,13 +224,19 @@ pub struct DisplayPlugin;
 impl Plugin for DisplayPlugin {
     /// The frame exists from `build` on, so plugins built later (crate::determinism's capture) can use it.
     fn build(&self, app: &mut App) {
-        let size = UVec2::new(1024, 768);
+        let settings = DisplaySettings::startup();
+        let window_size = {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<&Window, With<PrimaryWindow>>();
+            windows.iter(world).next().map_or(UVec2::new(1024, 768), Window::physical_size)
+        };
+        let size = frame_size(settings.resolution, settings.aspect, window_size);
         let mut img = Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
         img.asset_usage = RenderAssetUsages::RENDER_WORLD;
         img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         img.sampler = ImageSampler::linear();
         let image = app.world_mut().resource_mut::<Assets<Image>>().add(img);
-        let settings = DisplaySettings::startup();
+        println!("display: initial window {}x{}, game frame {}x{}", window_size.x, window_size.y, size.x, size.y);
         println!("display: aspect {:?}, render resolution {:?}, fullscreen {} (Port Options; RC_ASPECT / RC_RESOLUTION / RC_FULLSCREEN)", settings.aspect, settings.resolution, settings.fullscreen);
         app.insert_resource(GameFrame { image, size })
             .insert_resource(settings)
@@ -392,5 +416,17 @@ mod tests {
         assert_eq!(fit(UVec2::new(1024, 832), Vec2::new(1024.0, 1000.0)), Vec2::new(1024.0, 832.0));
         for r in Resolution::ALL { assert_eq!(Resolution::from_index(r.index()), r); assert_eq!(Resolution::parse(&r.key()), Some(r)); }
         for a in Aspect::ALL { assert_eq!(Aspect::from_index(a.index()), a); assert_eq!(Aspect::parse(a.key()), Some(a)); }
+    }
+
+    #[test]
+    fn resolution_values_match_the_port_menu_labels() {
+        use rc_game::menus::pause::port::{self, Setting};
+        let row = port::ENTRIES.iter().find(|entry| entry.setting == Setting::Resolution).unwrap();
+        assert_eq!(row.values.len(), Resolution::ALL.len());
+        assert_eq!(Resolution::from_index(2), Resolution::Height(720));
+        for (&resolution, &label) in Resolution::ALL.iter().zip(row.values) {
+            let expected = match resolution { Resolution::Window => "Window".into(), Resolution::Height(h) => format!("{h}p") };
+            assert_eq!(port::text::get(label), Some(expected.as_bytes()));
+        }
     }
 }

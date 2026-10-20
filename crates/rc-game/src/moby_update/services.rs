@@ -854,6 +854,9 @@ pub struct Services {
     pub coll_classes: Arc<HashMap<i16, MobyCollision>>,
     /// `CollOutput +4/+8/+0xc`: the collision kernels' joint-pose cache.
     pub pose_cache: Arc<Mutex<PoseCache>>,
+    /// One bounded spare collision snapshot; live OwnedScenes keep exclusive
+    /// ownership of their records. Never a cache of past collision results.
+    hero_copy_pool: Arc<Mutex<Option<HeroCopy>>>,
     /// Per class: the first byte list of each joint list (class header `joints`, `rc_formats::gadget::joint_list`),
     /// for `FUN_002645a8(moby, list, out)` ([`World::joint_point`]). Filled for the classes whose update needs
     /// it ([`crate::moby_update::classes::needs_joint_lists`]).
@@ -991,6 +994,7 @@ impl Services {
             grid: Arc::new(MobyGrid::new()),
             coll_classes: Arc::new(HashMap::new()),
             pose_cache: Arc::new(Mutex::new(PoseCache::default())),
+            hero_copy_pool: Arc::new(Mutex::new(None)),
             joint_lists: HashMap::new(),
             gaits: HashMap::new(),
             joint_targets: HashMap::new(),
@@ -2274,19 +2278,45 @@ impl crate::hero::items::HitSink for ServiceHits<'_> {
 /// fields, the grid, the blobs, the pose cache; [`crate::tick::MobySystem::scene`]): the hero runs after the
 /// moby loop with its own moby borrowed mutably, so it cannot see the live table.
 pub struct HeroMobys {
-    pub mobys: Vec<crate::collision_query::CollMoby>,
-    pub anim: Vec<rc_formats::moby_anim::AnimState>,
-    pub o_class: Vec<i16>,
-    pub snapshots: Vec<Option<MobyFrame>>,
+    copy: HeroCopy,
+    pool: Arc<Mutex<Option<HeroCopy>>>,
     pub classes: Arc<dyn ClassData + Send + Sync>,
 }
 
+#[derive(Debug)]
+struct HeroMoby {
+    collision: crate::collision_query::CollMoby,
+    anim: rc_formats::moby_anim::AnimState,
+}
+
+#[derive(Debug, Default)]
+struct HeroCopy {
+    records: Vec<HeroMoby>,
+    snapshots: Vec<Option<MobyFrame>>,
+}
+
+impl Drop for HeroMobys {
+    fn drop(&mut self) {
+        let mut copy = std::mem::take(&mut self.copy);
+        // Keep only allocation capacity, never old snapshot poses or class
+        // resources. An unusual large level cannot grow the spare unboundedly.
+        copy.records.clear();
+        copy.snapshots.clear();
+        let bytes = copy.records.capacity() * std::mem::size_of::<HeroMoby>()
+            + copy.snapshots.capacity() * std::mem::size_of::<Option<MobyFrame>>();
+        if bytes <= 2 * 1024 * 1024 {
+            let mut pool = self.pool.lock().unwrap();
+            if pool.is_none() { *pool = Some(copy); }
+        }
+    }
+}
+
 impl crate::collision_query::MobySource for HeroMobys {
-    fn moby(&self, id: usize) -> Option<crate::collision_query::CollMoby> { self.mobys.get(id).copied() }
+    fn moby(&self, id: usize) -> Option<crate::collision_query::CollMoby> { self.copy.records.get(id).map(|m| m.collision) }
     fn joints(&self, id: usize, count: usize) -> Vec<[u32; 4]> {
-        let (Some(a), Some(&oc)) = (self.anim.get(id), self.o_class.get(id)) else { return vec![[0; 4]; count] };
-        let snap = self.snapshots.get(id).and_then(Option::as_ref);
-        crate::collision_query::pose_joints(self.classes.anim(oc), a, snap, count)
+        let Some(m) = self.copy.records.get(id) else { return vec![[0; 4]; count] };
+        let snap = self.copy.snapshots.get(id).and_then(Option::as_ref);
+        crate::collision_query::pose_joints(self.classes.anim(m.collision.o_class), &m.anim, snap, count)
     }
 }
 
@@ -2294,12 +2324,21 @@ impl Services {
     /// The scene over `table` now (see [`HeroMobys`]); `hero` is only stored as the scene's `ignore`.
     pub fn hero_scene(&self, table: &MobyTable, classes: Arc<dyn ClassData + Send + Sync>, hero: Option<MobyId>) -> crate::collision_query::OwnedScene {
         let n = table.mobys.len();
+        let mut copy = self.hero_copy_pool.lock().unwrap().take().unwrap_or_default();
+        // Read the large runtime records once, retaining every slot (including
+        // noncollidable/deleted entries) and its exact raw-bit projection.
+        copy.records.extend(table.mobys.iter().map(|m| HeroMoby {
+            collision: crate::collision_query::CollMoby::of(m), anim: m.anim,
+        }));
+        // A snapshot is read only as key A of a transition. Completed blends
+        // keep their allocations in Services, but need no copy into this view.
+        if self.coll_classes.values().any(|c| c.joint_counts != [0, 0]) {
+            copy.snapshots.extend(self.snapshots.iter().take(n).zip(&table.mobys).map(|(snapshot, m)| {
+                if m.anim.seq_a == rc_formats::moby_anim::SNAPSHOT_SEQ { snapshot.clone() } else { None }
+            }));
+        }
         let mobys = HeroMobys {
-            mobys: table.mobys.iter().map(crate::collision_query::CollMoby::of).collect(),
-            anim: table.mobys.iter().map(|m| m.anim).collect(),
-            o_class: table.mobys.iter().map(|m| m.o_class).collect(),
-            snapshots: if self.coll_classes.values().any(|c| c.joint_counts != [0, 0]) { self.snapshots.iter().take(n).cloned().collect() } else { Vec::new() },
-            classes,
+            copy, pool: self.hero_copy_pool.clone(), classes,
         };
         crate::collision_query::OwnedScene { mobys: Box::new(mobys), grid: self.grid.clone(), classes: self.coll_classes.clone(), cache: self.pose_cache.clone(), ignore: hero }
     }
@@ -2395,6 +2434,43 @@ pub fn normalize_angle(a: Pf) -> Pf {
 mod tests {
     use super::*;
     use crate::particles::type11;
+
+    #[test]
+    fn hero_collision_copy_reuses_only_dropped_snapshots_and_bounds_retention() {
+        let svc = Services::new();
+        let classes: Arc<dyn ClassData + Send + Sync> = Arc::new(crate::moby_update::ClassTable::default());
+        let mut table = MobyTable::new(vec![Moby::zeroed(); 32], 0);
+        let expected: Vec<_> = table.mobys.iter().map(crate::collision_query::CollMoby::of).collect();
+        let first = svc.hero_scene(&table, classes.clone(), None);
+        let held = svc.hero_scene(&table, classes.clone(), None);
+        assert!(svc.hero_copy_pool.lock().unwrap().is_none());
+        drop(first);
+        let spare = svc.hero_copy_pool.lock().unwrap().as_ref().unwrap().records.as_ptr();
+        for (i, m) in table.mobys.iter_mut().enumerate() {
+            m.position[0] = i as f32 + 17.0;
+            m.has_collision = i.is_multiple_of(2);
+            m.coll_disable = i as u32;
+            m.uid_hi = i as u32 * 65537;
+            m.o_class = i as i16;
+        }
+        let fresh = svc.hero_scene(&table, classes.clone(), None);
+        assert!(svc.hero_copy_pool.lock().unwrap().is_none());
+        for (i, m) in table.mobys.iter().enumerate() {
+            assert_eq!(held.mobys.moby(i), Some(expected[i]), "a live snapshot is immutable");
+            assert_eq!(fresh.mobys.moby(i), Some(crate::collision_query::CollMoby::of(m)));
+        }
+        assert!(fresh.mobys.moby(table.mobys.len()).is_none());
+        drop(fresh);
+        assert_eq!(svc.hero_copy_pool.lock().unwrap().as_ref().unwrap().records.as_ptr(), spare);
+        drop(held);
+        *svc.hero_copy_pool.lock().unwrap() = None;
+        let oversized = HeroMobys {
+            copy: HeroCopy { records: Vec::with_capacity(2 * 1024 * 1024 / std::mem::size_of::<HeroMoby>() + 1), snapshots: Vec::new() },
+            pool: svc.hero_copy_pool.clone(), classes,
+        };
+        drop(oversized);
+        assert!(svc.hero_copy_pool.lock().unwrap().is_none(), "large levels cannot retain an oversized spare");
+    }
 
     /// `SetDeathBits` writes the persistent bits straight into the save's chunk 3005 (0x14c190 + L·0x100), and the load's
     /// spawn test / `CollectBolt` the spawner slots into chunk 3006: the save and the next arrival see them.

@@ -78,6 +78,8 @@ use rc_game::hud::{Draw, HudAssets, HudState, Inputs, Rot};
 use std::path::Path;
 
 const SHADER_PATH: &str = "shaders/hud.wgsl";
+#[cfg(feature = "vertex-data-textures")]
+pub(crate) mod retained;
 /// Render layer of the offscreen HUD camera and its mesh.
 pub const HUD_LAYER: usize = 29;
 /// Render layer of the static layer's camera and meshes ([`Hud2dHook::statics`]).
@@ -476,6 +478,7 @@ pub fn scaling(h: crate::graphics::Hud) -> Vec4 { Vec4::new(if h == crate::graph
 
 /// Applies a changed HUD option to both composites.
 fn apply_scaling(gfx: Res<crate::graphics::GraphicsSettings>, mut a: ResMut<Assets<HudComposite>>, mut b: ResMut<Assets<HudStaticComposite>>) {
+    let _system_time = crate::performance::system_scope("hud_render.apply_scaling");
     if !gfx.is_changed() { return; }
     let v = scaling(gfx.hud);
     for (_, m) in a.iter_mut() { if m.scaling != v { m.scaling = v; } }
@@ -652,6 +655,11 @@ impl Plugin for HudPlugin {
         // A runtime level change (crate::level_switch): the level's HUD is built again by `setup`.
         app.add_systems(crate::level_switch::LevelUnload, (crate::level_switch::reset::<Hud2dHook>, crate::level_switch::reset::<SceneLayer>, crate::level_switch::reset::<HudFeed>, crate::level_switch::remove::<HudRuntime>, crate::level_switch::remove::<crate::hud_images::HudImages>));
         if std::env::var("RC_HUD").is_ok_and(|v| v.trim() == "0") { return; }
+        #[cfg(feature = "vertex-data-textures")]
+        {
+            crate::determinism::ensure_pipeline_status(app);
+            app.add_systems(Last, retained::synchronize.after(bevy::asset::AssetEventSystems));
+        }
         app.add_plugins((Material2dPlugin::<HudMaterial>::default(), UiMaterialPlugin::<HudComposite>::default(), UiMaterialPlugin::<HudStaticComposite>::default()))
             .add_systems(crate::level_switch::LevelStartup, setup)
             .add_systems(Update, (target_main_camera, tick_and_build, apply_fx_cuts).chain().in_set(HudBuild))
@@ -691,7 +699,7 @@ fn setup(
     commands.insert_resource(crate::hud_images::HudImages::new(atlas_handle.clone(), dyn_y));
     let target = images.add(Image::new_target_texture(W as u32, H as u32, TextureFormat::Rgba16Float, None));
 
-    commands.spawn((
+    let hud_camera = commands.spawn((
         Camera2d,
         Camera { order: -10, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
         RenderTarget::Image(target.clone().into()),
@@ -701,8 +709,12 @@ fn setup(
         DebandDither::Disabled,
         RenderLayers::layer(HUD_LAYER),
         Name::new("hud camera (512x416 offscreen)"),
-    ));
+    )).id();
     let mesh = meshes.add(empty_mesh());
+    #[cfg(feature = "vertex-data-textures")]
+    commands.entity(hud_camera).insert(retained::Retained::new(vec![mesh.id()]));
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let _ = hud_camera;
     commands.spawn((
         Mesh2d(mesh.clone()),
         MeshMaterial2d(materials.add(HudMaterial { atlas: atlas_handle.clone(), additive: false })),
@@ -721,7 +733,7 @@ fn setup(
     // The static layer: its own 512×416 target, three meshes in pass order (Transparent2d sorts by z), a node over
     // the HUD composite's other children (the canvases composed over the HUD).
     let static_target = images.add(Image::new_target_texture(W as u32, H as u32, TextureFormat::Rgba16Float, None));
-    commands.spawn((
+    let static_camera = commands.spawn((
         Camera2d,
         Camera { order: -9, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
         RenderTarget::Image(static_target.clone().into()),
@@ -731,7 +743,7 @@ fn setup(
         DebandDither::Disabled,
         RenderLayers::layer(STATIC_LAYER),
         Name::new("hud static camera (512x416 offscreen)"),
-    ));
+    )).id();
     let (mix, add) = (materials.add(HudMaterial { atlas: atlas_handle.clone(), additive: false }), materials.add(HudMaterial { atlas: atlas_handle, additive: true }));
     let static_meshes = [0usize, 1, 2].map(|k| {
         let m = meshes.add(empty_mesh());
@@ -745,6 +757,10 @@ fn setup(
         ));
         m
     });
+    #[cfg(feature = "vertex-data-textures")]
+    commands.entity(static_camera).insert(retained::Retained::new(static_meshes.iter().map(Handle::id).collect()));
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let _ = static_camera;
     commands.spawn((full(), MaterialNode(static_composites.add(HudStaticComposite { image: static_target.clone(), scaling: sc })), ZIndex(1), ChildOf(hud_node), Name::new("hud static composite")));
 
     let assets = HudAssets::new(&lh.hud, lh.glyphs, lh.messages.clone());

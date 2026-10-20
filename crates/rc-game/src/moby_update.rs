@@ -320,7 +320,7 @@ mod tests {
             trans: vec![],
             payload: vec![0, 0, 0, 0, 0, 0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0],
         };
-        let seq = |n: u8| Some(MobySequence { header: MobySequenceHeader { frame_count: n, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.5); n as usize], triggers: vec![] });
+        let seq = |n: u8| Some(MobySequence { header: MobySequenceHeader { frame_count: n, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.5); n as usize].into(), triggers: vec![] });
         MobyAnimClass { joint_count: 1, skeleton: vec![moby_anim::IDENTITY], rest: vec![[0.0; 3]], parent_word: vec![0], sequences: vec![seq(2), seq(4)] }
     }
 

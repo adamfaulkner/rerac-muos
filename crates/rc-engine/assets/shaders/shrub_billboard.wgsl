@@ -45,16 +45,40 @@ struct BillboardInst {
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var tex: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var tex_sampler: sampler;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: BillboardFog;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<storage, read> fog: BillboardFog;
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> params: BillboardParams;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var insts_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<storage, read> insts: array<BillboardInst>;
+#endif
 
-// The texture option (crate::graphics, `fog.tex_mode.x`): 0 Original = the GS level round(L) clamped to 0..MXL (one
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_record_vec4u, data_vec2f, data_vec3f, data_record_vec4f, data_record_mat4f}
+#endif
+
+fn read_fog() -> BillboardFog {
+    return fog;
+}
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+fn read_inst(index: u32) -> BillboardInst {
+    let o = index * 16u;
+    return BillboardInst(data_record_vec4f(insts_data, o), data_record_vec4f(insts_data, o + 4u), data_record_vec4f(insts_data, o + 8u), data_record_vec4u(insts_data, o + 12u));
+}
+#endif
+
+
+// The texture option (crate::graphics, `read_fog().tex_mode.x`): 0 Original = the GS level round(L) clamped to 0..MXL (one
 // level, bilinear inside it); 1 Smooth = L unrounded, the two nearest levels blended by the sampler (no switch line);
 // 2 Sharp = the GPU's own level from the UV footprint `duv` (dx, dy), anisotropic. The sampler's mip filter is linear:
 // an integer level reads that level alone, as the GS does.
 fn sample_world(uv: vec2<f32>, l: f32, mxl: f32, duv: vec4<f32>) -> vec4<f32> {
-    let mode = fog.tex_mode.x;
+    let mode = read_fog().tex_mode.x;
     if mode > 1.5 {
         return textureSampleGrad(tex, tex_sampler, uv, duv.xy, duv.zw);
     }
@@ -92,19 +116,24 @@ fn culled() -> BillboardVertexOutput {
 
 @vertex
 fn vertex(v: BillboardVertex) -> BillboardVertexOutput {
+    #ifdef RERAC_VERTEX_DATA_TEXTURES
+    var inst_value = read_inst(v.info & 0xffffffu);
+    let inst = &inst_value;
+    #else
     let inst = &insts[v.info & 0xffffffu];
+    #endif
     let corner = v.info >> 24u;
     let z = -position_world_to_view((*inst).centre.xyz).z;
     let d = (*inst).centre.w;
     if (d - z < 0.0) { return culled(); }
     let far = min(i32(trunc((d - z) * 4096.0)) >> 1u, 0x8000) >> 8u;
-    // The Detail distance option (crate::graphics, fog.tex_mode.y; 1 = the game's): the mesh keeps to F' = F × scale (the
+    // The Detail distance option (crate::graphics, read_fog().tex_mode.y; 1 = the game's): the mesh keeps to F' = F × scale (the
     // cross-fade moves there); within 24 units of D the class has no billboard (shrub.wgsl fades the mesh instead).
     var f = i32((*inst).origin.w);
-    let detail = fog.tex_mode.y;
-    if (f != 0 && detail > 1.0) {
-        let fs = f32(f) * detail;
-        if (fs >= d - 24.0) { return culled(); }
+    let detail = read_fog().tex_mode.y;
+    if (f != 0 && detail != 1.0) {
+        let fs = trunc(f32(f) * detail);
+        if (detail > 1.0 && fs >= d - 24.0) { return culled(); }
         f = i32(fs);
     }
     var a = far;
@@ -145,7 +174,7 @@ fn vertex(v: BillboardVertex) -> BillboardVertexOutput {
     out.color = vec4<f32>(c.rgb, f32(a) / 128.0);
     let depth = -position_world_to_view(world).z * 1024.0;
     out.depth = depth;
-    out.fog = trunc(min(max(depth * fog.params.x + fog.params.y, fog.params.z), fog.params.w)) / 255.0;
+    out.fog = trunc(min(max(depth * read_fog().params.x + read_fog().params.y, read_fog().params.z), read_fog().params.w)) / 255.0;
 #ifdef RERAC_GLES
     // Cancel perspective interpolation for the GS screen-space attributes.
     out.color *= out.position.w;
@@ -179,8 +208,8 @@ fn fragment(raw: BillboardVertexOutput) -> @location(0) vec4<f32> {
     if (a_s >= f32(#{GS_AREF})) { discard; }
 #endif
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));
-    if (fog.color.w > 0.5) {
-        rgb = mix(fog.color.rgb, rgb, in.fog);
+    if (read_fog().color.w > 0.5) {
+        rgb = mix(read_fog().color.rgb, rgb, in.fog);
     }
     return vec4<f32>(srgb_to_linear(rgb), a_s / 128.0);
 }

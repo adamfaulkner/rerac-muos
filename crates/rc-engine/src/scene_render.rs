@@ -79,7 +79,7 @@ use bevy::ecs::system::BoxedSystem;
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::ShaderType;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::font::{Font, GlyphTable};
 use rc_formats::level::{ClassEntry, TextureEntry};
@@ -875,6 +875,7 @@ fn pose_actors(rt: &mut SceneRuntime, player: &ScenePlayer, out: &SceneTick, lev
 
 /// Records, palettes, transforms and visibility of the actors after a frame.
 fn upload(mut commands: Commands, mut rt: ResMut<SceneRuntime>, active: Res<ActiveScene>, mut buffers: ResMut<Assets<ShaderBuffer>>, mut q: Query<(&mut Transform, &mut Visibility), Without<Camera3d>>) {
+    let _system_time = crate::performance::system_scope("scene_render.upload");
     let rt = &mut *rt;
     // The glow list: an actor's +0x90 while mode 0x10 (`moby_lod::glow_word`; Clank's pulse), written when it changes.
     if let Some(extra) = &rt.extra {

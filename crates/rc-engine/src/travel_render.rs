@@ -50,7 +50,7 @@ use crate::scene_render::ActiveScene;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::ClearColorConfig;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::level::{ClassEntry, TextureEntry};
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass};

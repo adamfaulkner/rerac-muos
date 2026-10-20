@@ -66,7 +66,7 @@ use crate::moby_anim::MobyAnim;
 use crate::moby_render::{self, ExtraMobys, MobyMaterial, MobyOcclusion};
 use anyhow::{anyhow, Context, Result};
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::gadget;
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass, MobyFrame, Rows};
@@ -499,6 +499,7 @@ fn place(a: &mut MobyAttach, host_class: &MobyAnimClass, host: &AnimState, snap:
 /// position as `HeroItemsAttach` placed them) and the back items' animation is the hero's (`Hero::back`: pack
 /// and Clank, with Clank's fidgets); the back items are placed here.
 fn update(attach: Option<ResMut<MobyAttach>>, anim: Option<Res<MobyAnim>>, level: Res<crate::Level>, play: Option<Res<crate::gameplay::Play>>) {
+    let _system_time = crate::performance::system_scope("moby_attach.update");
     let (Some(mut a), Some(anim)) = (attach, anim) else { return };
     // `FUN_0022fec0`: every item copies Ratchet's +0x38..0x3f (light sets, cross-fade, ambient) every frame, so they
     // follow `HeroEnvLighting`.
@@ -648,6 +649,7 @@ fn upload(
     mut commands: Commands,
     point_lights: Option<Res<moby_render::PointLightFrame>>,
 ) {
+    let _system_time = crate::performance::system_scope("moby_attach.upload");
     let Some(mut a) = attach else { return };
     if a.uploaded == Some(a.ticks) { return; }
     a.uploaded = Some(a.ticks);
@@ -663,7 +665,14 @@ fn upload(
     let mut records = Vec::with_capacity(a.items.len() * moby_render::EXTRA_RECORD_SIZE);
     let a = &mut *a;
     for (slot, item) in a.items.iter_mut().enumerate() {
-        let f = moby_anim::evaluate_posed(&item.anim, &item.state, item.snapshot.as_ref(), &[], &item.mods);
+        // Hidden equipment still advances in `update`; evaluate its render
+        // palette only when a draw can use it. A newly visible item receives
+        // its current pose in this same upload, with no stale-pose frame.
+        if item.visible {
+            let f = moby_anim::evaluate_posed(&item.anim, &item.state, item.snapshot.as_ref(), &[], &item.mods);
+            let at = item.base as usize * 64;
+            for (k, b) in f.iter().take(item.slots as usize).flat_map(|r| r.iter().flatten().flat_map(|v| v.to_le_bytes())).enumerate() { palette[at + k] = b; }
+        }
         // The game's glow word (mode bit 0x10 set by `0x2278c0` every frame) onto the item's glow packets.
         if let Some(g) = item.glow.filter(|&g| item.glow_written != Some(g)) {
             item.glow_written = Some(g);
@@ -673,8 +682,6 @@ fn upload(
             item.gold_written = Some(item.gold);
             a.extra.set_gold(&mut commands, slot as u32, item.o_class as i32, item.gold);
         }
-        let at = item.base as usize * 64;
-        for (k, b) in f.iter().take(item.slots as usize).flat_map(|r| r.iter().flatten().flat_map(|v| v.to_le_bytes())).enumerate() { palette[at + k] = b; }
         let lights: Option<light::MobyLights> = lighting.map(|l| light::moby_lights(&item.rows, &l.bank, a.host_light, a.host_ambient, 0x80));
         let model = model_of(item);
         let mut rec = moby_render::extra_record(&model, lights.as_ref(), item.base);
@@ -685,9 +692,11 @@ fn upload(
             moby_render::write_point_light(&mut rec, moby_render::point_light_merge(&pl.0, item.position, &rows));
         }
         records.extend_from_slice(&rec);
-        let t = Transform::from_matrix(model);
-        for &e in &item.entities {
-            if let Ok(mut tr) = transforms.get_mut(e) { *tr = t; }
+        if item.visible {
+            let t = Transform::from_matrix(model);
+            for &e in &item.entities {
+                if let Ok(mut tr) = transforms.get_mut(e) { tr.set_if_neq(t); }
+            }
         }
     }
     crate::asset_write::set_buffer(&mut buffers, &a.extra.palette, &palette);
@@ -774,6 +783,7 @@ fn rope_draw(
     mut images: ResMut<Assets<Image>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
 ) {
+    let _system_time = crate::performance::system_scope("moby_attach.rope_draw");
     // A runtime level change (crate::level_switch): the rope's entity is gone.
     if generation.is_changed() { *st = RopeGfx::default(); }
     let Some(play) = play else { return };

@@ -16,5 +16,9 @@
 # Rust
 /target/
 
+# Python tooling
+__pycache__/
+*.pyc
+
 # Release packages (tools/package/package.sh)
 /dist/

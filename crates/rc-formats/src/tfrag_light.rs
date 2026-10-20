@@ -163,24 +163,39 @@ pub mod ps2 {
     pub const ONE: u32 = 0x3f80_0000;
 
     fn exp(x: u32) -> i32 { ((x >> 23) & 0xff) as i32 }
-    fn man(x: u32) -> u64 { ((x & 0x7f_ffff) | 0x80_0000) as u64 }
+    fn man(x: u32) -> u32 { (x & 0x7f_ffff) | 0x80_0000 }
 
     /// Packs `sign * mag * 2^(lsb_exp)` (mag > 0, lsb_exp = biased exponent of mag's bit 23),
     /// truncating to 24 significant bits.
-    fn pack(sign: u32, mag: u64, lsb_exp: i32) -> u32 {
-        let k = 63 - mag.leading_zeros() as i32;
+    fn pack(sign: u32, mag: u32, lsb_exp: i32) -> u32 {
+        let k = 31 - mag.leading_zeros() as i32;
         let e = lsb_exp + (k - 23);
         let m = if k >= 23 { mag >> (k - 23) } else { mag << (23 - k) };
-        if e > 255 { sign | MAX } else if e < 1 { sign } else { sign | (e as u32) << 23 | (m as u32 & 0x7f_ffff) }
+        if e > 255 { sign | MAX } else if e < 1 { sign } else { sign | (e as u32) << 23 | (m & 0x7f_ffff) }
     }
 
+    // Products and quotients below have either 24 or 25 significant bits.
+    // Their bit 24 is the complete normalization shift: avoid the general
+    // leading-zero count and variable left/right normalization in `pack`.
+    #[inline]
+    fn pack_product(sign: u32, mag: u32, lsb_exp: i32) -> u32 {
+        let shift = mag >> 24;
+        let e = lsb_exp + shift as i32;
+        if e > 255 { sign | MAX } else if e < 1 { sign } else { sign | (e as u32) << 23 | ((mag >> shift) & 0x7f_ffff) }
+    }
+
+    #[inline]
     pub fn mul(a: u32, b: u32) -> u32 {
         let s = (a ^ b) & SIGN;
         if exp(a) == 0 || exp(b) == 0 { return s; }
         // man(a) * man(b) has its binary point at bit 46; bit 23 of (p >> 23) is worth 2^(ea+eb-254).
-        pack(s, (man(a) * man(b)) >> 23, exp(a) + exp(b) - 127)
+        pack_product(s, ((man(a) as u64 * man(b) as u64) >> 23) as u32, exp(a) + exp(b) - 127)
     }
 
+    // These primitives are also used by gameplay in rc-game. Export their
+    // bodies for cross-crate optimization, including constant/zero operands;
+    // the emulated arithmetic and operation order remain unchanged.
+    #[inline]
     pub fn add(a: u32, b: u32) -> u32 {
         let (ea, eb) = (exp(a), exp(b));
         if ea == 0 || eb == 0 {
@@ -191,44 +206,56 @@ pub mod ps2 {
         let (hi, lo) = if ea >= eb { (a, b) } else { (b, a) };
         let d = exp(hi) - exp(lo);
         if d >= 25 { return hi; }
-        let lo = if d >= 1 { lo & (u32::MAX << (d - 1)) } else { lo };
-        let sv = |x: u32, m: u64| if x & SIGN != 0 { -(m as i64) } else { m as i64 };
-        let sum = sv(hi, man(hi) << d) + sv(lo, man(lo));
+        // Align to the larger operand's half-ULP grid, exactly the bits the
+        // PS2 adder retains. The former alignment to the smaller exponent
+        // needed a 48-bit sum; these identical values fit in signed 26 bits.
+        let sv = |x: u32, m: u32| if x & SIGN != 0 { -(m as i32) } else { m as i32 };
+        let sum = sv(hi, man(hi) << 1) + sv(lo, (man(lo) << 1) >> d);
         if sum == 0 { return 0; }
-        pack(if sum < 0 { SIGN } else { 0 }, sum.unsigned_abs(), exp(lo))
+        pack(if sum < 0 { SIGN } else { 0 }, sum.unsigned_abs(), exp(hi) - 1)
     }
 
+    #[inline]
     pub fn sub(a: u32, b: u32) -> u32 { add(a, b ^ SIGN) }
 
     /// DIV: truncated quotient; division by zero gives ±MAX.
+    #[inline]
     pub fn div(a: u32, b: u32) -> u32 {
         let s = (a ^ b) & SIGN;
         if exp(b) == 0 { return s | MAX; }
         if exp(a) == 0 { return s; }
-        let q = (man(a) << 24) / man(b); // in [2^23, 2^25)
-        pack(s, q, exp(a) - exp(b) + 127 - 1)
+        let q = ((man(a) as u64) << 24) / man(b) as u64; // in [2^23, 2^25)
+        pack_product(s, q as u32, exp(a) - exp(b) + 127 - 1)
     }
 
     /// SQRT of |x|, truncated.
+    #[inline]
     pub fn sqrt(x: u32) -> u32 {
         if exp(x) == 0 { return 0; }
         let e = exp(x) - 127;
         let odd = e.rem_euclid(2);
-        let r = isqrt(man(x) << (23 + odd)); // in [2^23, 2^24)
-        pack(0, r, (e - odd) / 2 + 127)
+        let r = isqrt((man(x) as u64) << (23 + odd)); // in [2^23, 2^24)
+        // The root is already a 24-bit significand. Input exponents 1..255
+        // give output exponents 64..191, so neither saturation nor flushing
+        // can apply here. Keep the same truncated integer square root.
+        (((e - odd) / 2 + 127) as u32) << 23 | (r as u32 & 0x7f_ffff)
     }
 
     /// RSQRT a / sqrt(b): the square root is truncated first, then divided.
+    #[inline]
     pub fn rsqrt(a: u32, b: u32) -> u32 { div(a, sqrt(b)) }
 
     /// ITOF12: signed integer / 4096 (truncating integers wider than 24 bits).
+    #[inline]
     pub fn itof12(i: i32) -> u32 {
         if i == 0 { return 0; }
-        pack(if i < 0 { SIGN } else { 0 }, i.unsigned_abs() as u64, 127 + 23 - 12)
+        pack(if i < 0 { SIGN } else { 0 }, i.unsigned_abs(), 127 + 23 - 12)
     }
 
     fn key(x: u32) -> i64 { if x & SIGN != 0 { -((x & MAX) as i64) } else { x as i64 } }
+    #[inline]
     pub fn max(a: u32, b: u32) -> u32 { if key(b) > key(a) { b } else { a } }
+    #[inline]
     pub fn min(a: u32, b: u32) -> u32 { if key(b) < key(a) { b } else { a } }
 
     fn isqrt(n: u64) -> u64 {
@@ -415,6 +442,72 @@ mod tests {
         assert_eq!(ps2::itof12(0x800), f(0.5));
         assert_eq!(ps2::itof12(-4096 * 3), f(-3.0));
         assert_eq!(ps2::mul(f(1e30), f(1e30)), ps2::MAX);
+    }
+
+    #[test]
+    fn ps2_narrow_arithmetic_matches_wide_reference() {
+        // Freeze the former wide integer implementation as an independent
+        // oracle. In particular, IEEE round-to-zero addition is NOT this
+        // model: the PS2 first drops the smaller operand below a half ULP.
+        fn exp(x: u32) -> i32 { ((x >> 23) & 255) as i32 }
+        fn man(x: u32) -> u64 { ((x & 0x7f_ffff) | 0x80_0000) as u64 }
+        fn pack(s: u32, m: u64, base: i32) -> u32 {
+            let k = 63 - m.leading_zeros() as i32;
+            let e = base + k - 23;
+            let m = if k >= 23 { m >> (k - 23) } else { m << (23 - k) };
+            if e > 255 { s | ps2::MAX } else if e < 1 { s } else { s | (e as u32) << 23 | (m as u32 & 0x7f_ffff) }
+        }
+        fn add(a: u32, b: u32) -> u32 {
+            let (ea, eb) = (exp(a), exp(b));
+            if ea == 0 || eb == 0 {
+                return if ea != 0 { a } else if eb != 0 { b } else { a & b & ps2::SIGN };
+            }
+            let (hi, lo) = if ea >= eb { (a, b) } else { (b, a) };
+            let d = exp(hi) - exp(lo);
+            if d >= 25 { return hi; }
+            let lo = if d > 0 { lo & (u32::MAX << (d - 1)) } else { lo };
+            let signed = |x: u32, m: u64| if x & ps2::SIGN != 0 { -(m as i64) } else { m as i64 };
+            let sum = signed(hi, man(hi) << d) + signed(lo, man(lo));
+            if sum == 0 { 0 } else { pack(if sum < 0 { ps2::SIGN } else { 0 }, sum.unsigned_abs(), exp(lo)) }
+        }
+        fn sqrt(x: u32) -> u32 {
+            if exp(x) == 0 { return 0; }
+            let e = exp(x) - 127;
+            let odd = e.rem_euclid(2);
+            let n = man(x) << (23 + odd);
+            let mut r = (n as f64).sqrt() as u64;
+            while r * r > n { r -= 1; }
+            while (r + 1) * (r + 1) <= n { r += 1; }
+            pack(0, r, (e - odd) / 2 + 127)
+        }
+        let check = |a: u32, b: u32| {
+            assert_eq!(ps2::add(a, b), add(a, b), "add {a:08x} {b:08x}");
+            assert_eq!(ps2::sub(a, b), add(a, b ^ ps2::SIGN), "sub {a:08x} {b:08x}");
+            let s = (a ^ b) & ps2::SIGN;
+            let product = if exp(a) == 0 || exp(b) == 0 { s } else { pack(s, (man(a) * man(b)) >> 23, exp(a) + exp(b) - 127) };
+            assert_eq!(ps2::mul(a, b), product, "mul {a:08x} {b:08x}");
+            let quotient = if exp(b) == 0 { s | ps2::MAX } else if exp(a) == 0 { s } else { pack(s, (man(a) << 24) / man(b), exp(a) - exp(b) + 126) };
+            assert_eq!(ps2::div(a, b), quotient, "div {a:08x} {b:08x}");
+            assert_eq!(ps2::sqrt(a), sqrt(a), "sqrt {a:08x}");
+            assert_eq!(ps2::sqrt(b), sqrt(b), "sqrt {b:08x}");
+        };
+        // Every exponent pair, both signs, and mantissa edges exercise
+        // cancellation, guard-bit gaps, denormals and extended exponent 255.
+        for ea in 0..256u32 {
+            for eb in 0..256u32 {
+                for ma in [0, 1, 0x3f_ffff, 0x7f_ffff] {
+                    for mb in [0, 1, 0x40_0000, 0x7f_ffff] {
+                        for sign in [0, ps2::SIGN] { check(ea << 23 | ma, eb << 23 | mb | sign); }
+                    }
+                }
+            }
+        }
+        let mut rng = 0x7d42_ef19u32;
+        let mut next = || { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; rng };
+        for _ in 0..1_000_000 { check(next(), next()); }
+        for x in [i32::MIN, -16_777_217, -1, 1, 16_777_217, i32::MAX] {
+            assert_eq!(ps2::itof12(x), pack(if x < 0 { ps2::SIGN } else { 0 }, x.unsigned_abs() as u64, 138));
+        }
     }
 
     #[test]

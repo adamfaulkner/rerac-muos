@@ -179,7 +179,10 @@ fn tag_camera(mut commands: Commands, cams: Query<Entity, Untagged>) {
 /// After each game tick: Ratchet's shadow (gate, pitch, direction 1, slab) and direction 0. While a scene runs, every
 /// frame of it (the game's scene update, also during its blocking waits): the actors' slabs, on the pose they are
 /// drawn with this frame (crate::scene_render::actor_mobys wrote it into their table mobys just before).
-pub fn shadow_tick(play: Option<ResMut<Play>>, level: Res<crate::Level>, game: Option<ResMut<ShadowGame>>, active: Option<Res<crate::scene_render::ActiveScene>>) {
+pub fn shadow_tick(settings: Res<ShadowSettings>, play: Option<ResMut<Play>>, level: Res<crate::Level>, game: Option<ResMut<ShadowGame>>, active: Option<Res<crate::scene_render::ActiveScene>>) {
+    // These slabs/directions are consumed only by shadow collection. Leave the
+    // last counter untouched so enabling shadows refreshes before collection.
+    if !settings.enabled { return; }
     let (Some(mut play), Some(mut sg)) = (play, game) else { return };
     let counter = play.game.counter;
     let ticked = sg.counter != Some(counter);

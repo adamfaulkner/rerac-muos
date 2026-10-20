@@ -11,7 +11,7 @@ pub struct DrawStatsPlugin;
 
 impl Plugin for DrawStatsPlugin {
     fn build(&self, app: &mut App) {
-        if !std::env::var("RC_DRAW_STATS").is_ok_and(|v| v.trim() == "1") { return; }
+        if !std::env::var("RC_DRAW_STATS").is_ok_and(|v| v.trim() == "1") && !crate::performance::diagnostics_enabled() { return; }
         app.add_systems(
             Last,
             (
@@ -35,7 +35,7 @@ impl Plugin for DrawStatsPlugin {
             Last,
             (
                 changes::<Image>,
-                changes::<bevy::render::storage::ShaderBuffer>,
+                changes::<crate::render_data::ShaderBuffer>,
                 changes::<Mesh>,
                 changes::<crate::tfrag_render::TfragMaterial>,
                 changes::<crate::tie_render::TieMaterial>,
@@ -80,9 +80,9 @@ fn changes<A: Asset>(mut ev: MessageReader<AssetEvent<A>>, mut acc: Local<(u64, 
 
 /// The shader buffers modified in the last 300 frames: changes, byte size and label, most changed first.
 fn buffer_detail(
-    mut ev: MessageReader<AssetEvent<bevy::render::storage::ShaderBuffer>>,
-    assets: Res<Assets<bevy::render::storage::ShaderBuffer>>,
-    mut acc: Local<(u64, std::collections::HashMap<AssetId<bevy::render::storage::ShaderBuffer>, u64>)>,
+    mut ev: MessageReader<AssetEvent<crate::render_data::ShaderBuffer>>,
+    assets: Res<Assets<crate::render_data::ShaderBuffer>>,
+    mut acc: Local<(u64, std::collections::HashMap<AssetId<crate::render_data::ShaderBuffer>, u64>)>,
 ) {
     acc.0 += 1;
     for e in ev.read() {

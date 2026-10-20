@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::ShaderType;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::window::{PresentMode, PrimaryWindow};
 use rc_formats::level::LevelCore;
 use rc_formats::texture::{self, Texture};
@@ -138,7 +138,15 @@ struct TfragCullInfo {
 /// Everything `update_tfrag_modes` needs, plus the buffer it writes.
 #[derive(Resource)]
 pub struct TfragLodState {
+    #[cfg(feature = "vertex-data-textures")]
+    decision_cache: crate::world_lod_cache::DecisionCache,
+    #[cfg(feature = "vertex-data-textures")]
+    cached_hist: [usize; 8],
     pub modes: Handle<ShaderBuffer>,
+    #[cfg(feature = "vertex-data-textures")]
+    cpu_modes: Vec<u32>,
+    #[cfg(feature = "vertex-data-textures")]
+    draw_revision: u64,
     tfrags: Vec<TfragCullInfo>,
     draw: Vec<Tfrag>,
     /// Per tfrag: the load-time occlusion word (header 0x3a/0x3b, `crate::occlusion`).
@@ -154,6 +162,21 @@ pub struct TfragLodState {
 }
 
 impl TfragLodState {
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn use_highest_detail(&mut self) { self.force_lod0 = true; }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn draw_revision(&self) -> u64 { self.draw_revision }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn drawn_list(&self, fragment: usize) -> Option<u32> {
+        match *self.cpu_modes.get(fragment)? {
+            MODE_CULLED => None,
+            6 => Some(2),
+            8 | 10 => Some(1),
+            _ => Some(0),
+        }
+    }
     /// crate::world_lights: the tfrags' nibble lists and the bank bytes, into the buffer after the modes.
     pub fn set_point_lights(&mut self, lists: &[u16], bank: &[u8], buffers: &mut Assets<ShaderBuffer>) {
         let n = self.tfrags.len().max(1);
@@ -191,7 +214,15 @@ impl TfragLodState {
         // `draw_mode` only needs the header; keep header-only copies.
         let draw = level.tfrags.iter().map(|t| Tfrag { header: t.header, ..Default::default() }).collect();
         TfragLodState {
+            #[cfg(feature = "vertex-data-textures")]
+            decision_cache: crate::world_lod_cache::DecisionCache::new("terrain"),
+            #[cfg(feature = "vertex-data-textures")]
+            cached_hist: [0; 8],
             modes,
+            #[cfg(feature = "vertex-data-textures")]
+            cpu_modes: vec![MODE_CULLED; n],
+            #[cfg(feature = "vertex-data-textures")]
+            draw_revision: 0,
             tfrags,
             draw,
             occl: level.occlusion.objects.tfrag.clone(),
@@ -270,7 +301,7 @@ fn tfrag_proc(info: &TfragCullInfo, t: &Tfrag, cam: Vec3, rows: [Vec3; 3], thres
     t.draw_mode(p.z, thresholds).mscal() as u32
 }
 
-fn update_tfrag_modes(
+pub(crate) fn update_tfrag_modes(
     state: Option<ResMut<TfragLodState>>,
     occl: Option<ResMut<crate::occlusion::OcclusionFrame>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
@@ -278,6 +309,7 @@ fn update_tfrag_modes(
     (time, gfx): (Res<Time>, Res<crate::graphics::GraphicsSettings>),
     mut last_print: Local<f32>,
 ) {
+    let _system_time = crate::performance::system_scope("tfrag_lod.update_tfrag_modes");
     let (Some(mut state), Some((cam, proj))) = (state, cams.iter().next()) else { return };
     // The Detail distance option (crate::graphics) scales the thresholds `trunc(D·1024)`; ×1 is the game's exactly.
     let scale = gfx.detail.lod_scale();
@@ -288,9 +320,19 @@ fn update_tfrag_modes(
     let (eye, [fwd, left, up]) = (game_camera::game_eye(cam), game_camera::game_rows(cam));
     let rows = [-left, -up, fwd];
     let cam_raw = eye * UNITS;
+    let mask = occl.as_ref().map(|o| o.mask);
+    #[cfg(feature = "vertex-data-textures")]
+    let cache_inputs = crate::world_lod_cache::Inputs::new(state.modes.id(), eye, rows,
+        [tans.0, tans.1, far, scale], [0.0; 4], mask, false);
+    #[cfg(feature = "vertex-data-textures")]
+    if let Some(counts) = state.decision_cache.lookup(cache_inputs) {
+        if let Some(mut o) = occl { o.tfrags = counts; }
+        let hist = state.cached_hist;
+        report_histogram(&mut state, hist, counts.occluded, time.elapsed_secs(), &mut last_print);
+        return;
+    }
     let mut hist = [0usize; 8];
     let mut occluded = 0;
-    let mask = occl.as_ref().map(|o| o.mask);
     let modes: Vec<u32> = state
         .tfrags
         .iter()
@@ -309,15 +351,27 @@ fn update_tfrag_modes(
             m
         })
         .collect();
+    #[cfg(feature = "vertex-data-textures")]
+    {
+        if state.cpu_modes != modes {
+            state.cpu_modes.clone_from(&modes);
+            state.draw_revision = state.draw_revision.wrapping_add(1);
+        }
+    }
     let mut d = bytemuck_u32(&modes);
     if d.is_empty() { d.resize(4, 0); }
     d.extend_from_slice(&state.tail);
     crate::asset_write::set_buffer(&mut buffers, &state.modes, &d);
-    if let Some(mut o) = occl {
-        o.tfrags = crate::occlusion::CullCounts { occluded, culled: hist[0] - occluded, drawn: modes.len() - hist[0] };
-    }
-    if hist != state.last_hist && time.elapsed_secs() - *last_print >= 1.0 {
-        *last_print = time.elapsed_secs();
+    let counts = crate::occlusion::CullCounts { occluded, culled: hist[0] - occluded, drawn: modes.len() - hist[0] };
+    if let Some(mut o) = occl { o.tfrags = counts; }
+    #[cfg(feature = "vertex-data-textures")]
+    { state.cached_hist = hist; state.decision_cache.store(cache_inputs, counts); }
+    report_histogram(&mut state, hist, occluded, time.elapsed_secs(), &mut last_print);
+}
+
+fn report_histogram(state: &mut TfragLodState, hist: [usize; 8], occluded: usize, now: f32, last_print: &mut f32) {
+    if hist != state.last_hist && now - *last_print >= 1.0 {
+        *last_print = now;
         state.last_hist = hist;
         println!("tfrag modes: culled {} ({occluded} occluded), clip {}, LOD2 {}, 0x8 {}, 0xa {}, 0xe {}, 0x10 {}, 0x14 {}", hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
     }
@@ -328,6 +382,65 @@ fn bytemuck_u32(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn cached_terrain_updates_match_fresh_modes_and_light_tail() {
+        let make = |cached| {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins).init_resource::<crate::graphics::GraphicsSettings>();
+            let mut buffers = Assets::<ShaderBuffer>::default();
+            let tail = vec![0u8; 12 + crate::world_lights::BANK_BYTES];
+            let modes = buffers.add(ShaderBuffer::new(&vec![0; 12 + tail.len()], RenderAssetUsages::default()));
+            let fwd = game_camera::game_rows(&Transform::default())[0];
+            let tfrags = [10.0, 30.0, 700.0].map(|d| {
+                let c = fwd * (d * UNITS);
+                TfragCullInfo { sphere: [c.x, c.y, c.z, 1024.0], corners: std::array::from_fn(|k| c + Vec3::new(if k&1==0 {-1024.0} else {1024.0}, if k&2==0 {-1024.0} else {1024.0}, if k&4==0 {-1024.0} else {1024.0})) }
+            }).into_iter().collect();
+            let block = TfragBlockHeader { unknown_8: 16.0, ..Default::default() };
+            let mut state = TfragLodState { decision_cache: crate::world_lod_cache::DecisionCache::new("terrain-fixture"),
+                cached_hist: [0;8], modes, cpu_modes: vec![MODE_CULLED;3], draw_revision: 0, tfrags,
+                draw: vec![Tfrag::default();3], occl: vec![OcclBits::ALWAYS;3], thresholds: block.lod_thresholds_raw(),
+                block, force_lod0: false, last_hist: [0;8], tail };
+            state.decision_cache.set_enabled(cached);
+            app.world_mut().spawn((Camera3d::default(), Transform::default(), Projection::Perspective(PerspectiveProjection::default())));
+            app.insert_resource(buffers).insert_resource(state).add_systems(Update, update_tfrag_modes);
+            app
+        };
+        let mut cached = make(true);
+        let mut fresh = make(false);
+        for frame in 0..96 {
+            for app in [&mut cached, &mut fresh] {
+                let world = app.world_mut();
+                let mut state = world.remove_resource::<TfragLodState>().unwrap();
+                let mut buffers = world.resource_mut::<Assets<ShaderBuffer>>();
+                if frame % 15 == 0 {
+                    let mut bank = [0u8; crate::world_lights::BANK_BYTES];bank[0] = frame as u8;
+                    state.set_point_lights(&[0xffff, frame as u16, 0xffff], &bank, &mut buffers);
+                }
+                if frame == 72 {
+                    let len = buffers.get(&state.modes).unwrap().data.as_ref().unwrap().len();
+                    state.modes = buffers.add(ShaderBuffer::new(&vec![0;len], RenderAssetUsages::default()));
+                }
+                world.insert_resource(state);
+                world.resource_mut::<crate::graphics::GraphicsSettings>().detail = if frame / 24 % 2 == 0 { crate::graphics::Detail::Original } else { crate::graphics::Detail::Reduced };
+                let mut query = world.query_filtered::<(&mut Transform, &mut Projection), With<Camera3d>>();
+                for (mut transform, mut projection) in query.iter_mut(world) {
+                    transform.translation.x = (frame / 8) as f32 * 0.25;
+                    transform.rotation = Quat::from_rotation_y((frame / 16) as f32 * 0.05);
+                    if let Projection::Perspective(p) = &mut *projection { p.fov = 1.0 + (frame / 20) as f32 * 0.03; p.far = 100.0 + (frame / 32) as f32 * 100.0; }
+                }
+                app.update();
+            }
+            let x = cached.world().resource::<TfragLodState>();
+            let y = fresh.world().resource::<TfragLodState>();
+            assert_eq!(x.cpu_modes, y.cpu_modes, "frame{frame}");assert_eq!(x.draw_revision, y.draw_revision);
+            assert_eq!(cached.world().resource::<Assets<ShaderBuffer>>().get(&x.modes).unwrap().data,
+                fresh.world().resource::<Assets<ShaderBuffer>>().get(&y.modes).unwrap().data, "frame{frame}: all mode/light bytes");
+        }
+        assert!(cached.world().resource::<TfragLodState>().decision_cache.window_hits() > 0);
+        println!("terrain LOD cache: fresh-exact modes, revisions and light-tail bytes across camera/projection/far/detail/buffer changes");
+    }
 
     const NOVALIS_FOG: LevelFog =
         LevelFog { color: [105, 127, 180], near_dist: 0.0, far_dist: 245760.0, near_intensity: 255.0, far_intensity: 102.0 };

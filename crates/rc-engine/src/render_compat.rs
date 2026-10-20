@@ -36,7 +36,9 @@ impl Plugin for NativeRenderPlugin {
         } else { RenderCreation::Automatic(Box::new(settings)) };
         #[cfg(any(not(feature = "gles"), target_arch = "wasm32"))]
         let creation = RenderCreation::Automatic(Box::new(settings));
-        app.add_plugins(RenderPlugin { render_creation: creation, ..default() });
+        let synchronous_pipeline_compilation = std::env::var("RC_PIPELINE_SYNC").as_deref() == Ok("1");
+        if synchronous_pipeline_compilation { println!("render pipelines: synchronous compilation enabled"); }
+        app.add_plugins(RenderPlugin { render_creation: creation, synchronous_pipeline_compilation, ..default() });
     }
 }
 
@@ -77,6 +79,29 @@ fn create_gl_renderer(app: &App, settings: &WgpuSettings) -> RenderCreation {
     // environment-map generators at >=6; their read/write rgba16f images are
     // not portable GLSL ES. Keep compute/storage buffers fully available.
     limits.max_storage_textures_per_shader_stage = limits.max_storage_textures_per_shader_stage.min(4);
+    #[cfg(feature = "vertex-data-textures")]
+    {
+        if limits.max_sampled_textures_per_shader_stage < 8 {
+            eprintln!("error: integer vertex data needs at least 8 sampled textures per shader stage; adapter exposes {}", limits.max_sampled_textures_per_shader_stage);
+            std::process::exit(2);
+        }
+        // Use Bevy's existing uniform-mesh/CPU-preparation path. This lowers
+        // requested limits; it never advertises vertex SSBOs the driver lacks.
+        // Native diagnostic: separate texture-reader differences from Bevy's
+        // uniform-mesh fallback. Retain only actual adapter limits; this never
+        // grants a Mali device storage support that it does not report.
+        if std::env::var("RC_VERTEX_DATA_KEEP_STORAGE").as_deref() == Ok("1") {
+            info!("vertex-data diagnosis: retaining actual storage limit {}", limits.max_storage_buffers_per_shader_stage);
+        } else {
+            limits.max_storage_buffers_per_shader_stage = 0;
+            limits.max_dynamic_storage_buffers_per_pipeline_layout = 0;
+            limits.max_storage_textures_per_shader_stage = 0;
+            // Bevy sizes its uniform-mesh array from this requested limit.
+            // Large arrays substantially increase measured allocator use in
+            // zero-storage runs. Smaller batches retain every mesh and instance.
+            limits.max_uniform_buffer_binding_size = limits.max_uniform_buffer_binding_size.min(16 * 1024);
+        }
+    }
     let mut features = if matches!(settings.priority, WgpuSettingsPriority::Functionality) {
         adapter.features()
     } else { wgpu::Features::empty() };
@@ -109,8 +134,24 @@ fn create_gl_renderer(app: &App, settings: &WgpuSettings) -> RenderCreation {
 
 pub struct RenderCompatPlugin;
 
+/// Bevy discovers import dependencies before shader definitions are applied,
+/// so even the ordinary storage path must retain this conditional WGSL import.
+#[derive(Resource)]
+struct VertexDataShader {
+    _shader: Handle<bevy::shader::Shader>,
+    _atlas: Handle<bevy::shader::Shader>,
+    _actors: Handle<bevy::shader::Shader>,
+}
+
 impl Plugin for RenderCompatPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        let shader = app.world().resource::<AssetServer>().load("shaders/vertex_data.wgsl");
+        let atlas = app.world().resource::<AssetServer>().load("shaders/world_atlas.wgsl");
+        let actors = app.world().resource::<AssetServer>().load("shaders/actor_data.wgsl");
+        app.insert_resource(VertexDataShader { _shader: shader, _atlas: atlas, _actors: actors });
+        #[cfg(feature = "vertex-data-textures")]
+        app.add_plugins(crate::vertex_data::VertexDataPlugin);
+    }
 
     fn finish(&self, app: &mut App) {
         let Some(adapter) = app.world().get_resource::<RenderAdapter>() else { return };
@@ -118,13 +159,35 @@ impl Plugin for RenderCompatPlugin {
         let gl = adapter_info.backend == wgpu::Backend::Gl;
         GLES.store(gl, Ordering::Relaxed);
         if gl {
+            info!("GL adapter: {}; vendor {}; device type {:?}", adapter_info.name, adapter_info.vendor, adapter_info.device_type);
             let limits = app.world().resource::<RenderDevice>().limits();
+            info!("GL uniform binding limit: {} bytes", limits.max_uniform_buffer_binding_size);
             if let Err(reason) = check_gl_requirements(&adapter_info.driver_info, limits.max_storage_buffers_per_shader_stage) {
                 eprintln!("error: GL renderer cannot run ReRAC: {reason}");
                 std::process::exit(2);
             }
             info!("GL renderer: {}; {} storage buffers per shader stage; PS2 screen-space interpolation compatibility enabled",
                 adapter_info.driver_info, limits.max_storage_buffers_per_shader_stage);
+            if cfg!(feature = "vertex-data-textures") && limits.max_storage_buffers_per_shader_stage == 0 {
+                crate::hidden_world::install(app);
+            }
+            #[cfg(feature = "vertex-data-textures")]
+            if limits.max_storage_buffers_per_shader_stage == 0 {
+                let mut settings = app.sub_app_mut(bevy::render::RenderApp).world_mut()
+                    .resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>();
+                if std::env::var("RC_MESH_SLAB_DEFAULT_NODES").as_deref() != Ok("1") {
+                    settings.max_allocation_nodes = 16 * 1024;
+                }
+                // On Mali, a tiny update to a shared index/vertex buffer can
+                // wait for the entire static world that used it. Dedicated
+                // allocations also let changed meshes retire their old GPU
+                // buffers without overwriting data still in flight.
+                if std::env::var("RC_MESH_SLAB_SHARED").as_deref() != Ok("1") {
+                    settings.large_threshold = 0;
+                }
+                info!("GL mesh slabs: {} bookkeeping nodes per slab; capacity overflow allocates another slab", settings.max_allocation_nodes);
+                info!("GL mesh buffers: dedicated allocation threshold {} bytes", settings.large_threshold);
+            }
             install_gl_fallback_images(app);
             view_bindings::install(app);
             // EGL owns one serialized GL context. Keep GPU preparation and the
@@ -144,7 +207,11 @@ impl Plugin for RenderCompatPlugin {
                     });
                 }
                 info!("GL render schedules: single threaded (one EGL context)");
+            } else {
+                info!("GL render schedules: parallel preparation; backend serializes the shared EGL context");
             }
+            #[cfg(feature = "vertex-data-textures")]
+            crate::handheld_profile::configure_main_schedules(app);
         }
     }
 }
@@ -163,7 +230,7 @@ fn check_gl_requirements(version: &str, storage_buffers: u32) -> Result<(), Stri
     if !matches!((major, minor), (Some(a), Some(b)) if (a, b) >= required) {
         return Err(format!("OpenGL ES 3.2 (or desktop OpenGL 4.3) is required; driver reports {version:?}"));
     }
-    if storage_buffers < 8 {
+    if !cfg!(feature = "vertex-data-textures") && storage_buffers < 8 {
         return Err(format!("at least 8 storage buffers per shader stage are required; adapter exposes {storage_buffers}"));
     }
     Ok(())
@@ -172,6 +239,13 @@ fn check_gl_requirements(version: &str, storage_buffers: u32) -> Result<(), Stri
 /// Both stages must agree on their varying interface. Call from materials whose
 /// shaders contain screen-space linear attributes (colour, fog, and sky UV).
 pub fn specialize(descriptor: &mut RenderPipelineDescriptor) {
+    #[cfg(feature = "vertex-data-textures")]
+    {
+        descriptor.vertex.shader_defs.push("RERAC_VERTEX_DATA_TEXTURES".into());
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            fragment.shader_defs.push("RERAC_VERTEX_DATA_TEXTURES".into());
+        }
+    }
     if GLES.load(Ordering::Relaxed) {
         descriptor.vertex.shader_defs.push("RERAC_GLES".into());
         if let Some(fragment) = descriptor.fragment.as_mut() {
@@ -317,7 +391,11 @@ mod tests {
     fn gl_requirements_use_actual_driver_version_and_limits() {
         for version in ["OpenGL ES 3.2 Mesa 25.3.6", "OpenGL ES 3.2 V@123", "4.3 (Core Profile) Mesa", "4.6.0 NVIDIA"] {
             assert!(super::check_gl_requirements(version, 8).is_ok(), "{version}");
-            assert!(super::check_gl_requirements(version, 7).unwrap_err().contains("storage buffers"));
+            if cfg!(feature = "vertex-data-textures") {
+                assert!(super::check_gl_requirements(version, 0).is_ok());
+            } else {
+                assert!(super::check_gl_requirements(version, 7).unwrap_err().contains("storage buffers"));
+            }
         }
         for version in ["OpenGL ES 3.1 Mesa", "OpenGL ES 2.0", "4.2 (Core Profile)", "unknown"] {
             assert!(super::check_gl_requirements(version, 16).unwrap_err().contains("OpenGL ES 3.2"));

@@ -12,8 +12,8 @@ RUN dnf install -y \
         libxkbcommon-devel libxkbcommon-x11 wayland-devel \
         mesa-libEGL-devel mesa-libGL-devel mesa-dri-drivers mesa-vulkan-drivers \
         vulkan-loader vulkan-tools glx-utils \
-        xorg-x11-server-Xvfb xorg-x11-xauth weston \
-        python3 python3-pillow gdb perf procps-ng strace \
+        xorg-x11-server-Xvfb xorg-x11-server-Xwayland xorg-x11-xauth weston \
+        python3 python3-pillow gdb perf procps-ng strace openssh-clients sshpass zstd \
     && dnf clean all
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin

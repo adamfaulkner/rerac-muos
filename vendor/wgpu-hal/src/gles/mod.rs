@@ -96,6 +96,9 @@ mod device;
 mod fence;
 mod queue;
 
+#[cfg(gles_with_std)]
+pub use queue::request_draw_finish_profile;
+
 pub use fence::Fence;
 
 #[cfg(not(any(windows, webgl)))]

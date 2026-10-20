@@ -6,6 +6,9 @@ below assume this checkout's root. Follow current user/session instructions for
 model roles, delegation and commits; historical orchestration notes are not
 current operating instructions. Start with the [handoff](docs/workflows/codex-handoff.md).
 
+For RG40XX H / muOS tasks, read the [port plan and task queue](docs/plan/rg40xxh-muos.md)
+and the [verified hardware-access workflow](docs/workflows/handheld.md).
+
 ## Environment and state
 
 - Run builds, tests, profiling and dependency installation **inside dev
@@ -28,6 +31,16 @@ current operating instructions. Start with the [handoff](docs/workflows/codex-ha
 - Keep frozen binaries, matching assets/manifests and evidence under `work/`
   intact. Choose new artifact/output names for new candidates. Ignored local
   reports are evidence, not the only documentation of how to reproduce a task.
+- On the RG40XX H, use **SD2 (`/mnt/sdcard`) as the main drive for ReRAC
+  reads and writes**, per the user's instruction. Verify SD2 is mounted before
+  writing; do not fall back to SD1 or internal storage. Keep task files under
+  `/mnt/sdcard/rerac/`, with uniquely named lab runs and cleanup manifests;
+  keep user data/saves separate from disposable lab files. Read installed OS
+  and PortMaster inputs in place when required. See the
+  [device storage policy](docs/workflows/handheld.md#device-storage-and-cleanup).
+  Do not scatter loose task files at either card root. Retain an exact-path
+  inventory of device artifacts and their cleanup status in the host evidence
+  and handoff; cleanup must preserve shared releases and user content.
 
 ## Build and test
 

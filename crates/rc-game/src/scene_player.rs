@@ -577,7 +577,7 @@ mod tests {
                     unknown_08: 0,
                     track_offset: 0,
                     frame_offsets: vec![0; frames as usize],
-                    sequence: MobySequence { header: MobySequenceHeader { frame_count: frames, ..Default::default() }, frames: vec![frame; frames as usize], triggers: vec![] },
+                    sequence: MobySequence { header: MobySequenceHeader { frame_count: frames, ..Default::default() }, frames: vec![frame; frames as usize].into(), triggers: vec![] },
                     positions: (0..frames as usize).map(|f| [2.0 * (i * 48 + f) as f32, 1.0, 2.0, 0.0]).collect(),
                 };
                 let sub = Subtitle { start: 100, end: 150, text_offsets: [0; 5], pad: 0, text: [b"en".to_vec(), b"fr".to_vec(), b"de".to_vec(), b"es".to_vec(), b"it".to_vec()] };

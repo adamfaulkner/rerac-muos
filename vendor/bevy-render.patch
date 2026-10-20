@@ -1,0 +1,55 @@
+diff --git a/vendor/bevy-render/src/mesh/allocator.rs b/vendor/bevy-render/src/mesh/allocator.rs
+--- a/vendor/bevy-render/src/mesh/allocator.rs
++++ b/vendor/bevy-render/src/mesh/allocator.rs
+@@ -648,6 +648,7 @@
+     fn small_slab_settings() -> MeshAllocatorSettings {
+         MeshAllocatorSettings {
+             slab_allocator_settings: SlabAllocatorSettings {
++                max_allocation_nodes: 128 * 1024,
+                 min_slab_size: 1024,
+                 max_slab_size: 4096,
+                 large_threshold: 512,
+diff --git a/vendor/bevy-render/src/slab_allocator.rs b/vendor/bevy-render/src/slab_allocator.rs
+--- a/vendor/bevy-render/src/slab_allocator.rs
++++ b/vendor/bevy-render/src/slab_allocator.rs
+@@ -144,6 +144,12 @@
+ /// and performance. You can adjust them as desired for your application. Most
+ /// applications can stick with the default values.
+ pub struct SlabAllocatorSettings {
++    /// Maximum bookkeeping nodes in each slab's offset allocator.
++    ///
++    /// Nodes describe both live allocations and free regions. A full node pool
++    /// causes allocation to spill into another slab; it never drops an item.
++    /// Must be in `4..u32::MAX - 1`. The default preserves upstream's 131,072.
++    pub max_allocation_nodes: u32,
+     /// The minimum size of a slab (hardware buffer), in bytes.
+     ///
+     /// The default value is 1 MiB.
+@@ -179,6 +185,7 @@
+ impl Default for SlabAllocatorSettings {
+     fn default() -> Self {
+         Self {
++            max_allocation_nodes: 128 * 1024,
+             // 1 MiB
+             min_slab_size: 1024 * 1024,
+             // 512 MiB
+@@ -1072,7 +1079,10 @@
+             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
+ 
+         let mut new_slab = GeneralSlab {
+-            allocator: Allocator::new(max_slab_slot_capacity),
++            allocator: {
++                assert!((4..u32::MAX - 1).contains(&settings.max_allocation_nodes));
++                Allocator::with_max_allocs(max_slab_slot_capacity, settings.max_allocation_nodes)
++            },
+             buffer: None,
+             resident_allocations: HashMap::default(),
+             pending_allocations: HashMap::default(),
+@@ -1188,6 +1198,7 @@
+     /// Small slabs, so that a leak shows up as slab growth within a few rounds.
+     fn test_settings() -> SlabAllocatorSettings {
+         SlabAllocatorSettings {
++            max_allocation_nodes: 128 * 1024,
+             // 256 slots.
+             min_slab_size: 1024,
+             // 1024 slots.

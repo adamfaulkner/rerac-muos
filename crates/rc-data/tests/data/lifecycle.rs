@@ -80,6 +80,68 @@ fn lazy_build_then_once_per_process_then_read_from_disk() {
 }
 
 #[test]
+fn unused_eviction_preserves_live_arcs_and_other_roots_then_reloads_exact_bytes() {
+    let a = data_folder("unused-a");
+    let b = data_folder("unused-b");
+    let rel = cache::core_data_rel(1);
+    std::fs::write(b.join(&rel), wad(b'B')).unwrap();
+    let s = Lumps::with_cache_dir(None);
+    let live = s.get(&a, &rel).unwrap();
+    let unused = s.get(&a, &cache::gameplay_rel(1)).unwrap();
+    let released_bytes = unused.len();
+    let unused_weak = Arc::downgrade(&unused);
+    drop(unused);
+    // Same relative path in another root, retained only by the cache.
+    let other = s.get(&b, &rel).unwrap();
+    let other_weak = Arc::downgrade(&other);
+    drop(other);
+    let before = s.stats();
+
+    assert_eq!(s.forget_unused(&a), (1, released_bytes));
+    assert!(unused_weak.upgrade().is_none(), "eviction frees cache-only payloads");
+    assert!(other_weak.upgrade().is_some(), "other roots remain cached");
+    assert_eq!(s.stats(), before, "eviction performs no reads or writes");
+    assert!(Arc::ptr_eq(&live, &s.get(&a, &rel).unwrap()));
+    assert_eq!(&live[..], expected(b'A'));
+    assert_eq!(&s.get(&a, &cache::gameplay_rel(1)).unwrap()[..], expected(b'G'));
+    assert_eq!(s.stats().decompressions, before.decompressions + 1);
+    assert_eq!(&s.get(&b, &rel).unwrap()[..], expected(b'B'));
+
+    // A held Arc remains valid even across an explicit full-root eviction.
+    s.forget(&a);
+    assert_eq!(&live[..], expected(b'A'));
+    assert_eq!(s.forget_unused(&b), (1, live.len()));
+    for root in [a, b] { std::fs::remove_dir_all(root).unwrap(); }
+}
+
+#[test]
+fn unused_eviction_keeps_disk_cache_and_reloads_without_decompression() {
+    let root = data_folder("unused-disk");
+    let c = Cache::new(&root);
+    let s = Lumps::with_cache_dir(Some(c.dir()));
+    let rel = cache::core_data_rel(1);
+    let live = s.get(&root, &rel).unwrap();
+    let bytes = live.len();
+    let weak = Arc::downgrade(&live);
+    assert_eq!(s.forget_unused(&root), (0, 0));
+    assert!(Arc::ptr_eq(&live, &s.get(&root, &rel).unwrap()));
+    drop(live);
+    let disk_bytes = std::fs::read(c.lump_path(&rel)).unwrap();
+    let before = s.stats();
+    assert_eq!(s.forget_unused(&root), (1, bytes));
+    assert!(weak.upgrade().is_none());
+    assert_eq!(s.residency(), (0, 0, 0));
+    assert_eq!(s.forget_unused(&root), (0, 0));
+    assert_eq!(s.stats(), before);
+    assert_eq!(std::fs::read(c.lump_path(&rel)).unwrap(), disk_bytes);
+    assert_eq!(&s.get(&root, &rel).unwrap()[..], expected(b'A'));
+    assert_eq!(s.stats().cache_reads, before.cache_reads + 1);
+    assert_eq!(s.stats().decompressions, before.decompressions);
+    assert_eq!(c.status().unwrap(), Status::Fresh);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn stale_stamp_triggers_a_rebuild() {
     let d = data_folder("stale");
     let c = Cache::new(&d);

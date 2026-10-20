@@ -390,12 +390,16 @@ pub(crate) fn line_tri(fl: u32, d: V3, a_rel: V3, b_rel: V3, v0: V3, v1: V3, v2:
     let e1 = vsub(v1, v0);
     let e2 = vsub(v2, v0);
     let n = cross(e2, e1);
-    let dn = dot_x(d, n);
     let s0 = dot_x(vsub(v0, a_rel), n);
+    // These facing tests depend only on the endpoints and normal. Rejected
+    // triangles need neither the direction dot product nor the quotient;
+    // keep the same signed-zero tests and PS2 arithmetic for every survivor.
+    if fl & 0x10 == 0 && !neg(s0) { return None; }
     let s1 = dot_x(vsub(v0, b_rel), n);
-    let q = div(s0, dn);
-    if fl & 0x10 == 0 && (!neg(s0) || s1 as i32 <= 0) { return None; }
+    if fl & 0x10 == 0 && s1 as i32 <= 0 { return None; }
     if !neg(s0 ^ s1) { return None; }
+    let dn = dot_x(d, n);
+    let q = div(s0, dn);
     let p = vmadds(vsub(a_rel, v0), d, q); // P - v0
     let c0 = dot_x(cross(p, e1), n);
     let c1 = dot_x(cross(e2, p), n);

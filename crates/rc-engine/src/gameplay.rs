@@ -109,7 +109,7 @@ use crate::particle_render::ParticleSim;
 use crate::play_camera::{self, PlayView};
 use bevy::mesh::MeshTag;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::collision::Collision;
 use rc_formats::save_game::{ChunkTables, ItemTables, SaveGameLump};
 use rc_game::game_state::{GameState, SessionState};
@@ -264,13 +264,14 @@ impl Plugin for GameplayPlugin {
                 crate::level_switch::reset::<TickBudget>,
             ),
         );
+        input_map::configure_sampling(app);
         app.insert_resource(if fly { CameraSource::Fly } else { CameraSource::Play })
             .insert_resource(PlayScript(script))
             .init_resource::<PadFrame>()
             .init_resource::<TickBudget>()
             .add_systems(
                 PreUpdate,
-                (setup, input_map::sample_system, set_budget, keys).chain().after(bevy::input::InputSystems),
+                (setup, input_map::sample_system, set_budget, keys).chain().after(bevy::input::InputSystems).after(input_map::InputPhase::Clear),
             )
             .add_systems(FixedUpdate, tick.in_set(GameTick).before(crate::particle_render::tick))
             .add_systems(FixedUpdate, elapsed_frame.after(GameTick).after(crate::menu_render::MenuFrameSet))
@@ -1744,7 +1745,7 @@ fn publish_anim(p: &mut Play, anim: Option<&mut MobyAnim>) {
     let mut s = p.ratchet.state;
     s.skip_advance = true;
     a.instances[k].state = s;
-    a.snapshots[k] = p.ratchet.snapshot.clone();
+    a.snapshots[k].clone_from(&p.ratchet.snapshot);
 }
 
 /// The item tables a load pass reads (the tick's, `w.inventory`): the price records, the vendor list 0x15edd0, the item
@@ -1936,7 +1937,7 @@ fn ratchet_visibility(
 /// Debug: F9 prints the hero, the engine's own Ratchet draw and every moby within 12 units of the hero (id, class,
 /// state, mode bits, collision, position) with the visibility of its generic moby meshes. `RC_MOBY_DUMP_AT=<tick>`
 /// prints it once at the first gameplay tick from that one on (headless runs), `RC_MOBY_DUMP_RADIUS` widens the 12.
-/// F10 (debug): the respawn state, in the format of the PCSX2 probe `work/scratch/respawn_probe.py` (the original's
+/// F10 (debug): the respawn state, in the format of the PCSX2 respawn probe (the original's
 /// memory over PINE), so the two can be compared line by line: the mission bytes (the arrival copy 0x15fc88, the save's
 /// 0x14c050), the checkpoint, this visit's kills 0x1baea4, the never-again bytes 0x1bbb04, the visit death bits
 /// 0x1ba950, the persistent death bits 0x14c190 and the bolt-drop slots 0x14d590 (spawn id / collected).
@@ -2159,6 +2160,7 @@ fn tick(
     mut occl: Option<ResMut<MobyOcclusion>>,
     (mut held, ammo, mut audio, mut hud_feed): HudAudio,
 ) {
+    let _system_time = crate::performance::system_scope("gameplay.tick");
     let Some(mut play) = play else { return };
     // Mode 5's world frames (crate::interact_render: substates 0 / 2) run one tick in the scene form.
     let world_frame = mode.as_ref().is_some_and(|m| !m.state.mode.advances_tick() && m.world_tick);
@@ -2268,7 +2270,10 @@ fn tick(
         }
         // PromptTick 0x278eb8 and this tick's pad for the "use" system (moby_update::interact), before the loop.
         w.svc.interact.begin_tick(hero.loop_in.pad.pressed, hero.state);
-        n_active = sched.tick(&mut w);
+        n_active = {
+            let _system_time = crate::performance::system_scope("gameplay.tick.scheduler");
+            sched.tick(&mut w)
+        };
         // RC_UNPORTED=1: the calls the moby loop met without a port so far (`Services::unported`), every 600 ticks.
         if counter.is_multiple_of(600) && std::env::var("RC_UNPORTED").is_ok_and(|v| v == "1") {
             eprintln!("unported after tick {counter}: {:?}", w.svc.fx.unported);
@@ -2383,7 +2388,10 @@ fn tick(
     // The hero's animation: Ratchet's, or the body moby's while a body is the hero moby (rc_game::hero::bodies).
     let mut anim_ctl = rc_game::hero::anim::HeroAnimCtl { ratchet: p.ratchet.ctl(class), body: &mut p.body_anim, classes: &body_class };
     let sound = if has_audio { Some(&mut sound as &mut rc_game::tick::SoundHook) } else { None };
-    let report = p.game.tick_with_hero_sounds(Some(&input.bytes()), coll, &mut anim_ctl, &mut hooks, &mut hits, sound, &mut hero_sounds);
+    let report = {
+        let _system_time = crate::performance::system_scope("gameplay.tick.game");
+        p.game.tick_with_hero_sounds(Some(&input.bytes()), coll, &mut anim_ctl, &mut hooks, &mut hits, sound, &mut hero_sounds)
+    };
     if let Some(pad) = noclip_pad { noclip_step(p, &pad); }
     // … and back out.
     let g = p.game.item_globals;
@@ -2588,6 +2596,7 @@ fn upload(
     mut point_lights: ResMut<moby_render::PointLightFrame>,
     shadows: Option<Res<crate::shadow_render::ShadowVolumes>>,
 ) {
+    let _system_time = crate::performance::system_scope("gameplay.upload");
     let Some(mut p) = play else { return };
     if p.uploaded == Some(p.game.counter) { return; }
     let none = std::collections::HashSet::new();
@@ -2673,6 +2682,7 @@ fn upload_dynamic(
     point_lights: &[rc_game::point_lights::PointLight],
     deferred: &std::collections::HashSet<usize>,
 ) {
+    let _system_time = crate::performance::system_scope("gameplay.upload_dynamic");
     let m = &lv.mobys;
     let table = &p.game.mobys;
     let first = table.first_dynamic;

@@ -24,7 +24,7 @@ play controls (PS2 pad):  left stick = WASD / arrow keys (Shift: half stick = wa
                           Start/Select, stick clicks L3/R3, d-pad
 engine keys:              Tab = fly camera <-> game camera (the fly camera takes the keys; the pad is neutral) |
                           R = respawn at the level's uid-0 moby | P = print the camera | Esc releases the cursor
-                          F9 = dump the hero and the mobys near him | F10 = the respawn state (compare with work/scratch/respawn_probe.py) | N = noclip (dev builds)";
+                          F9 = dump the hero and the mobys near him | F10 = the respawn state (compare with the PCSX2 respawn probe) | N = noclip (dev builds)";
 
 /// A gamepad stick's scale per axis before the byte, clamped (PCSX2's DualShock 2 default, 133 %). A DualShock 2
 /// reads full on both axes at a full diagonal; a modern pad's round gate gives 0.71 on each, which the game's dead
@@ -40,6 +40,16 @@ const MOUSE_FULL: f32 = 12.0;
 /// This frame's pad read (sampled in `PreUpdate`, used by every tick of the frame).
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct PadFrame(pub PadInput);
+
+/// Observe the platform before frame-exact runs clear live input. Gameplay
+/// samples only after that optional filter, so diagnostics cannot affect play.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputPhase { Observe, Clear }
+
+pub fn configure_sampling(app: &mut App) {
+    app.configure_sets(PreUpdate, (InputPhase::Observe, InputPhase::Clear).chain().after(bevy::input::InputSystems))
+        .add_systems(PreUpdate, trace_system.in_set(InputPhase::Observe));
+}
 
 /// A Bevy stick value in [−1, 1] (y up) → the raw libpad2 byte (y down).
 fn raw_axis(v: f32) -> u8 { (127.5 + 127.5 * v.clamp(-1.0, 1.0)).round().clamp(0.0, 255.0) as u8 }
@@ -131,6 +141,60 @@ pub fn sample_system(
     mut frame: ResMut<PadFrame>,
 ) {
     frame.0 = sample(&keys, &mouse, &motion, gamepads.iter().next());
+}
+
+fn trace_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    gamepads: Query<&Gamepad>,
+    mut trace: Local<Option<bool>>,
+    mut previous: Local<Option<(usize, [u8; 18])>>,
+) {
+    // Observe the real platform adapter even when a deterministic gameplay
+    // script supplies the tick's input. This does not inject or change input.
+    if *trace.get_or_insert_with(|| std::env::var("RC_INPUT_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        let state = (gamepads.iter().count(), sample(&keys, &mouse, &motion, gamepads.iter().next()).bytes());
+        if *previous != Some(state) {
+            println!("platform pad: gamepads {}, libpad2 bytes {:?}", state.0, state.1);
+            *previous = Some(state);
+        }
+    }
+}
+
+/// Exercise the production gilrs/Bevy/libpad2 path without graphics or game
+/// data. JSON packets change only when actual platform state changes; no script
+/// or injected Bevy state supplies the result. The caller bounds this mode.
+pub fn platform_probe() -> anyhow::Result<AppExit> {
+    use std::time::{Duration, Instant};
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, bevy::gilrs::GilrsPlugin))
+        .init_resource::<PadFrame>();
+    configure_sampling(&mut app);
+    app.add_systems(PreUpdate, sample_system.after(InputPhase::Clear));
+    app.finish();
+    app.cleanup();
+    let start = Instant::now();
+    let mut previous = None;
+    let mut packets = 0;
+    let mut connected = false;
+    println!("RERAC_PLATFORM_INPUT {{\"schema\":1,\"kind\":\"ready\",\"limit_seconds\":45}}");
+    while start.elapsed() < Duration::from_secs(45) {
+        app.update();
+        let world = app.world_mut();
+        let count = world.query_filtered::<Entity, With<Gamepad>>().iter(world).count();
+        let state = (count, world.resource::<PadFrame>().0.bytes());
+        connected |= count != 0;
+        if previous != Some(state) {
+            packets += 1;
+            println!("RERAC_PLATFORM_INPUT {{\"schema\":1,\"kind\":\"packet\",\"gamepads\":{},\"bytes\":{:?}}}", state.0, state.1);
+            previous = Some(state);
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    println!("RERAC_PLATFORM_INPUT {{\"schema\":1,\"kind\":\"complete\",\"connected\":{connected},\"packets\":{packets}}}");
+    anyhow::ensure!(connected, "No platform gamepad was observed");
+    Ok(AppExit::Success)
 }
 
 /// `RC_PLAY_SCRIPT`: pad input per gameplay tick, `item,item,...` with `item = range:action`.

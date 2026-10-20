@@ -100,7 +100,7 @@ use bevy::render::render_resource::{
     TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, VertexState,
 };
 use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::render::texture::{GpuImage, OutputColorAttachment};
 use bevy::render::view::{prepare_view_attachments, prepare_view_targets, ExtractedWindows, Msaa, ViewTargetAttachments};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
@@ -587,6 +587,7 @@ fn menu_frame(
     mut widgets3d: ResMut<crate::menu_models::GadgetsPreview>,
     (mut fer, movies): (ResMut<crate::saves::FrontEndRt>, Option<Res<crate::movie_render::MovieState>>),
 ) {
+    let _system_time = crate::performance::system_scope("menu_render.menu_frame");
     let (Some(mut rt), Some(mut play), Some(mut gs), Some(mut sess)) = (rt, play, gs, sess) else { return };
     let rt = &mut *rt;
     let (gs, sess) = (&mut gs.0, &mut sess.0);
@@ -1516,6 +1517,7 @@ fn menu_layer(
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     (mut targets, mut image_nodes, hud_nodes): (Query<&mut RenderTarget>, Query<&mut ImageNode>, Query<Entity, With<crate::hud_render::HudCompositeNode>>),
 ) {
+    let _system_time = crate::performance::system_scope("menu_render.menu_layer");
     let Some(mut rt) = rt else { return };
     let rt = &mut *rt;
     // Mode 3, or the card dialog opened from it (its render keeps the page menu: crate::saves).

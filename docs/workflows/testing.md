@@ -34,6 +34,13 @@ run through cargo-nextest when it is installed, else through `cargo test --works
 per area (§3), each with one module per former test file, so a test's path is `<module>::<test_fn>`, e.g.
 `hero_novalis::novalis_hero_digest` in the binary `hero`.
 
+For handheld renderer work, `test-quick`, `test-job` and `test-full` accept
+`--vertex-data-textures`. This adds `rc-engine/vertex-data-textures` alongside
+the existing `rc-engine/dev` for every step, including shared digest checks, so
+CPU/fixture checks reuse the handheld harness's Bevy feature graph. Ordinary
+invocations retain their existing graph. See the
+[handheld iteration workflow](handheld-iteration.md).
+
 Why no by-hand runs: `cargo test -p rc-game --lib` resolved other features and recompiled rc-formats and rc-game from
 scratch (32 s, measured 2026-09-29) next to the shared copy; plain `cargo test --workspace` rebuilds Bevy statically;
 and the old `cargo test-all` alias silently ran the whole workspace when given `-p <crate>` (removed 2026-09-29).

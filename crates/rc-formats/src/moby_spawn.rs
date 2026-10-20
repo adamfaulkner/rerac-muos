@@ -499,7 +499,7 @@ mod tests {
             }
         };
         let seqs = (0..n)
-            .map(|k| Some(MobySequence { header: MobySequenceHeader { frame_count: 4, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.25 + k as f32 / 8.0); 4], triggers: vec![] }))
+            .map(|k| Some(MobySequence { header: MobySequenceHeader { frame_count: 4, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.25 + k as f32 / 8.0); 4].into(), triggers: vec![] }))
             .collect();
         MobyAnimClass { joint_count: 1, skeleton: vec![moby_anim::IDENTITY], rest: vec![[0.0; 3]], parent_word: vec![0], sequences: seqs }
     }

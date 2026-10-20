@@ -84,6 +84,17 @@ pub struct ProcPick {
     pub shine: u8,
 }
 
+/// Handheld quality tradeoff: opaque actors pop at their existing draw distance
+/// rather than entering the extra distance-blending passes. Explicit game
+/// translucency, glow and additive/fading mode bits retain their original result.
+pub fn coarse_opaque_fade(mut pick: ProcPick, alpha: u8, mode: u16) -> ProcPick {
+    if pick.fading && alpha == 0x80 && mode & 0x218 == 0 {
+        pick.alpha = alpha;
+        pick.fading = false;
+    }
+    pick
+}
+
 /// Why a moby is not drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cull {
@@ -265,6 +276,34 @@ mod tests {
 
     fn inp(dd: i32, lod: u8, shine: u8) -> ProcInput {
         ProcInput { position: [0.0; 3], rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], scale: 1.0, draw_distance: dd, lod_trans: lod, shine_distance: shine, alpha: 0x80 }
+    }
+
+    #[test]
+    fn handheld_coarse_fade_preserves_culling_lod_and_explicit_blending() {
+        let k = 1024.0;
+        let mut faded = 0;
+        for raw_alpha in [0, 32, 127, 128] {
+            let mut input = inp(100, 32, 0);
+            input.alpha = raw_alpha;
+            for mode in [0, 8, 0x10, 0x200, 0x208] {
+                for view in [[0.0, 0.0, 1.0], [0.0, 0.0, 60.0*k],
+                    [0.0, 0.0, 95.0*k], [0.0, 0.0, 101.0*k], [200.0*k, 0.0, 90.0*k]]
+                {
+                    let original = moby_proc(view, k, &input);
+                    let coarse = original.map(|pick| coarse_opaque_fade(pick, input.alpha, mode));
+                    match (original, coarse) {
+                        (Ok(a), Ok(b)) if a.fading && raw_alpha == 128 && mode == 0 => {
+                            faded += 1;
+                            assert_eq!((b.low_lod, b.shine), (a.low_lod, a.shine));
+                            assert_eq!((b.alpha, b.fading), (128, false));
+                            assert_eq!(crate::moby_render::MobyBlend::pick(mode, b.fading, b.alpha), crate::moby_render::MobyBlend::Plain);
+                        }
+                        (a, b) => assert_eq!(a, b),
+                    }
+                }
+            }
+        }
+        assert!(faded > 0);
     }
 
     #[test]

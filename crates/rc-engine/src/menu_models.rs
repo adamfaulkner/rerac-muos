@@ -34,7 +34,7 @@
 use crate::moby_render::{self, ExtraMobys, MobyMaterial};
 use crate::screen_canvas::{CanvasId, CanvasView, Canvases};
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::transform::TransformSystems;
 use rc_formats::gadget;
 use rc_formats::moby::LevelMobyClass;
@@ -150,6 +150,7 @@ struct PreviewRt {
     /// The canvases of the 3D Ratchet, the item preview, the ammo model, the gold bolt and the Helpdesk girl.
     canvases: [CanvasId; 5],
     last_frame: u64,
+    widgets_open: bool,
     /// The 3D Ratchet's animations (`rc_game::menus::pause::model_anim`): the level's tables, the player, the
     /// `hud_seqs` lumps, Ratchet's class sequence count (the streamed entries' base), whether the widget is up, the
     /// classes of the hand / head / feet mobys made and the prop parts in use.
@@ -333,7 +334,7 @@ fn setup(
     let hud = global_sequences("hud_seqs", HUD_SEQS);
     commands.insert_resource(PreviewRt {
         parts, extra, chains, bank, menu_cam, canvases: ids, last_frame: 0, player: Player::enter(tables.clone()), tables, hud, base: base as i32,
-        model_open: false, made: [-1; 3], props: [None; 3], feet,
+        widgets_open: false, model_open: false, made: [-1; 3], props: [None; 3], feet,
         drones: [false; DRONE_SLOTS], drone_fly: [0.0; DRONE_SLOTS], drone_vel: [0.0; DRONE_SLOTS],
     });
 }
@@ -440,6 +441,7 @@ fn update(
     spawn_hidden: Query<(), With<crate::moby_spawn::SpawnHidden>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    let _system_time = crate::performance::system_scope("menu_models.update");
     let Some(mut rt) = rt else { return };
     let rt = &mut *rt;
     let Some(main_t) = main.iter().next().copied() else { return };
@@ -447,6 +449,15 @@ fn update(
     let view = if in_menu { gp.view } else { GadgetsView::default() };
     let girl = if in_menu { gp.girl.clone() } else { None };
     let rects = [view.model.map(|m| m.rect), view.preview.map(|p| p.rect), view.ammo.map(|p| p.rect), view.gold_bolt.map(|p| p.rect), girl.as_ref().map(|g| g.rect)];
+    // A widget's first absent frame still runs below to hide its entities and
+    // canvas and reset the model player. Once hidden, its large palettes and
+    // records need no copies/comparisons until a widget is shown again.
+    let widgets_open = rects.iter().any(Option::is_some);
+    if !widgets_open && !rt.widgets_open {
+        rt.last_frame = gp.frame;
+        return;
+    }
+    rt.widgets_open = widgets_open;
     // Each widget's canvas: the panel, the game projection's focal lengths, the view axis on the panel's centre, the
     // navy 0x80100808 clear.
     let proj = crate::game_camera::GameProjection::default();
@@ -743,7 +754,7 @@ fn update(
             if let Ok(mut tr) = transforms.get_mut(e) { if *tr != t { *tr = t; } }
         }
     }
-    if (palette.clone(), records.clone()) != before {
+    if palette != before.0 || records != before.1 {
         crate::asset_write::set_buffer(&mut buffers, &rt.extra.palette, &palette);
         crate::asset_write::set_buffer(&mut buffers, &rt.extra.instances, &records);
     }

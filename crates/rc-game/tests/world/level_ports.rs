@@ -35,6 +35,14 @@ fn novalis_ports_are_the_class_number_registry() {
             assert_eq!(p.get(oc), Some(ClassUpdate::Unit(row)));
             continue;
         }
+        if oc == 530 {
+            // Veldin's ship also has this update in Novalis's class table,
+            // without a placed instance. The code-based unit registry finds it.
+            assert!(!placed.contains(&oc));
+            let row = rc_game::moby_update::classes::units::PORTS.iter().position(|u| u.unit == "U24 530").unwrap() as u16;
+            assert_eq!(p.get(oc), Some(ClassUpdate::Unit(row)));
+            continue;
+        }
         assert_eq!(p.get(oc), for_class(oc), "level 01 class {oc} (update {:#x})", e.update);
     }
 }

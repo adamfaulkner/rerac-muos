@@ -54,7 +54,7 @@ pub struct KeepAcrossLevels;
 
 /// The level generation: 0 at the boot, +1 per change. The lazy per-level set-ups re-run when it changes
 /// (`Res<LevelGeneration>::is_changed`).
-#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq, bevy::render::extract_resource::ExtractResource)]
 pub struct LevelGeneration(pub u64);
 
 /// A level's data as the loader leaves it (crate::main at the boot, [`LevelChange`] at a change).
@@ -138,7 +138,33 @@ impl Plugin for LevelSwitchPlugin {
             .init_resource::<LevelChange>()
             .add_systems(PostStartup, run_level_startup)
             .add_systems(Last, apply_switch);
+        #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+        {
+            app.add_systems(Last, reclaim_loading_heap.before(apply_switch));
+            crate::heap_reclaim::install(app);
+        }
     }
+}
+
+/// The zero-storage GLES path runs on memory-constrained Linux devices. Parsing
+/// and preparing a level leaves temporary allocations in glibc's arenas even
+/// after their Rust owners are gone. At the first completed main-world update
+/// of each level, evict source lumps with no remaining consumers and return
+/// unused pages to the kernel. Live Arcs remain cached. Later scene requests
+/// reload evicted source data normally; do not evict it on every frame.
+#[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+fn reclaim_loading_heap(
+    generation: Res<LevelGeneration>,
+    device: Res<bevy::render::renderer::RenderDevice>,
+    mut previous: Local<Option<u64>>,
+) {
+    if device.limits().max_storage_buffers_per_shader_stage != 0 || *previous == Some(generation.0) { return; }
+    *previous = Some(generation.0);
+    let (entries, bytes) = rc_data::global().forget_unused(&crate::level_load::extracted_root());
+    if std::env::var("RC_RENDER_DIAG").is_ok_and(|value| value.trim() == "1") {
+        println!("level lump reclaim: generation {}, released {entries} unused entries / {bytes} payload bytes (not RSS); live consumers retained", generation.0);
+    }
+    crate::heap_reclaim::release_unused_pages("level", generation.0);
 }
 
 /// The boot's level start: [`LevelStartup`] then [`LevelPostStartup`] (after the app's `Startup`: the main camera).
@@ -183,10 +209,10 @@ fn apply_switch(world: &mut World) {
     println!("level switch: level {old:02} → {index:02} in {:.1} ms (generation {})", t0.elapsed().as_secs_f64() * 1e3, world.resource::<LevelGeneration>().0);
 }
 
-/// Despawns every mesh, camera and UI root of the old level (module docs): entities with `Mesh3d`, `Mesh2d`, a
-/// `Camera` or a UI `Node` that are not [`KeepAcrossLevels`] and have no kept ancestor.
+/// Despawns every mesh (including suspended ones), camera and UI root of the old level.
+/// Kept entities and descendants of [`KeepAcrossLevels`] are preserved.
 fn despawn_level_entities(world: &mut World) {
-    let mut q = world.query_filtered::<Entity, (Or<(With<Mesh3d>, With<Mesh2d>, With<Camera>, With<Node>)>, Without<KeepAcrossLevels>)>();
+    let mut q = world.query_filtered::<Entity, (Or<(With<Mesh3d>, With<crate::hidden_world::DormantMesh>, With<Mesh2d>, With<Camera>, With<Node>)>, Without<KeepAcrossLevels>)>();
     let candidates: Vec<Entity> = q.iter(world).collect();
     let mut gone = 0usize;
     for e in candidates {
@@ -204,4 +230,24 @@ fn despawn_level_entities(world: &mut World) {
         if world.get_entity(e).is_ok() && world.despawn(e) { gone += 1; }
     }
     println!("level switch: {gone} entities of the old level despawned");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dormant_meshes_unload_with_their_level_and_keep_rules_still_apply() {
+        use crate::hidden_world::DormantMesh;
+        let mut world = World::new();
+        let old = world.spawn(Mesh3d::default()).id();
+        let sleeping = world.spawn(DormantMesh(Mesh3d::default())).id();
+        let kept = world.spawn((DormantMesh(Mesh3d::default()), KeepAcrossLevels)).id();
+        let parent = world.spawn(KeepAcrossLevels).id();
+        let child = world.spawn((DormantMesh(Mesh3d::default()), ChildOf(parent))).id();
+        despawn_level_entities(&mut world);
+        assert!(world.get_entity(old).is_err());
+        assert!(world.get_entity(sleeping).is_err());
+        for entity in [kept, parent, child] { assert!(world.get_entity(entity).is_ok()); }
+    }
 }

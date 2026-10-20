@@ -234,7 +234,7 @@ pub fn flight_sequence(anim: &rc_formats::moby_anim::MobyAnimClass, streamed: &r
         frame.payload[..n].copy_from_slice(&src.payload[..n]);
         for j in 0..frame.quats.len().min(4) { frame.quats[j] = frame.quat_at(j); }
     }
-    Some(rc_formats::moby_anim::MobySequence { header: base.header, frames: vec![frame], triggers: Vec::new() })
+    Some(rc_formats::moby_anim::MobySequence { header: base.header, frames: vec![frame].into(), triggers: Vec::new() })
 }
 
 /// One frame's output.

@@ -1,0 +1,141 @@
+//! Immutable candidate renderer tuning, loaded before Bevy starts its threads.
+//! Keep these switches out of user saves/settings and the runtime protocol.
+//! Changing this asset needs a newly frozen candidate, but no renderer rebuild.
+
+use anyhow::{bail, ensure, Context, Result};
+
+const OPTIONS: [(&str, &str); 25] = [
+    ("framebuffer_cache", "WGPU_GLES_FRAMEBUFFER_CACHE"),
+    ("skip_empty_command_buffers", "WGPU_GLES_SKIP_EMPTY"),
+    ("split_world_alpha", "RC_WORLD_ALPHA_SPLIT"),
+    ("spatial_batches", "RC_WORLD_SPATIAL"),
+    ("fresh_world_indices", "RC_WORLD_INDEX_FRESH"),
+    ("shared_mesh_slabs", "RC_MESH_SLAB_SHARED"),
+    ("cpu_staging", "WGPU_GLES_CPU_STAGING"),
+    ("skip_transfer_resets", "WGPU_GLES_SKIP_TRANSFER_RESETS"),
+    ("reuse_framebuffer_state", "WGPU_GLES_FRAMEBUFFER_REUSE"),
+    ("split_actor_alpha", "RC_ACTOR_ALPHA_SPLIT"),
+    ("detailed_gl_timings", "WGPU_GLES_COMMAND_TIMINGS"),
+    ("cpu_billboard_cull", "RC_BILLBOARD_CPU_CULL"),
+    ("single_thread_gl", "RC_GL_SINGLE_THREAD"),
+    ("single_thread_main", "RC_MAIN_SINGLE_THREAD"),
+    ("actor_texture_arrays", "RC_ACTOR_TEXTURE_ARRAYS"),
+    ("parallel_poses", "RC_PARALLEL_POSES"),
+    ("sparse_palette_uploads", "RC_SPARSE_PALETTE_UPLOADS"),
+    ("cache_world_lods", "RC_CACHE_WORLD_LODS"),
+    ("continuous_updates", "RC_HANDHELD_CONTINUOUS"),
+    ("whole_system_timings", "RC_WHOLE_SYSTEM_TIMINGS"),
+    ("cpu_diagnostics", "RC_CPU_DIAGNOSTICS"),
+    ("coarse_actor_fades", "RC_COARSE_ACTOR_FADES"),
+    ("coarse_world_props", "RC_COARSE_WORLD_PROPS"),
+    ("reduced_world_detail", "RC_HANDHELD_REDUCED_DETAIL"),
+    ("minimal_world_detail", "RC_HANDHELD_MINIMAL_DETAIL"),
+];
+
+fn parse(text: &str) -> Result<[bool; OPTIONS.len()]> {
+    let mut values = [None; OPTIONS.len()];
+    let mut schema = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() { continue; }
+        let (key, value) = line.split_once('=').context("Renderer profile expects key = value")?;
+        let (key, value) = (key.trim(), value.trim());
+        if key == "schema" {
+            ensure!(!schema && value == "18", "Expected one renderer profile schema = 18");
+            schema = true;
+            continue;
+        }
+        let index = OPTIONS.iter().position(|option| option.0 == key)
+            .with_context(|| format!("Unknown renderer profile key {key}"))?;
+        ensure!(values[index].is_none(), "Duplicate renderer profile key {key}");
+        values[index] = Some(match value {
+            "true" => true,
+            "false" => false,
+            _ => bail!("Renderer profile {key} expects true or false"),
+        });
+    }
+    ensure!(schema, "Renderer profile schema is missing");
+    let mut result = [false; OPTIONS.len()];
+    for (index, value) in values.into_iter().enumerate() {
+        result[index] = value.with_context(|| format!("Renderer profile key {} is missing", OPTIONS[index].0))?;
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "vertex-data-textures")]
+pub fn configure(assets: &std::path::Path) -> Result<()> {
+    let path = assets.join("handheld-render.cfg");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Cannot read handheld renderer profile {}", path.display()))?;
+    let values = parse(&text).with_context(|| format!("Invalid renderer profile {}", path.display()))?;
+    let mut effective = Vec::new();
+    for ((key, variable), enabled) in OPTIONS.into_iter().zip(values) {
+        // Preserve explicit developer overrides. The owned handheld launcher
+        // starts with a clean environment; the frozen profile pins its values.
+        if std::env::var_os(variable).is_none() {
+            std::env::set_var(variable, if enabled { "1" } else { "0" });
+        }
+        effective.push(format!("{key}={}", std::env::var(variable).unwrap_or_else(|_| "<non-UTF8>".into())));
+    }
+    println!("handheld renderer profile: {}; {}", effective.join(", "), path.display());
+    Ok(())
+}
+
+/// Keep existing game/visibility schedule dependencies while avoiding worker
+/// dispatch for small systems. Renderer, assets and I/O keep their own policy.
+pub(crate) fn serial_main_schedules(app: &mut bevy::prelude::App) -> usize {
+    use bevy::ecs::schedule::{Schedules, SingleThreadedExecutor};
+    let world = app.world_mut();
+    let mut labels = world.resource::<bevy::app::MainScheduleOrder>().labels.clone();
+    labels.extend(world.resource::<bevy::app::FixedMainScheduleOrder>().labels.iter().copied());
+    let mut schedules = world.resource_mut::<Schedules>();
+    let mut count = 0;
+    for label in labels {
+        if let Some(schedule) = schedules.get_mut(label) {
+            schedule.set_executor(SingleThreadedExecutor::new());
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(feature = "vertex-data-textures")]
+pub fn configure_main_schedules(app: &mut bevy::prelude::App) {
+    if std::env::var("RC_HANDHELD_CONTINUOUS").as_deref() == Ok("1") {
+        continuous_window_updates(app);
+    }
+    if std::env::var("RC_MAIN_SINGLE_THREAD").as_deref() == Ok("1") {
+        let count = serial_main_schedules(app);
+        bevy::log::info!("handheld main schedules: {count} serial executors; fixed game ticks unchanged");
+    }
+}
+
+pub(crate) fn continuous_window_updates(app: &mut bevy::prelude::App) {
+    app.insert_resource(bevy::winit::WinitSettings::continuous());
+    bevy::log::info!("handheld window updates: continuous regardless of compositor focus");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PROFILE: &str = include_str!("../assets/handheld-render.cfg");
+    const VALID: &str = "schema = 18\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nreduced_world_detail = false\nminimal_world_detail = false\n";
+
+    #[test]
+    fn candidate_profile_is_complete_and_has_only_renderer_switches() {
+        let values = parse(PROFILE).unwrap();
+        assert_eq!(values.len(), OPTIONS.len());
+        let changed = VALID.replace("spatial_batches = false", "spatial_batches = true");
+        assert!(parse(&changed).unwrap()[3]);
+    }
+
+    #[test]
+    fn malformed_profiles_fail_before_app_initialization() {
+        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 18"] {
+            assert!(parse(&format!("{VALID}\n{extra}\n")).is_err());
+        }
+        assert!(parse(&VALID.replace("schema = 18", "schema = 99")).is_err());
+        assert!(parse(&VALID.replace("cpu_staging = true", "cpu_staging = perhaps")).is_err());
+        assert!(parse(&VALID.replace("cpu_staging = true", "")).is_err());
+    }
+}

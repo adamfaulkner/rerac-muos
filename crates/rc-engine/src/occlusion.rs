@@ -139,6 +139,7 @@ fn report(level: &LoadedLevel, mode: OcclusionMode, freeze: bool) {
 /// Visibomb's missile, 2 `UpdateModeFreeze` and Gemlik's exploding ship: crate::visibomb_view::occlusion_fallback),
 /// debug camera off (`0x16c4ec` = 0 in play).
 fn update_occlusion(frame: Option<ResMut<OcclusionFrame>>, level: Res<crate::Level>, cams: Query<&Transform, With<Camera3d>>, play: Option<Res<crate::gameplay::Play>>) {
+    let _system_time = crate::performance::system_scope("occlusion.update_occlusion");
     let (Some(mut f), Some(cam)) = (frame, cams.iter().next()) else { return };
     let eye = crate::game_camera::game_eye(cam);
     let grid = level.0.occlusion.grid.as_ref();

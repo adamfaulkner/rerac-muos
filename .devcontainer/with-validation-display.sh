@@ -16,6 +16,8 @@ export RC_CACHE="${RC_CACHE:-0}"
 mkdir -p "$XDG_RUNTIME_DIR" work/gles-validation
 chmod 700 "$XDG_RUNTIME_DIR"
 weston_pid=
+rerac_validation_log="${RERAC_VALIDATION_LOG:-/workspace/rerac/work/gles-validation/weston.log}"
+mkdir -p "$(dirname -- "$rerac_validation_log")"
 cleanup() {
   if [ -n "$weston_pid" ]; then
     kill "$weston_pid" 2>/dev/null || true
@@ -24,15 +26,20 @@ cleanup() {
 }
 trap cleanup EXIT
 if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
-  weston --backend=headless --renderer=gl \
-    --width=1280 --height=960 --refresh-rate=60000 --idle-time=0 \
+  rerac_validation_renderer=${RERAC_VALIDATION_RENDERER:-gl}
+  case "$rerac_validation_renderer" in
+    gl|pixman) ;;
+    *) echo 'Validation renderer must be gl or pixman.' >&2; exit 2 ;;
+  esac
+  weston --backend=headless --renderer="$rerac_validation_renderer" \
+    --width="${RERAC_VALIDATION_WIDTH:-1280}" --height="${RERAC_VALIDATION_HEIGHT:-960}" --refresh-rate=60000 --idle-time=0 \
     --socket="$WAYLAND_DISPLAY" --no-config \
-    --log=/workspace/rerac/work/gles-validation/weston.log &
+    --log="$rerac_validation_log" &
   weston_pid=$!
   for _ in {1..100}; do
     if [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then break; fi
     if ! kill -0 "$weston_pid" 2>/dev/null; then
-      echo "Weston failed; inspect work/gles-validation/weston.log" >&2
+      echo "Weston failed; inspect $rerac_validation_log" >&2
       exit 1
     fi
     sleep 0.05

@@ -3,7 +3,7 @@
 //!
 //! The engine asks for a lump by level and name ([`level_core_data`], [`level_gameplay`], [`hud_bank`], or any WAD
 //! lump by its Tier 0 path with [`wad_lump`]) and gets an `Arc<[u8]>` holding exactly what
-//! `rc_formats::wad::decompress` returns for the Tier 0 file. Each lump is produced once per process and then shared:
+//! `rc_formats::wad::decompress` returns for the Tier 0 file. Each resident lump is produced once and then shared:
 //! 1. from memory, if this process already has it;
 //! 2. else from `<data>/cache/v1/wad/…` ([`cache`]), checked (trailer, length, XXH64, source length);
 //! 3. else decompressed from Tier 0 and written to the cache (one log line), so the next start reads it. This is the
@@ -58,7 +58,7 @@ struct Inner {
     stats: Stats,
 }
 
-/// A store of decompressed lumps, each produced once. The engine uses the process-wide one ([`global`]); tests
+/// A store of shared decompressed lumps. The engine uses the process-wide one ([`global`]); tests
 /// make their own.
 pub struct Lumps {
     inner: Mutex<Inner>,
@@ -98,6 +98,14 @@ impl Lumps {
     }
 
     pub fn stats(&self) -> Stats { self.lock().stats }
+
+    /// Cache entries, retained payload bytes, and bytes owned only by the cache.
+    /// Shared payloads remain live while parsed consumers retain their Arc.
+    pub fn residency(&self) -> (usize, usize, usize) {
+        let inner = self.lock();
+        (inner.lumps.len(), inner.lumps.values().map(|data| data.len()).sum(),
+         inner.lumps.values().filter(|data| Arc::strong_count(data) == 1).map(|data| data.len()).sum())
+    }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -186,6 +194,23 @@ impl Lumps {
     /// Drops the lumps this store holds for `root` (they stay alive where still referenced). For a future level
     /// change; the engine loads one level per process today.
     pub fn forget(&self, root: &Path) { self.lock().lumps.retain(|(r, _), _| r != root); }
+
+    /// Release cached payloads for `root` that have no remaining consumers.
+    /// Returns the removed entry count and payload bytes (not allocator/RSS savings).
+    /// Live Arcs keep their identity and remain cached; other data folders and the
+    /// disk cache are untouched. A later request reloads an evicted lump normally.
+    /// Call at a loading boundary, rather than repeatedly evicting gameplay data.
+    pub fn forget_unused(&self, root: &Path) -> (usize, usize) {
+        let mut released = (0, 0);
+        self.lock().lumps.retain(|(r, _), data| {
+            if r == root && Arc::strong_count(data) == 1 {
+                released.0 += 1;
+                released.1 += data.len();
+                false
+            } else { true }
+        });
+        released
+    }
 
     /// Drops the lumps of level `index` (`levels/NN/…`) this store holds for `root` (still alive where referenced): the
     /// engine's runtime level change frees the level it left, as the game reuses the level's memory.

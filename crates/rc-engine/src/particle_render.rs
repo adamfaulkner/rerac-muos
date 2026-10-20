@@ -67,6 +67,8 @@
 //! mesh allocator and material specialisation never see a change; the triangles, their order and every
 //! vertex value are the ones a per-frame mesh of the same sprites would have.
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::game_camera::{game_eye, game_rows, TAN_HALF_FOV_X, NTSC_Y_RATIO};
 use crate::tfrag_render::game_to_bevy;
 use bevy::asset::RenderAssetUsages;
@@ -76,10 +78,10 @@ use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, Primit
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor,
+    Extent3d, RenderPipelineDescriptor,
     SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::particle_tex::ParticleTextures;
 use rc_game::particles::{rec, type06, BSphereView, Owner, Particles, FLAG_DRAWN, PART_TYPES, POOL_RECORDS};
@@ -252,22 +254,34 @@ impl From<&ParticleMaterial> for ParticleKey {
 const DRAW_A: u8 = 0;
 const DRAW_B: u8 = 1;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(ParticleKey)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(ParticleKey))]
 pub struct ParticleMaterial {
-    #[texture(0, dimension = "2d_array")]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0, dimension = "2d_array"))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub textures: Handle<Image>,
     /// x = draw (0 = A: modulated A ≥ 0x80, Z write; 1 = B: the rest), y = AREF (0x80).
-    #[uniform(2)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(2))]
     pub params: Vec4,
     /// This group's sprites ([`SpriteBuffer`]).
-    #[storage(3, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(3, read_only, visibility(vertex)))]
     pub sprites: Handle<ShaderBuffer>,
     pub draw: u8,
     /// Transparent3d position among the four particle draws (normal A, normal B, additive B, additive A).
     pub slot: u8,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(ParticleMaterial, ParticleMaterialTextureBindings, ParticleKey, |material: &ParticleMaterial| ParticleKey::from(material),
+    {
+        #[texture(0, dimension = "2d_array")] #[sampler(1)] textures: Handle<Image>,
+        #[uniform(2)] params: Vec4,
+    },
+    {
+        3 => sprites: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
+);
 
 impl Material for ParticleMaterial {
     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }
@@ -419,6 +433,7 @@ type MainCamera<'w, 's> = Query<'w, 's, (&'static Transform, Option<&'static Pro
 /// One 60 Hz game tick: the emitters (moby loop), then `UpdateParts`.
 /// `pub(crate)` so the sky star step (`crate::sky_stars`) can run after it on the same tick (it shares `rng`).
 pub(crate) fn tick(sim: Option<ResMut<ParticleSim>>, cams: MainCamera) {
+    let _system_time = crate::performance::system_scope("particle_render.tick");
     let Some(mut sim) = sim else { return };
     if sim.external { return; }
     let t = cams.iter().next().map(|(t, _)| *t);
@@ -488,6 +503,7 @@ fn build_sprites(
     fog: Option<Res<crate::game_camera::GameFog>>,
     display: Option<Res<crate::display::DisplaySettings>>,
 ) {
+    let _system_time = crate::performance::system_scope("particle_render.build_sprites");
     let (Some(mut sim), Some(mut mesh)) = (sim, mesh) else { return };
     let Some((t, proj)) = cams.iter().next() else { return };
     let (eye, [fwd, left, up]) = camera(t);

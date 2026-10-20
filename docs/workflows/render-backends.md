@@ -365,6 +365,14 @@ stops that compositor when the command exits. Its log is
 a software renderer. The game still presents its complete window to this virtual
 output, so `RC_CAPTURE_WINDOW=1` can validate the final presentation pass too.
 
+For explicitly software-only probes, a fresh `XDG_RUNTIME_DIR` plus
+`RERAC_VALIDATION_RENDERER=pixman` selects a software compositor; the default
+remains `gl`. Renderer selection applies when starting a new output, so do not
+reuse an existing GPU socket for a software claim. The handheld `egl-native
+--software` lane also uses SHM Xwayland with GLX disabled and requires the actual
+llvmpipe client renderer. It retains strict full-stack error checks and does not
+infer hardware or physical display behavior from software pixels.
+
 The initial target is Fedora 43 on an AMD Radeon 760M (Phoenix), Mesa 25.3.6.
 A real EGL ES 3.2 context on this adapter exposes 16 vertex and fragment storage
 blocks, 32 varying vectors, eight colour attachments and eight MSAA samples.
@@ -454,3 +462,55 @@ change leaves the rendering and upload optimizations above intact; the recorded
 performance measurements belong to the preceding `8688461a…` artifact.
 See `work/gles-performance/startup-fixed/startup-validation-results.md` for the
 full startup evidence, including a preserved unsuccessful exploratory capture.
+
+## Integer texture record reads
+
+The optional `vertex-data-textures` renderer retains the source `ShaderBuffer`
+bytes and uploads complete u32 words into an RGBA32Uint texture. Texel zero
+keeps the original byte length. The upload clears an incomplete final word
+and all allocation padding: the existing word readers already return zero
+there because their logical count is `byte_length / 4`.
+
+`data_record_vec4u`, `data_record_vec4f` and `data_record_mat4f` use this zero
+padding to avoid fetching the byte-count header for each aligned record. They
+check physical texture bounds before fetching; unaligned vec4s use the general
+reader. Scalar/vector readers and logical array-length queries keep their
+original behavior. Actor, terrain, prop, shrub and billboard record layouts
+use these helpers without changing geometry, lighting, game time or fidelity.
+
+Focused CPU packing checks compare aligned records with independent logical
+word reads, including odd byte lengths and zero padding. Real GLES readbacks
+cover both reader paths, row boundaries, incomplete final words, physical
+out-of-bounds addresses, dynamic updates, resize and 4x MSAA. Full-scene native
+and physical performance results remain separate gates recorded in the handoff.
+
+## Experimental handheld allocation policy
+
+On Linux/glibc, the optional `vertex-data-textures` renderer configures
+`M_MMAP_THRESHOLD` to a fixed 128 KiB before loading level data or starting
+Bevy/driver workers. This holds glibc's initial large-allocation threshold
+instead of letting it grow with loading patterns; freed large temporary buffers
+can return to the kernel. The process also reclaims unused pages once per level
+and new pipeline batch, before shader compilation and after real pipelines are
+ready. Ordinary play uses these hooks independently of capture/diagnostics.
+See [GNU malloc tunables](https://sourceware.org/glibc/manual/latest/html_node/Malloc-Tunable-Parameters.html)
+and [the implementation](../../crates/rc-engine/src/heap_reclaim.rs).
+
+The first main-world reclaim per level generation also asks `rc-data` to
+release cache entries with no live consumers for the active data folder. Live
+Arcs and disk-cache files remain intact; a later cutscene request reloads an
+evicted lump normally. The interaction class-blob helper keeps only a request's
+Arc, so it no longer independently pins an entire level core. Native 031130
+releases 18,408,832 payload bytes and preserves exact pre-change Veldin pixels;
+payload bytes are not an RSS reduction. Eviction runs at the loading boundary,
+not on every gameplay frame. Native and A53 data tests cover live ownership,
+root isolation, exact reload and disk-cache reuse. Target memory results belong
+to the current handheld evidence/handoff.
+
+Actual Mali Veldin 024323 passes full capture/lifecycle at the unchanged
+600-MiB worker ceiling, with exact pre-policy pixels, zero limit failures and
+535.24-MiB cgroup high water. Sampled game/helper PSS is 633.78 MiB; complete
+GPU accounting, the whole-stack 650-MiB gate, audio/controls, all-level fidelity
+and sustained performance remain open. The [handheld plan](../plan/rg40xxh-muos.md)
+and [handoff](codex-handoff.md) own current acceptance/evidence; the older native
+performance reports above do not measure this feature or the handheld.

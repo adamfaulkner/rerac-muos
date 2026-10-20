@@ -116,7 +116,9 @@ impl Canvases {
     pub fn create_over_hud(&mut self, commands: &mut Commands, images: &mut Assets<Image>, name: &str) -> CanvasId { self.create_composited(commands, images, name, Composite::OverHud) }
 
     fn create_composited(&mut self, commands: &mut Commands, images: &mut Assets<Image>, name: &str, composite: Composite) -> CanvasId {
-        let mut img = Image::new_target_texture(1024, 832, TextureFormat::Rgba8UnormSrgb, None);
+        // Hidden canvases need only a placeholder. `apply` replaces this with
+        // the current frame-sized target before creating a visible camera.
+        let mut img = Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
         img.sampler = bevy::image::ImageSampler::nearest();
         let image = images.add(img);
         let mut node = commands.spawn((Node { position_type: PositionType::Absolute, ..default() }, ImageNode::new(image.clone()), Visibility::Hidden, Name::new(format!("canvas {name}"))));
@@ -164,6 +166,7 @@ pub(crate) fn apply(
     parents: Query<(), With<ChildOf>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let _system_time = crate::performance::system_scope("screen_canvas.apply");
     let Some(main_t) = main.iter().next().map(|(_, t)| *t) else { return };
     // The game frame's 4:3 box (crate::display): the canvas image covers it, the 512×416 screen stretched onto it.
     let (_, bs) = crate::display::ui_box(frame.size);
@@ -249,6 +252,54 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn hidden_canvases_allocate_only_when_shown_and_resize_before_visibility() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Canvases>();
+        let image = world.resource_mut::<Assets<Image>>().add(Image::new_target_texture(640, 480, TextureFormat::Bgra8UnormSrgb, None));
+        world.insert_resource(crate::display::GameFrame { image, size: UVec2::new(640, 480) });
+        let transform = Transform::IDENTITY;
+        world.spawn((crate::fly_cam::FlyCam::from_transform(&transform, 1.0), transform));
+        let ids = world.run_system_once(|mut commands: Commands, mut images: ResMut<Assets<Image>>, mut canvases: ResMut<Canvases>| {
+            (0..8).map(|_| canvases.create(&mut commands, &mut images, "hidden lifecycle test")).collect::<Vec<_>>()
+        }).unwrap();
+        for &id in &ids {
+            let canvas = &world.resource::<Canvases>().slots[id.0];
+            let image = world.resource::<Assets<Image>>().get(&canvas.image).unwrap();
+            assert_eq!((image.width(), image.height()), (1, 1));
+            assert!(image.data.as_ref().is_none_or(|data| data.len() <= 4));
+            assert!(canvas.cam.is_none());
+            assert_eq!(*world.get::<Visibility>(canvas.node).unwrap(), Visibility::Hidden);
+        }
+        let id = ids[0];
+        let view = || CanvasView::from_target((512.0, 416.0), (1.0, 0.775), (512.0, 416.0), [0.0, 0.0, 512.0, 416.0], Color::NONE);
+        world.resource_mut::<Canvases>().show(id, Some(view()));
+        world.run_system_once(apply).unwrap();
+        let canvas = &world.resource::<Canvases>().slots[id.0];
+        let camera = canvas.cam.unwrap();
+        let image = world.resource::<Assets<Image>>().get(&canvas.image).unwrap();
+        assert_eq!((image.width(), image.height()), (640, 480));
+        assert_eq!(*world.get::<Visibility>(canvas.node).unwrap(), Visibility::Inherited);
+        let RenderTarget::Image(target) = world.get::<RenderTarget>(camera).unwrap() else { panic!("canvas camera must use its sized image") };
+        assert_eq!(target.handle, canvas.image);
+        world.resource_mut::<Canvases>().show(id, None);
+        world.resource_mut::<crate::display::GameFrame>().size = UVec2::new(800, 600);
+        world.run_system_once(apply).unwrap();
+        assert!(world.get_entity(camera).is_err());
+        let canvas = &world.resource::<Canvases>().slots[id.0];
+        assert_eq!(*world.get::<Visibility>(canvas.node).unwrap(), Visibility::Hidden);
+        let image = world.resource::<Assets<Image>>().get(&canvas.image).unwrap();
+        assert_eq!((image.width(), image.height()), (640, 480), "hidden targets must not resize eagerly");
+        world.resource_mut::<Canvases>().show(id, Some(view()));
+        world.run_system_once(apply).unwrap();
+        let canvas = &world.resource::<Canvases>().slots[id.0];
+        let image = world.resource::<Assets<Image>>().get(&canvas.image).unwrap();
+        assert_eq!((image.width(), image.height()), (800, 600));
+        assert_eq!(*world.get::<Visibility>(canvas.node).unwrap(), Visibility::Inherited);
+    }
 
     #[test]
     fn target_view_maps_texels_to_the_rectangle() {

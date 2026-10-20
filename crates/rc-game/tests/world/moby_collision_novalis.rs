@@ -86,6 +86,57 @@ const CRATE_344: usize = 344;
 const CRATE_342: usize = 342;
 
 #[test]
+fn owned_collision_pose_matches_live_during_and_after_a_snapshot_transition() {
+    use rc_game::collision_query::MobySource;
+    use std::sync::Arc;
+    let Some(lv) = load() else { eprintln!("skipped: no extracted/"); return };
+    let (mut game, mut svc, classes) = loaded(&lv, true, 0);
+    let (id, count, snapshot) = game.mobys.mobys.iter().enumerate().find_map(|(id, m)| {
+        let count = *svc.coll_classes.get(&m.o_class)?.joint_counts.iter().max()? as usize;
+        if count == 0 { return None; }
+        let class = classes.classes.get(&m.o_class)?.1.as_ref()?;
+        let snapshot = rc_formats::moby_anim::snapshot(class, &m.anim, None)?;
+        Some((id, count, snapshot))
+    }).expect("Novalis contains a posed collision class");
+    svc.snapshots.resize_with(game.mobys.mobys.len(), || None);
+    svc.snapshots[id] = Some(snapshot);
+    let original_key = game.mobys.mobys[id].anim.seq_a;
+    game.mobys.mobys[id].anim.seq_a = rc_formats::moby_anim::SNAPSHOT_SEQ;
+    let classes = Arc::new(classes);
+    let during = svc.hero_scene(&game.mobys, classes.clone(), None);
+    let source = svc.scene_parts(&game.mobys, &*classes);
+    let expected = source.joints(id, count);
+    assert_eq!(during.mobys.joints(id, count), expected);
+    let original_position = during.mobys.moby(id).unwrap().position;
+
+    // Finishing a blend leaves the old snapshot allocation in Services. Its
+    // contents no longer affect the live pose or the owned collision scene.
+    game.mobys.mobys[id].anim.seq_a = original_key;
+    game.mobys.mobys[id].position[0] += 8.0;
+    let after = svc.hero_scene(&game.mobys, classes.clone(), None);
+    let source = svc.scene_parts(&game.mobys, &*classes);
+    assert_eq!(after.mobys.joints(id, count), source.joints(id, count));
+    for slot in 0..game.mobys.mobys.len() {
+        assert_eq!(after.mobys.moby(slot), source.moby(slot), "every collision field and slot survives snapshot packing");
+    }
+    svc.snapshots[id] = None;
+    assert_eq!(during.mobys.joints(id, count), expected, "an owned transition keeps its original pose");
+    assert_eq!(during.mobys.moby(id).unwrap().position, original_position);
+    assert_ne!(after.mobys.moby(id).unwrap().position, original_position);
+    drop(after);
+    // Reuse the dropped allocation with a new transition while the original
+    // transition remains alive; no record or pose may change under that view.
+    let class = classes.classes.get(&game.mobys.mobys[id].o_class).unwrap().1.as_ref().unwrap();
+    svc.snapshots[id] = Some(rc_formats::moby_anim::snapshot(class, &game.mobys.mobys[id].anim, None).expect("posed collision class"));
+    game.mobys.mobys[id].anim.seq_a = rc_formats::moby_anim::SNAPSHOT_SEQ;
+    let reused = svc.hero_scene(&game.mobys, classes.clone(), None);
+    let source = svc.scene_parts(&game.mobys, &*classes);
+    assert_eq!(reused.mobys.joints(id, count), source.joints(id, count));
+    assert_eq!(during.mobys.joints(id, count), expected);
+    assert_eq!(during.mobys.moby(id).unwrap().position, original_position);
+}
+
+#[test]
 fn novalis_line_onto_crate_344() {
     let Some(lv) = load() else { eprintln!("skipped: no extracted/"); return };
     // After 120 ticks the stack has settled (crate 342 lands on 344 through the stacking probe, a moby line).

@@ -28,7 +28,7 @@ use anyhow::Context;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::ClearColorConfig;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::scene::{Region, Scene};
 use rc_game::travel::title::{TitleScene, ACTOR_AMBIENT};
 use std::sync::{Arc, Mutex};
@@ -74,7 +74,7 @@ pub fn load(root: &std::path::Path) -> anyhow::Result<TitleData> {
         let table = tfrag_light::NormalTable::from_elf(&elf, tfrag_light::BOOT_NORMAL_TABLE_VADDR).context("the normal table")?;
         for t in tfrags.iter_mut() { t.rgba = tfrag_light::light_tfrag(t, &bank, &table, None); }
     }
-    let textures = texture::parse_textures(core, data, gs).context("title textures")?;
+    let mut textures = texture::parse_textures(core, data, gs).context("title textures")?;
     let tfrag_lod = crate::tfrag_lod::load(core, data, gs)?;
     let fog = crate::game_camera::LevelFog::parse(gameplay).context("title level settings")?;
     let background = crate::game_camera::level_background(gameplay).context("title level settings")?;
@@ -83,6 +83,7 @@ pub fn load(root: &std::path::Path) -> anyhow::Result<TitleData> {
     let mobys = crate::moby_render::load_mobys_with_gs(root, core, data, gameplay, gs, mesh.as_ref()).context("title mobys")?;
     let ties = crate::tie_render::load_ties(core, data, gs, gameplay, &textures).context("title ties")?;
     let shrubs = crate::shrub_render::load_shrubs(core, data, gs, gameplay, &textures).context("title shrubs")?;
+    crate::level_load::release_world_texture_bases(&mut textures);
     let sky = crate::sky_render::load(core, data, rc_game::sky_stars::TITLE_LEVEL).context("title sky")?;
     let occlusion = crate::occlusion::load(core, data, gameplay, &tfrags, &ties.instances, &mobys.instances).context("title occlusion words")?;
     let particles = crate::particle_render::LevelParticles {
@@ -433,6 +434,7 @@ fn cameras(
 
 /// The actors' poses into their draws.
 fn upload(mut commands: Commands, mut rt: ResMut<TitleWorldRt>, mut buffers: ResMut<Assets<ShaderBuffer>>, mut q: Query<(&mut Transform, &mut Visibility)>) {
+    let _system_time = crate::performance::system_scope("title_world.upload");
     let rt = &mut *rt;
     if !rt.spawned || rt.uploaded == Some(rt.frames) { return; }
     rt.uploaded = Some(rt.frames);

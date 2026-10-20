@@ -75,7 +75,32 @@ impl EmptyBinding {
 }
 
 #[derive(Resource, Default)]
-struct EmptyBindings(HashMap<BindGroupLayoutDescriptor, Vec<(u32, EmptyBinding)>>);
+struct EmptyBindings {
+    resources: HashMap<BindGroupLayoutDescriptor, Vec<(u32, EmptyBinding)>>,
+    views: Vec<CachedViewEntry>,
+    created: u64,
+    reused: u64,
+    frames: u32,
+}
+
+#[derive(PartialEq, Eq)]
+struct ViewBindingsKey {
+    main: BindGroupLayoutDescriptor,
+    array: BindGroupLayoutDescriptor,
+    empty: BindGroupLayoutDescriptor,
+    view: (wgpu::Buffer, u64, Option<BufferSize>),
+    globals: (wgpu::Buffer, u64, Option<BufferSize>),
+}
+
+#[derive(Clone)]
+struct CachedViewBindings { main: BindGroup, binding_array: BindGroup, empty: BindGroup }
+
+struct CachedViewEntry { key: ViewBindingsKey, groups: CachedViewBindings, used: bool }
+
+fn buffer_key(resource: &BindingResource<'_>) -> (wgpu::Buffer, u64, Option<BufferSize>) {
+    let BindingResource::Buffer(binding) = resource else { panic!("view/global uniforms must be buffer bindings") };
+    (binding.buffer.clone(), binding.offset, binding.size)
+}
 
 fn make_empty(device: &RenderDevice, fallback: &FallbackImage, entry: &BindGroupLayoutEntry) -> EmptyBinding {
     assert!(entry.count.is_none(), "ReRAC GL views do not use bindless PBR resources");
@@ -129,31 +154,65 @@ fn prepare_view_bindings(
     mut empty: ResMut<EmptyBindings>,
     views: Query<(Entity, &ViewUniformOffset, &Msaa, Option<&ExtractedCamera>), With<Camera3d>>,
 ) {
+    let _system_time = crate::performance::system_scope("render_compat.prepare_view_bindings");
     let (Some(view), Some(globals)) = (uniforms.uniforms.binding(), globals.buffer.binding()) else { return };
+    for entry in &mut empty.views { entry.used = false; }
     for (entity, offset, msaa, camera) in &views {
         let mut key = MeshPipelineViewLayoutKey::from(*msaa);
         if camera.is_none_or(|camera| !camera.hdr) { key |= MeshPipelineViewLayoutKey::TONEMAP_IN_SHADER; }
         let layout = pipeline.view_layouts.get_view_layout(key);
-        let dummies = empty.0.entry(layout.main_layout.clone()).or_insert_with(|| {
-            layout.main_layout.entries.iter().filter(|entry| ![0, 11].contains(&entry.binding))
-                .map(|entry| (entry.binding, make_empty(&device, &fallback, entry))).collect()
+        let binding_key = ViewBindingsKey {
+            main: layout.main_layout.clone(), array: layout.binding_array_layout.clone(), empty: layout.empty_layout.clone(),
+            view: buffer_key(&view), globals: buffer_key(&globals),
+        };
+        // The dynamic view offset is supplied separately for each draw. Views
+        // using the same layouts and backing buffers can share these groups;
+        // a resize/reallocation or binding-range change creates a fresh group.
+        let cached = empty.views.iter_mut().find(|entry| entry.key == binding_key).map(|entry| {
+            entry.used = true;
+            entry.groups.clone()
         });
-        let entries: Vec<_> = layout.main_layout.entries.iter().map(|entry| BindGroupEntry {
-            binding: entry.binding,
-            resource: match entry.binding {
-                0 => view.clone(), 11 => globals.clone(),
-                binding => dummies.iter().find(|(slot, _)| *slot == binding).unwrap().1.resource(),
-            },
-        }).collect();
-        let main = device.create_bind_group("GL PS2 mesh view", &cache.get_bind_group_layout(&layout.main_layout), &entries);
+        let groups = if let Some(groups) = cached {
+            empty.reused += 1;
+            groups
+        } else {
+            let dummies = empty.resources.entry(layout.main_layout.clone()).or_insert_with(|| {
+                layout.main_layout.entries.iter().filter(|entry| ![0, 11].contains(&entry.binding))
+                    .map(|entry| (entry.binding, make_empty(&device, &fallback, entry))).collect()
+            });
+            let entries: Vec<_> = layout.main_layout.entries.iter().map(|entry| BindGroupEntry {
+                binding: entry.binding,
+                resource: match entry.binding {
+                    0 => view.clone(), 11 => globals.clone(),
+                    binding => dummies.iter().find(|(slot, _)| *slot == binding).unwrap().1.resource(),
+                },
+            }).collect();
+            let main = device.create_bind_group("GL PS2 mesh view", &cache.get_bind_group_layout(&layout.main_layout), &entries);
+            // Environment maps / irradiance probes are never spawned by the game.
+            assert!(layout.binding_array_layout.entries.is_empty());
+            let binding_array = device.create_bind_group("GL empty view array", &cache.get_bind_group_layout(&layout.binding_array_layout), &[]);
+            let unused = device.create_bind_group("GL empty view", &cache.get_bind_group_layout(&layout.empty_layout), &[]);
+            let groups = CachedViewBindings { main, binding_array, empty: unused };
+            empty.views.push(CachedViewEntry { key: binding_key, groups: groups.clone(), used: true });
+            empty.created += 1;
+            groups
+        };
         let main_offsets = layout.main_layout.entries.iter().filter_map(|entry| match entry.ty {
             BindingType::Buffer { has_dynamic_offset: true, .. } => Some(if entry.binding == 0 { offset.offset } else { 0 }),
             _ => None,
         }).collect();
-        // Environment maps / irradiance probes are never spawned by the game.
-        assert!(layout.binding_array_layout.entries.is_empty());
-        let binding_array = device.create_bind_group("GL empty view array", &cache.get_bind_group_layout(&layout.binding_array_layout), &[]);
-        let unused = device.create_bind_group("GL empty view", &cache.get_bind_group_layout(&layout.empty_layout), &[]);
-        commands.entity(entity).insert(MeshViewBindGroup { main, main_offsets, binding_array, empty: unused });
+        commands.entity(entity).insert(MeshViewBindGroup {
+            main: groups.main, main_offsets, binding_array: groups.binding_array, empty: groups.empty,
+        });
+    }
+    // Keep only keys used by current views. Old backing buffers/layouts are
+    // released when views disappear or a uniform buffer is replaced.
+    empty.views.retain(|entry| entry.used);
+    empty.frames += 1;
+    if empty.frames == 60 {
+        if crate::performance::enabled() {
+            println!("GL mesh view binding cache: {} group sets created, {} reused over 60 frames; {} live keys", empty.created, empty.reused, empty.views.len());
+        }
+        (empty.created, empty.reused, empty.frames) = (0, 0, 0);
     }
 }

@@ -25,12 +25,40 @@ struct Sprite {
     c: vec4<u32>,
 }
 
+#ifndef RERAC_VERTEX_DATA_TEXTURES
 struct Sprites {
     count: vec4<u32>,
     items: array<Sprite>,
 }
+#endif
 
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var sprites_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<storage, read> sprites: Sprites;
+#endif
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_vec4u, data_vec2f, data_vec3f, data_vec4f, data_mat4f}
+#endif
+
+fn read_sprite_count() -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_u32(sprites_data, 0u);
+#else
+    return sprites.count.x;
+#endif
+}
+
+fn read_sprite(index: u32) -> Sprite {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    let o = 4u + index * 12u;
+    return Sprite(data_vec4f(sprites_data, o), data_vec4f(sprites_data, o + 4u), data_vec4u(sprites_data, o + 8u));
+#else
+    return sprites.items[index];
+#endif
+}
+
 
 struct StarVertex {
     @location(0) sprite_corner: u32,
@@ -49,12 +77,12 @@ fn vertex(v: StarVertex) -> StarVertexOutput {
     var out: StarVertexOutput;
     let i = v.sprite_corner >> 2u;
     let k = v.sprite_corner & 3u;
-    if (i >= sprites.count.x) {
+    if (i >= read_sprite_count()) {
         // Unused quad: all four corners on one point outside the clip volume (no fragments).
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let s = sprites.items[i];
+    let s = read_sprite(i);
     let a = vec2<f32>(s.p.w, s.q.x);
     let b = s.q.yz;
     var corner = a;

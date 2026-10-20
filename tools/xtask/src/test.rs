@@ -116,6 +116,8 @@ impl Sel {
 struct Opts {
     /// `--cargo-test`: use `cargo test` even when nextest is installed.
     cargo_test: bool,
+    /// Match the handheld test graph instead of alternating Bevy feature sets.
+    vertex_data_textures: bool,
     /// The positional arguments (the crate of `test-quick`, the areas of `test-job`).
     names: Vec<String>,
     /// `--test <binary>` (repeatable, `test-job` only): integration binaries to run on their own.
@@ -139,6 +141,7 @@ fn parse(argv: &[OsString]) -> Result<Opts, String> {
         match a.to_str() {
             Some("--") => { o.extra = it.cloned().collect(); break; }
             Some("--cargo-test") => o.cargo_test = true,
+            Some("--vertex-data-textures") => o.vertex_data_textures = true,
             Some("--test") => o.tests.push(value("--test")?),
             Some("--filter") => o.sel.filters.push(value("--filter")?),
             Some("--exact") => o.sel.exact = true,
@@ -331,6 +334,16 @@ fn run_all(steps: &[Step], extra: &[OsString]) -> bool {
     ok
 }
 
+fn engine_graph(mut steps: Vec<Step>, vertex_data_textures: bool) -> Vec<Step> {
+    if vertex_data_textures {
+        for step in &mut steps {
+            let index = step.args.iter().position(|arg| arg == "--features").expect("test steps declare their feature graph");
+            step.args[index + 1].push_str(",rc-engine/vertex-data-textures");
+        }
+    }
+    steps
+}
+
 fn done(ok: bool) -> ExitCode { if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE } }
 
 fn opts(argv: &[OsString]) -> Result<Opts, ExitCode> {
@@ -344,7 +357,7 @@ pub fn quick(argv: &[OsString]) -> ExitCode {
     if !o.tests.is_empty() { eprintln!("error: --test is an option of test-job (`cargo xtask test-job --test <binary>`)"); return ExitCode::from(2); }
     let r = runner(&o);
     if r == Runner::CargoTest && !o.names.is_empty() { eprintln!("xtask: no nextest: running every crate's unit tests (a single crate would rebuild)"); }
-    let steps = quick_steps(r, o.names.first().map(String::as_str), &o.sel);
+    let steps = engine_graph(quick_steps(r, o.names.first().map(String::as_str), &o.sel), o.vertex_data_textures);
     let ok = run_all(&steps, &o.extra);
     done(ok)
 }
@@ -365,23 +378,24 @@ pub fn job(argv: &[OsString]) -> ExitCode {
         }
     }
     let r = runner(&o);
-    let steps = job_steps(r, &areas, &o.tests, &o.sel);
+    let steps = engine_graph(job_steps(r, &areas, &o.tests, &o.sel), o.vertex_data_textures);
     let mut ok = run_all(&steps, &o.extra);
     // A targeted run (a name filter, only the ignored tests) is not the guard set: the digest runs only in a plain job.
     if areas.iter().any(|a| a.name == "shared") && o.sel.filters.is_empty() && !o.sel.ignored {
-        ok = digest_check() && ok;
+        ok = digest_check(o.vertex_data_textures) && ok;
     }
     done(ok)
 }
 
 /// Runs the digest into `work/test-results/digest_job.txt` and compares it with the baseline.
-fn digest_check() -> bool {
+fn digest_check(vertex_data_textures: bool) -> bool {
     let (base, now) = (baseline_path(), job_digest_path());
     if !base.exists() {
         eprintln!("xtask: no digest baseline at {}: take one before the first edit with `cargo xtask digest-baseline`", base.display());
         return false;
     }
-    if std::fs::create_dir_all(results_dir()).is_err() || !run_step(&digest_step(&now), &[]) { return false; }
+    let steps = engine_graph(vec![digest_step(&now)], vertex_data_textures);
+    if std::fs::create_dir_all(results_dir()).is_err() || !run_step(&steps[0], &[]) { return false; }
     let same = matches!((std::fs::read(&base), std::fs::read(&now)), (Ok(a), Ok(b)) if a == b);
     if same { eprintln!("xtask: hero digest identical to the baseline"); } else { eprintln!("xtask: HERO DIGEST DIFFERS: {} vs {}", now.display(), base.display()); }
     same
@@ -425,9 +439,9 @@ pub fn full(argv: &[OsString]) -> ExitCode {
     let o = match opts(argv) { Ok(o) => o, Err(c) => return c };
     if !o.names.is_empty() { eprintln!("error: test-full takes no areas"); return ExitCode::from(2); }
     if !o.tests.is_empty() || !o.sel.is_empty() { eprintln!("error: test-full runs everything; for a targeted run use test-job / test-quick"); return ExitCode::from(2); }
-    let steps = full_steps(runner(&o));
+    let steps = engine_graph(full_steps(runner(&o)), o.vertex_data_textures);
     let ok = run_all(&steps, &o.extra);
-    let digest = digest_check();
+    let digest = digest_check(o.vertex_data_textures);
     // Keep target/ under the limit; a refused or failed sweep never fails the test run.
     if !crate::sweep::run(&crate::sweep::Opts::default()) { eprintln!("xtask: warning: the target/ sweep did not run (above); the test result stands"); }
     done(ok && digest)
@@ -440,6 +454,22 @@ mod tests {
     use super::*;
 
     fn os(v: &[&str]) -> Vec<OsString> { v.iter().map(OsString::from).collect() }
+
+    #[test]
+    fn handheld_graph_is_explicit_and_consistent_for_both_runners_and_digest() {
+        assert!(parse(&os(&["--vertex-data-textures"])).unwrap().vertex_data_textures);
+        for runner in [Runner::CargoTest, Runner::Nextest] {
+            let base = quick_steps(runner, None, &Sel::default());
+            assert_eq!(engine_graph(quick_steps(runner, None, &Sel::default()), false), base);
+            let mut steps = base;
+            steps.extend(full_steps(runner));
+            steps.push(digest_step(std::path::Path::new("/synthetic/digest")));
+            for step in engine_graph(steps, true) {
+                let index = step.args.iter().position(|arg| arg == "--features").unwrap();
+                assert_eq!(step.args[index + 1], "rc-engine/dev,rc-engine/vertex-data-textures");
+            }
+        }
+    }
 
     #[test]
     fn parses_names_flags_and_extra() {

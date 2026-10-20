@@ -24,7 +24,7 @@
 use crate::game_camera::{self, LevelFog, NEAR, UNITS};
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::occlusion::OcclBits;
 use rc_formats::tfrag_light::ps2;
 
@@ -165,6 +165,10 @@ pub struct TieLodInput {
 /// The buffer `update_tie_lods` writes and what it needs.
 #[derive(Resource)]
 pub struct TieLodState {
+    #[cfg(feature = "vertex-data-textures")]
+    decision_cache: crate::world_lod_cache::DecisionCache,
+    #[cfg(feature = "vertex-data-textures")]
+    cached_hist: [usize; 6],
     pub buffer: Handle<ShaderBuffer>,
     inputs: Vec<TieLodInput>,
     /// Per instance (gameplay order): the load-time occlusion word, runtime tie +0x18.
@@ -177,6 +181,10 @@ pub struct TieLodState {
     entities: Vec<Vec<Entity>>,
     /// Per instance: whether its entities are currently shown (`Visibility::Inherited`).
     shown: Vec<bool>,
+    min_lods: Vec<u32>,
+    drawn_lods: Vec<u32>,
+    draw_revision: u64,
+    batches: Vec<(Vec<usize>, Vec<Entity>, bool)>,
     /// `RC_TIE_CPU_CULL` (default on).
     cpu_cull: bool,
     /// What follows the per-instance words in the buffer: one `vec4<u32>` per instance whose x is its point-light
@@ -198,7 +206,12 @@ impl TieLodState {
         let force_lod0 = std::env::var("RC_TIE_LOD").is_ok_and(|v| v.trim() == "0");
         let cpu_cull = !std::env::var("RC_TIE_CPU_CULL").is_ok_and(|v| v.trim() == "0");
         let n = inputs.len();
-        TieLodState { buffer, inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], cpu_cull, tail }
+        TieLodState {
+            #[cfg(feature = "vertex-data-textures")]
+            decision_cache: crate::world_lod_cache::DecisionCache::new("tie"),
+            #[cfg(feature = "vertex-data-textures")]
+            cached_hist: [0; 6],
+            buffer, inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], min_lods: vec![0; n], drawn_lods: vec![LOD_CULLED; n], draw_revision: 0, batches: Vec::new(), cpu_cull, tail }
     }
 
     /// crate::world_lights: the ties' nibble lists and the bank bytes, into the buffer after the instance words.
@@ -219,7 +232,27 @@ impl TieLodState {
 
     /// Instance `ii`'s part entities (spawned visible).
     pub fn set_entities(&mut self, ii: usize, entities: Vec<Entity>) {
+        #[cfg(feature = "vertex-data-textures")]
+        self.decision_cache.invalidate();
         if let Some(e) = self.entities.get_mut(ii) { *e = entities; }
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn set_baked_min_lod(&mut self, instance: usize, lod: u32) {
+        if self.min_lods[instance] != lod { self.decision_cache.invalidate(); }
+        self.min_lods[instance] = lod;
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn drawn_lod(&self, instance: usize) -> u32 { self.drawn_lods[instance] }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn draw_revision(&self) -> u64 { self.draw_revision }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn add_baked_batch(&mut self, instances: Vec<usize>, entities: Vec<Entity>) {
+        self.decision_cache.invalidate();
+        self.batches.push((instances, entities, true));
     }
 }
 
@@ -250,26 +283,51 @@ pub fn update_tie_lods(
     mut last_print: Local<f32>,
     mut vis: Query<&mut Visibility>,
 ) {
+    let _system_time = crate::performance::system_scope("tie_lod.update_tie_lods");
     let scale = gfx.detail.lod_scale();
     let (Some(mut state), Some((cam, proj))) = (state, cams.iter().next()) else { return };
     let tans = game_camera::projection_tans(proj);
     let (eye, [fwd, left, up]) = (game_camera::game_eye(cam), game_camera::game_rows(cam));
     let rows = [-left, -up, fwd];
+    let mask = occl.as_ref().map(|o| o.mask);
+    #[cfg(feature = "vertex-data-textures")]
+    let cache_inputs = crate::world_lod_cache::Inputs::new(state.buffer.id(), eye, rows,
+        [tans.0, tans.1, game_camera::projection_far(proj), scale],
+        [state.fog.near_dist, state.fog.far_dist, state.fog.near_intensity, state.fog.far_intensity], mask,
+        crate::visibomb_view::SHORT_FAR.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(feature = "vertex-data-textures")]
+    if let Some(counts) = state.decision_cache.lookup(cache_inputs) {
+        if let Some(mut o) = occl { o.ties = counts; }
+        let hist = state.cached_hist;
+        report_histogram(&mut state, hist, time.elapsed_secs(), &mut last_print);
+        return;
+    }
     // hist: occluded, culled, LOD0, LOD0 morphing, LOD1, LOD2.
     let mut hist = [0usize; 6];
     let mut words = Vec::with_capacity(state.inputs.len() * 4);
-    let mask = occl.as_ref().map(|o| o.mask);
-    for (inp, bits) in state.inputs.iter().zip(&state.occl) {
+    for (ii, (inp, bits)) in state.inputs.iter().zip(&state.occl).enumerate() {
         // TieProc: `mask[+0x19] & +0x18 == 0 → next`, before the draw-distance and sphere tests.
         if mask.as_ref().is_some_and(|m| !bits.visible(m)) {
             hist[0] += 1;
             words.extend_from_slice(&[LOD_CULLED, 0, 0, 0]);
             continue;
         }
-        let (rec, bin) = record(inp, eye, rows, &state.fog, state.force_lod0, tans, scale);
+        let (mut rec, mut bin) = record(inp, eye, rows, &state.fog, state.force_lod0, tans, scale);
+        let minimum = state.min_lods[ii];
+        if rec[0] & 0xff < minimum {
+            rec = [(rec[0] & !0xff) | minimum, 0, 0, F256];
+            bin = if minimum == 1 { 3 } else { 4 };
+        }
         hist[bin + 1] += 1;
         words.extend_from_slice(&rec);
     }
+    let mut draw_changed = false;
+    for (lod, record) in state.drawn_lods.iter_mut().zip(words.as_chunks::<4>().0) {
+        let next = record[0] & 0xff;
+        draw_changed |= *lod != next;
+        *lod = next;
+    }
+    if draw_changed { state.draw_revision = state.draw_revision.wrapping_add(1); }
     // Show / hide the instances whose drawn state changed (x & 0xff is the LOD, LOD_CULLED = not drawn).
     if state.cpu_cull {
         let st = &mut *state;
@@ -282,15 +340,29 @@ pub fn update_tie_lods(
                 if let Ok(mut v) = vis.get_mut(e) { *v = want; }
             }
         }
+        for (instances, entities, shown) in &mut st.batches {
+            let drawn = instances.iter().any(|&instance| words[instance * 4] & 0xff != LOD_CULLED);
+            if drawn == *shown { continue; }
+            *shown = drawn;
+            let want = if drawn { Visibility::Inherited } else { Visibility::Hidden };
+            for &entity in entities.iter() {
+                if let Ok(mut visibility) = vis.get_mut(entity) { *visibility = want; }
+            }
+        }
     }
-    if let Some(mut o) = occl {
-        o.ties = crate::occlusion::CullCounts { occluded: hist[0], culled: hist[1], drawn: hist[2..].iter().sum() };
-    }
+    let counts = crate::occlusion::CullCounts { occluded: hist[0], culled: hist[1], drawn: hist[2..].iter().sum() };
+    if let Some(mut o) = occl { o.ties = counts; }
     let mut d = u32_bytes(&words);
     d.extend_from_slice(&state.tail);
     crate::asset_write::set_buffer(&mut buffers, &state.buffer, &d);
-    if hist != state.last_hist && time.elapsed_secs() - *last_print >= 1.0 {
-        *last_print = time.elapsed_secs();
+    #[cfg(feature = "vertex-data-textures")]
+    { state.cached_hist = hist; state.decision_cache.store(cache_inputs, counts); }
+    report_histogram(&mut state, hist, time.elapsed_secs(), &mut last_print);
+}
+
+fn report_histogram(state: &mut TieLodState, hist: [usize; 6], now: f32, last_print: &mut f32) {
+    if hist != state.last_hist && now - *last_print >= 1.0 {
+        *last_print = now;
         state.last_hist = hist;
         println!(
             "tie LODs: occluded {}, culled {}, LOD0 {} + {} morphing, LOD1 {} (morphing), LOD2 {}",
@@ -304,6 +376,67 @@ fn u32_bytes(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).coll
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn cached_tie_updates_match_fresh_buffers_visibility_and_rebinding() {
+        let make = |cached| {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins).init_resource::<crate::graphics::GraphicsSettings>();
+            let mut buffers = Assets::<ShaderBuffer>::default();
+            let fwd = game_camera::game_rows(&Transform::default())[0];
+            let inputs = [10.0, 30.0, 700.0].map(|d| TieLodInput {
+                sphere: [fwd.x*d, fwd.y*d, fwd.z*d, 1.0], dist: 720.0, dists: [10.0, 20.0, 30.0] });
+            let fog = LevelFog { color: [0; 3], near_dist: 0.0, far_dist: 500_000.0, near_intensity: 255.0, far_intensity: 0.0 };
+            let mut state = TieLodState::new(inputs.to_vec(), vec![OcclBits::ALWAYS; 3], fog, &mut buffers);
+            state.decision_cache.set_enabled(cached);
+            let entities: Vec<_> = (0..3).map(|_| app.world_mut().spawn(Visibility::Inherited).id()).collect();
+            for (i, &entity) in entities.iter().enumerate() { state.set_entities(i, vec![entity]); }
+            app.world_mut().spawn((Camera3d::default(), Transform::default(), Projection::Perspective(PerspectiveProjection::default())));
+            app.insert_resource(buffers).insert_resource(state).add_systems(Update, update_tie_lods);
+            (app, entities)
+        };
+        let (mut cached, a) = make(true);
+        let (mut fresh, b) = make(false);
+        for frame in 0..96 {
+            for app in [&mut cached, &mut fresh] {
+                let world = app.world_mut();
+                let mut state = world.remove_resource::<TieLodState>().unwrap();
+                state.fog.near_intensity = 255.0 - ((frame / 12) % 2) as f32;
+                if frame == 30 { state.set_baked_min_lod(0, 2); }
+                if frame == 60 { state.set_baked_min_lod(0, 0); }
+                let mut buffers = world.resource_mut::<Assets<ShaderBuffer>>();
+                if frame % 15 == 0 {
+                    let mut bank = [0u8; crate::world_lights::BANK_BYTES]; bank[0] = frame as u8;
+                    state.set_point_lights(&[0xffff, frame as u16, 0xffff], &bank, &mut buffers);
+                }
+                if frame == 72 {
+                    let len = buffers.get(&state.buffer).unwrap().data.as_ref().unwrap().len();
+                    state.buffer = buffers.add(ShaderBuffer::new(&vec![0; len], RenderAssetUsages::default()));
+                }
+                world.insert_resource(state);
+                world.resource_mut::<crate::graphics::GraphicsSettings>().detail = if frame / 24 % 2 == 0 { crate::graphics::Detail::Original } else { crate::graphics::Detail::Reduced };
+                let mut query = world.query_filtered::<(&mut Transform, &mut Projection), With<Camera3d>>();
+                for (mut transform, mut projection) in query.iter_mut(world) {
+                    transform.translation.x = (frame / 8) as f32 * 0.25;
+                    transform.rotation = Quat::from_rotation_y((frame / 16) as f32 * 0.05);
+                    if let Projection::Perspective(p) = &mut *projection { p.fov = 1.0 + (frame / 20) as f32 * 0.03; }
+                }
+                app.update();
+            }
+            let x = cached.world().resource::<TieLodState>();
+            let y = fresh.world().resource::<TieLodState>();
+            assert_eq!(x.drawn_lods, y.drawn_lods, "frame{frame}");
+            assert_eq!(x.draw_revision, y.draw_revision);
+            assert_eq!(cached.world().resource::<Assets<ShaderBuffer>>().get(&x.buffer).unwrap().data,
+                fresh.world().resource::<Assets<ShaderBuffer>>().get(&y.buffer).unwrap().data, "frame{frame}: all LOD/fog/light bytes");
+            for (&a, &b) in a.iter().zip(&b) {
+                assert_eq!(cached.world().get::<Visibility>(a), fresh.world().get::<Visibility>(b));
+            }
+        }
+        assert!(cached.world().resource::<TieLodState>().decision_cache.window_hits() > 0);
+        println!("tie LOD cache: fresh-exact bytes, revisions and visibility across camera/projection/detail/fog/minimum-LOD/light-tail/buffer changes");
+    }
 
     const D: [f32; 3] = [10.0, 20.0, 30.0];
 
@@ -407,6 +540,23 @@ mod tests {
             assert_eq!(vu_fat_color(0, 0, 0, w, z), 0);
             // The truncated products can cost one step: white may dim to 254 while morphing.
             assert!(matches!(vu_fat_color(255, 255, 255, w, z), 254 | 255));
+        }
+    }
+
+    #[test]
+    fn handheld_morph_color_error_against_ps2_reference() {
+        let mut random = 0x67cd_3921u32;
+        let mut next = || { random ^= random << 13; random ^= random >> 17; random ^= random << 5; random };
+        for _ in 0..200_000 {
+            let depth = (next() % 100_001) as f32 / 2500.0;
+            let pick = tie_lod(depth, D);
+            let [c0, c1, c2] = std::array::from_fn::<_, 3, _>(|_| (next() & 255) as u8);
+            let average = ((u16::from(c1) + u16::from(c2)) / 2) as f32;
+            let approximate = (f32::from(c0) * (1.0 - pick.k) + average * pick.k).floor() as u8;
+            let exact = vu_fat_color(c0, c1, c2, pick.w.to_bits(), pick.z.to_bits());
+            assert!(approximate.abs_diff(exact) <= 2, "{depth}: {c0}/{c1}/{c2}: {approximate} vs {exact}");
+            if pick.k == 0.0 { assert_eq!(approximate, c0); }
+            if pick.k == 1.0 { assert_eq!(approximate, average as u8); }
         }
     }
 }

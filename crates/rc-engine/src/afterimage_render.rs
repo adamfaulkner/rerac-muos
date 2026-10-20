@@ -18,7 +18,7 @@
 use crate::gameplay::Play;
 use crate::moby_render::{self, ExtraMobys, MobyMaterial, SlotLook};
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass, MobyFrame};
 use rc_formats::moby_light as light;

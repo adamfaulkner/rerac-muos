@@ -15,6 +15,8 @@ pub const DEFAULT_LEVEL: u32 = 1;
 
 pub struct LoadedLevel {
     pub tfrags: Vec<tfrag::Tfrag>,
+    /// Actor base textures used by runtime spawning/rendering. World texture
+    /// pixels (including fallback bases) live in their prepared mip chains.
     pub textures: Vec<texture::LevelTexture>,
     /// Level-settings fog (gameplay file, NTSC variant), docs/plan/game_camera_fog.md.
     pub fog: crate::game_camera::LevelFog,
@@ -146,7 +148,7 @@ pub fn load_level(root: &Path, index: u32) -> Result<LoadedLevel> {
     t.parse_tfrags = t0.elapsed();
 
     let t0 = Instant::now();
-    let textures = texture::parse_textures(&core, &core_data, &gs_ram).context("decoding textures")?;
+    let mut textures = texture::parse_textures(&core, &core_data, &gs_ram).context("decoding textures")?;
     t.parse_textures = t0.elapsed();
     let tfrag_lod = crate::tfrag_lod::load(&core, &core_data, &gs_ram)?;
 
@@ -159,6 +161,7 @@ pub fn load_level(root: &Path, index: u32) -> Result<LoadedLevel> {
     let mobys = crate::moby_render::load_mobys(root, &core, &core_data, &gameplay, collision.as_ref()).context("loading mobys")?;
     let ties = crate::tie_render::load_ties(&core, &core_data, &gs_ram, &gameplay, &textures).context("loading ties")?;
     let shrubs = crate::shrub_render::load_shrubs(&core, &core_data, &gs_ram, &gameplay, &textures).context("loading shrubs")?;
+    release_world_texture_bases(&mut textures);
 
     let sky = crate::sky_render::load(&core, &core_data, index).context("loading sky")?;
     let occlusion = crate::occlusion::load(&core, &core_data, &gameplay, &tfrags, &ties.instances, &mobys.instances).context("loading occlusion")?;
@@ -174,6 +177,17 @@ pub fn load_level(root: &Path, index: u32) -> Result<LoadedLevel> {
         tfrags, textures, fog, background, mobys, ties, shrubs, sky, occlusion, tfrag_lod, particles, hud, water, sea, collision, death_z, audio,
         gameplay, moby_class_order, timings: t,
     })
+}
+
+/// World renderers own their complete decoded mip chains. Tie/shrub fallback
+/// bases have already been copied into those chains; only actor bases remain
+/// inputs to later rendering and dynamically spawned classes.
+pub(crate) fn release_world_texture_bases(textures: &mut Vec<texture::LevelTexture>) {
+    let released: usize = textures.iter().filter(|t| t.table != texture::TextureTable::Moby).map(|t| t.texture.rgba.capacity()).sum();
+    textures.retain(|t| t.table == texture::TextureTable::Moby);
+    if std::env::var("RC_RENDER_DIAG").is_ok_and(|value| value == "1") {
+        println!("level textures: released {released} redundant world base bytes; complete mip/fallback chains retained");
+    }
 }
 
 /// The f32 at byte `off` of the level-settings section (gameplay file pointer 0).

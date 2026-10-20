@@ -16,11 +16,17 @@ path = "src/main.rs"
 # it; wgpu keeps its existing automatic backend preference when unset.
 default = ["gles"]
 gles = ["wgpu/gles"]
+# Exact integer data textures for GLES drivers without vertex SSBOs. The
+# ordinary desktop graph keeps its existing storage-buffer materials.
+vertex-data-textures = ["dep:bevy_utils"]
 # `cargo run -p rc-engine --features dev` links Bevy as a dynamic library: seconds, not minutes, per rebuild.
 dev = ["bevy/dynamic_linking"]
 
 [dependencies]
 bevy = "0.19"
+# Preserve diagnostic system names on the handheld without enabling Bevy's
+# broader debug feature (which also changes GPU buffer labeling).
+bevy_utils = { version = "0.19", optional = true, features = ["debug"] }
 # Backend identity is not re-exported by Bevy. Share Bevy's wgpu without enabling
 # additional defaults; the engine's gles feature above controls backend inclusion.
 wgpu = { version = "29", default-features = false }
@@ -31,6 +37,7 @@ rc-data = { path = "../rc-data" }
 # The movies (FMV): MPEG-2 video decoder and PSS player core, ours (docs/formats/pss.md).
 rc-video = { path = "../rc-video" }
 anyhow.workspace = true
+bytemuck.workspace = true
 
 [dev-dependencies]
 # Exercise the actual shader interfaces through the same composer and ES writer

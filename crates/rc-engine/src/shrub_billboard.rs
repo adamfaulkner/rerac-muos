@@ -37,6 +37,8 @@
 //! Not modelled: the guard-band test (an instance crossing the 4× guard band goes to the clip program 912339
 //! as a mesh and is never a billboard), the 0x300-entry list limit, and ordering against other translucent draws.
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::gs_state::{self, GsPass};
 use crate::shrub_render::{billboard_f, mip_image, LevelShrubs};
 use crate::tfrag_render::game_to_bevy;
@@ -46,14 +48,18 @@ use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSamplerDescriptor};
 use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues, VertexFormat};
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
-use bevy::render::storage::ShaderBuffer;
+use bevy::render::render_resource::{RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::shrub::{billboard_extent, packed_column_lengths};
 use rc_formats::shrub_light::{instance_centre, PALETTE};
 use std::time::Instant;
 
 const SHADER_PATH: &str = "shaders/shrub_billboard.wgsl";
+
+#[cfg(any(feature = "vertex-data-textures", test))]
+#[cfg_attr(not(feature = "vertex-data-textures"), allow(dead_code))]
+mod cpu_cull;
 
 /// Per vertex: billboard record index | corner (0..3) << 24.
 pub const ATTRIBUTE_BILLBOARD_INFO: MeshVertexAttribute = MeshVertexAttribute::new("ShrubBillboardInfo", 0x5348_4242, VertexFormat::Uint32);
@@ -79,22 +85,35 @@ impl From<&BillboardMaterial> for GsPass {
     fn from(m: &BillboardMaterial) -> Self { VARIANT_PASS[m.variant as usize] }
 }
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(GsPass)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(GsPass))]
 pub struct BillboardMaterial {
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
-    #[storage(2, read_only)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(2, read_only))]
     /// The shared fog buffer (crate::game_camera::fog_buffer).
-    pub fog: Handle<bevy::render::storage::ShaderBuffer>,
-    #[uniform(3)]
+    pub fog: Handle<crate::render_data::ShaderBuffer>,
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub params: BillboardParams,
     /// One `BillboardInst` per billboard instance (see shrub_billboard.wgsl).
-    #[storage(4, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(4, read_only, visibility(vertex)))]
     pub instances: Handle<ShaderBuffer>,
     pub variant: u8,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(BillboardMaterial, BillboardMaterialTextureBindings, GsPass, |material: &BillboardMaterial| GsPass::from(material),
+    {
+        #[texture(0)] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(3)] params: BillboardParams,
+    },
+    {
+        4 => instances: bevy::render::render_resource::ShaderStages::VERTEX,
+    },
+    { 2 => fog: bevy::render::render_resource::ShaderStages::VERTEX_FRAGMENT }
+);
 
 impl Material for BillboardMaterial {
     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }
@@ -128,6 +147,8 @@ pub struct ShrubBillboardPlugin;
 impl Plugin for ShrubBillboardPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<BillboardMaterial>::default()).add_systems(crate::level_switch::LevelStartup, spawn_system);
+        #[cfg(feature = "vertex-data-textures")]
+        cpu_cull::install(app);
     }
 }
 
@@ -188,7 +209,9 @@ pub(crate) fn spawn_billboards(
     };
 
     // Pass 1: records (one storage buffer for every class), meshes and textures.
-    struct ClassDraw { class: usize, o_class: i32, mesh: Handle<Mesh>, image: Handle<Image>, mxl: u32, k: f32, centroid: Vec3 }
+    struct ClassDraw { class: usize, o_class: i32, mesh: Handle<Mesh>, image: Handle<Image>, mxl: u32, k: f32, centroid: Vec3,
+        #[cfg(feature = "vertex-data-textures")] cull: std::sync::Arc<[cpu_cull::Rule]>,
+    }
     let mut bytes = Vec::new();
     let mut n_records = 0u32;
     let mut draws = Vec::new();
@@ -203,6 +226,8 @@ pub(crate) fn spawn_billboards(
 
         let (mut pos, mut vinfo, mut idx) = (Vec::new(), Vec::new(), Vec::new());
         let mut centroid = Vec3::ZERO;
+        #[cfg(feature = "vertex-data-textures")]
+        let mut cull = Vec::new();
         for &ii in &members {
             let inst = &shrubs.instances[ii];
             let t: [f32; 3] = inst.matrix[3][..3].try_into().unwrap();
@@ -211,6 +236,12 @@ pub(crate) fn spawn_billboards(
             let extent = billboard_extent(&bb, c.class.header.scale, packed_column_lengths(&inst.matrix));
             write_record(&mut bytes, t, f, game_to_bevy([s[0], s[1], s[2]]), d, extent, average_colour(&shrubs.palettes[ii]));
             let origin = game_to_bevy(t);
+            #[cfg(feature = "vertex-data-textures")]
+            cull.push(cpu_cull::Rule { centre: game_to_bevy([s[0], s[1], s[2]]), distance: d, fade: f,
+                // Every cylindrical corner lies inside this generous sphere,
+                // including negative extents and all eye elevations.
+                bounds: bevy::camera::primitives::Sphere { center: origin.into(),
+                    radius: extent[0].abs() * 0.5 + extent[1].abs() + extent[2].abs() + 2.0 } });
             centroid += origin;
             let base = pos.len() as u32;
             for corner in 0..4u32 {
@@ -229,7 +260,9 @@ pub(crate) fn spawn_billboards(
         );
         let image = images.add(mip_image(levels, sampler.clone()).0);
         let mxl = regs.mxl().min(levels.len() as u32 - 1);
-        draws.push(ClassDraw { class: ci, o_class: c.o_class, mesh, image, mxl, k: regs.lod_k(), centroid: centroid / members.len() as f32 });
+        draws.push(ClassDraw { class: ci, o_class: c.o_class, mesh, image, mxl, k: regs.lod_k(), centroid: centroid / members.len() as f32,
+            #[cfg(feature = "vertex-data-textures")] cull: cull.into(),
+        });
     }
     if n_records == 0 {
         println!("shrub billboards: none on this level");
@@ -252,6 +285,8 @@ pub(crate) fn spawn_billboards(
                 crate::pre_shadow::WorldDrawOrder([crate::pre_shadow::WorldDrawOrder::BILLBOARD, if variant == 2 { 2 } else { 1 }, d.class as u32, 0, 0]),
                 Name::new(format!("shrub billboard class {} pass {}", d.o_class, variant)),
             ));
+            #[cfg(feature = "vertex-data-textures")]
+            if cpu_cull::enabled() { e.insert(cpu_cull::Batch { rules: d.cull.clone(), variant }); }
             if let Some(l) = layer { e.insert(l.clone()); }
         }
     }

@@ -19,6 +19,8 @@
 //! modes in the `modes` buffer (crate::tfrag_lod). Texture
 //! sampling uses the full mip chain and the GS mip rule (LOD = log2(1/Q) + K, nearest level, bilinear).
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::gs_state::{self, AlphaRange, GsPass};
 use crate::level_load::LoadedLevel;
 use crate::tfrag_lod::{TfragLodState, TfragLodUniform};
@@ -29,9 +31,9 @@ use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, Primit
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
+    Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::tfrag::{tfrag_triangles, TfragAdGifs, TfragMorphTier};
 use std::collections::{BTreeMap, HashMap};
@@ -49,30 +51,35 @@ const SHADER_PATH: &str = "shaders/tfrag.wgsl";
 
 /// Per vertex: (global vertex-info index, tfrag index | strip list << 16 | TEX1 K (s12, 1/16) << 18).
 pub const ATTRIBUTE_TFRAG_REF: MeshVertexAttribute = MeshVertexAttribute::new("TfragRef", 0x5446_5246, VertexFormat::Uint32x2);
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_TFRAG_TEXTURE: MeshVertexAttribute = MeshVertexAttribute::new("TfragTexture", 0x5446_5254, VertexFormat::Uint32);
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_TFRAG_COLOR: MeshVertexAttribute = MeshVertexAttribute::new("TfragBakedColor", 0x5446_5243, VertexFormat::Uint32);
 
 /// Tfrag material: texture × vertex colour, GS MODULATE semantics, no lighting; LOD/morph data in storage buffers.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(GsPass)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(GsPass))]
 pub struct TfragMaterial {
     /// The texture with its full mip chain (`TextureEntry::ty` levels).
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
     /// Level fog as the VU/GS apply it (crate::game_camera::TfragFog).
-    #[storage(2, read_only)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(2, read_only))]
     /// The shared fog buffer (crate::game_camera::fog_buffer).
-    pub fog: Handle<bevy::render::storage::ShaderBuffer>,
+    pub fog: Handle<crate::render_data::ShaderBuffer>,
     /// VU qw666..669, the w slope, and this batch's TEX1 K / MXL.
-    #[uniform(3)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub lod: TfragLodUniform,
     /// Static per-position data (see the module doc).
-    #[storage(4, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(4, read_only, visibility(vertex)))]
     pub slots: Handle<ShaderBuffer>,
     /// Static per-vertex-info data.
-    #[storage(5, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(5, read_only, visibility(vertex)))]
     pub vinfos: Handle<ShaderBuffer>,
     /// Per-frame draw mode per tfrag (`TfragLodState::modes`).
-    #[storage(6, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(6, read_only, visibility(vertex)))]
     pub modes: Handle<ShaderBuffer>,
     /// This draw's GS state (`TfragMaterial::alpha_mode`).
     pub pass: GsPass,
@@ -81,6 +88,20 @@ pub struct TfragMaterial {
 impl From<&TfragMaterial> for GsPass {
     fn from(m: &TfragMaterial) -> Self { m.pass }
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(TfragMaterial, TfragTextureBindings, GsPass, |material: &TfragMaterial| material.pass,
+    {
+        #[texture(0, dimension = "2d_array")] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(3)] lod: TfragLodUniform,
+    },
+    {
+        4 => slots: bevy::render::render_resource::ShaderStages::VERTEX,
+        5 => vinfos: bevy::render::render_resource::ShaderStages::VERTEX,
+        6 => modes: bevy::render::render_resource::ShaderStages::VERTEX,
+    },
+    { 2 => fog: bevy::render::render_resource::ShaderStages::VERTEX_FRAGMENT }
+);
 
 impl Material for TfragMaterial {
     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }
@@ -119,10 +140,22 @@ impl Material for TfragMaterial {
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize(descriptor);
         // Own position (bounds only) and the (vertex-info, tfrag | list) reference; everything else is in storage.
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+        let attributes = vec![
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
             ATTRIBUTE_TFRAG_REF.at_shader_location(1),
-        ])?];
+        ];
+        #[cfg(feature = "vertex-data-textures")]
+        let attributes = {
+            let mut attributes = attributes;
+            attributes.push(ATTRIBUTE_TFRAG_TEXTURE.at_shader_location(2));
+            if layout.0.contains(ATTRIBUTE_TFRAG_COLOR) {
+                descriptor.vertex.shader_defs.push("RERAC_BAKED_TFRAG".into());
+                attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(3));
+                attributes.push(ATTRIBUTE_TFRAG_COLOR.at_shader_location(4));
+            }
+            attributes
+        };
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
         Ok(())
     }
 }
@@ -170,6 +203,12 @@ struct Batch {
     vertex_alpha: Option<AlphaRange>,
     /// (tfrag, list, vertex-info index, K) → vertex, so shared strip vertices stay shared.
     remap: HashMap<(u32, u8, u16, u32), u32>,
+    #[cfg(feature = "vertex-data-textures")]
+    meta: Vec<u32>,
+    #[cfg(feature = "vertex-data-textures")]
+    uvs: Vec<[f32; 2]>,
+    #[cfg(feature = "vertex-data-textures")]
+    colors: Vec<u32>,
 }
 
 pub struct TfragSceneStats {
@@ -307,6 +346,14 @@ pub fn spawn_tfrags_on(
                         let p = t.world_position(vi as usize);
                         if list == 0 { for k in 0..3 { min[k] = min[k].min(p[k]); max[k] = max[k].max(p[k]); } }
                         b.positions.push(game_to_bevy(p).to_array());
+                        #[cfg(feature = "vertex-data-textures")]
+                        {
+                            let entry = &t.vertex_info[vi as usize];
+                            b.uvs.push([entry.s as f32 / 4096.0, entry.t as f32 / 4096.0]);
+                            let color = t.rgba.get(t.position_index(vi as usize))
+                                .map(|c| [c.r, c.g, c.b, c.a]).unwrap_or([0x80; 4]);
+                            b.colors.push(u32::from_le_bytes(color));
+                        }
                         b.refs.push([vinfo_base[ti] + vi as u32, ti as u32 | (list as u32) << 16 | k12 << 18]);
                         let v = (b.positions.len() - 1) as u32;
                         b.remap.insert((ti as u32, list as u8, vi, k12), v);
@@ -318,12 +365,50 @@ pub fn spawn_tfrags_on(
         }
     }
     info!("tfrag triangles per strip list (LOD 0 / 1 / 2): {n_tris:?}");
+    let used: std::collections::BTreeSet<_> = batches.keys().map(|(texture, _)| *texture).collect();
+    let complete = used.iter().all(|&texture| usize::try_from(texture).ok()
+        .and_then(|index| level.tfrag_lod.mips.get(index)).is_some_and(Option::is_some));
+    let atlas = if cfg!(feature = "vertex-data-textures") && complete
+        && std::env::var("RC_TFRAG_ATLAS").as_deref() != Ok("0") {
+        crate::world_atlas::build_refs(used.iter().map(|&texture|
+            (texture as usize, level.tfrag_lod.mips[texture as usize].as_deref().unwrap())), images)
+    } else { None };
+    let atlas_alpha = atlas.as_ref().map(|atlas| AlphaRange::of(used.iter().flat_map(|&texture| {
+        let alpha = atlas.entries[&(texture as usize)].alpha;
+        [alpha.min, alpha.max]
+    })));
+    let batches = if let Some(_atlas) = &atlas {
+        let mut all = Batch::default();
+        for ((_texture, _skey), b) in batches {
+            let base = all.positions.len() as u32;
+            #[cfg(feature = "vertex-data-textures")]
+            all.meta.extend(std::iter::repeat_n(_atlas.entries[&(_texture as usize)].bits
+                | u32::from(_skey.clamp_s) << 8 | u32::from(_skey.clamp_t) << 9, b.positions.len()));
+            all.positions.extend(b.positions); all.refs.extend(b.refs);
+            #[cfg(feature = "vertex-data-textures")]
+            { all.uvs.extend(b.uvs); all.colors.extend(b.colors); }
+            all.indices.extend(b.indices.into_iter().map(|index| index + base));
+            if let Some(alpha) = b.vertex_alpha { all.vertex_alpha = Some(all.vertex_alpha.map_or(alpha, |range| range.union(alpha))); }
+        }
+        BTreeMap::from([((-1, SamplerKey { clamp_s: false, clamp_t: false }), all)])
+    } else { batches };
     let mesh_build = t0.elapsed();
 
     let t0 = Instant::now();
     let slots = buffers.add(ShaderBuffer::new(&slot_bytes, RenderAssetUsages::RENDER_WORLD));
     let vinfos = buffers.add(ShaderBuffer::new(&vinfo_bytes, RenderAssetUsages::RENDER_WORLD));
     let state = TfragLodState::new(level, buffers);
+    #[cfg(feature = "vertex-data-textures")]
+    let baked = atlas.is_some() && std::env::var("RC_TFRAG_BAKED").as_deref() != Ok("0");
+    #[cfg(feature = "vertex-data-textures")]
+    let state = {
+        let mut state = state;
+        if baked {
+            state.use_highest_detail();
+            println!("handheld baked terrain: fixed retail LOD0 geometry/static lighting; per-fragment visibility/fog retained; morphing and dynamic terrain point lights omitted");
+        }
+        state
+    };
     let modes = state.modes.clone();
     commands.insert_resource(state);
     let lod_base = TfragLodUniform::new(&level.tfrag_lod.block, &level.fog);
@@ -332,20 +417,25 @@ pub fn spawn_tfrags_on(
         level.tfrag_lod.block.unknown_8, level.tfrag_lod.block.lod_distances(), lod_base.k666, lod_base.k667, lod_base.k668, lod_base.k669
     );
 
-    let fallback = images.add(Image::new_fill(
+    let fallback_image = Image::new_fill(
         Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         TextureDimension::D2,
         &[255, 0, 255, 0x80], // alpha is the raw GS At (0x80 = opaque)
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
-    ));
+    );
+    #[cfg(feature = "vertex-data-textures")]
+    let fallback_image = { let mut image = fallback_image; crate::world_atlas::array_view(&mut image); image };
+    let fallback = images.add(fallback_image);
     // Image, texel alpha range (all levels) and MXL per (texture, sampler state).
     let mut image_cache: HashMap<(i32, SamplerKey), (Handle<Image>, AlphaRange, u32)> = HashMap::new();
     let mut n_blend = 0usize;
     let mut n_vertices = 0;
     let n_meshes = batches.len();
     for (bi, ((tex_index, skey), b)) in batches.into_iter().enumerate() {
-        let (image, texel_alpha, mxl) = image_cache
+        let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
+            (atlas.image.clone(), atlas_alpha.unwrap(), 7)
+        } else { image_cache
             .entry((tex_index, skey))
             .or_insert_with(|| match usize::try_from(tex_index).ok().and_then(|i| level.tfrag_lod.mips.get(i)).and_then(|m| m.as_ref()) {
                 Some(levels) => {
@@ -371,6 +461,8 @@ pub fn spawn_tfrags_on(
                     img.texture_descriptor.mip_level_count = levels.len() as u32;
                     img.data = Some(rgba);
                     img.sampler = ImageSampler::Descriptor(skey.descriptor());
+                    #[cfg(feature = "vertex-data-textures")]
+                    crate::world_atlas::array_view(&mut img);
                     (images.add(img), range, levels.len() as u32 - 1)
                 }
                 None => {
@@ -378,7 +470,7 @@ pub fn spawn_tfrags_on(
                     (fallback.clone(), AlphaRange::OPAQUE, 0)
                 }
             })
-            .clone();
+            .clone() };
         n_vertices += b.positions.len();
         let vertex_alpha = b.vertex_alpha.unwrap_or(AlphaRange::OPAQUE);
         let passes = gs_state::draws(gs_state::AREF_WORLD, texel_alpha, vertex_alpha);
@@ -389,12 +481,40 @@ pub fn spawn_tfrags_on(
         let mut lod = lod_base;
         // MXL = ty - 1: GS LOD = log2(1/Q) + K, level = nearest, clamped to 0..MXL (K comes per vertex).
         lod.tex = Vec4::new(0.0, mxl as f32, 0.0, 0.0);
-        let mesh = meshes.add(
-            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        #[cfg(feature = "vertex-data-textures")]
+        let metadata = if atlas.is_some() { b.meta } else { vec![0; b.positions.len()] };
+        #[cfg(feature = "vertex-data-textures")]
+        let index_source = if atlas.is_some() {
+            let mut groups: Vec<crate::world_indices::Group> = Vec::new();
+            for (triangle, indices) in b.indices.as_chunks::<3>().0.iter().enumerate() {
+                let reference = b.refs[indices[0] as usize][1];
+                let fragment = (reference & 0xffff) as usize;
+                let list = (reference >> 16) & 3;
+                if let Some(group) = groups.last_mut().filter(|group| matches!(
+                    group.selection, crate::world_indices::Selection::Tfrag { fragment: prior, list: prior_list }
+                    if prior == fragment && prior_list == list)) {
+                    group.range.end += 3;
+                } else {
+                    groups.push(crate::world_indices::Group { range: triangle * 3..triangle * 3 + 3,
+                        selection: crate::world_indices::Selection::Tfrag { fragment, list } });
+                }
+            }
+            Some((b.indices.clone(), groups))
+        } else { None };
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, b.positions)
                 .with_inserted_attribute(ATTRIBUTE_TFRAG_REF, VertexAttributeValues::Uint32x2(b.refs))
-                .with_inserted_indices(Indices::U32(b.indices)),
-        );
+                .with_inserted_indices(Indices::U32(b.indices));
+        #[cfg(feature = "vertex-data-textures")]
+        let mesh = mesh.with_inserted_attribute(ATTRIBUTE_TFRAG_TEXTURE, VertexAttributeValues::Uint32(metadata));
+        #[cfg(feature = "vertex-data-textures")]
+        let mesh = if baked {
+            mesh.with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, b.uvs)
+                .with_inserted_attribute(ATTRIBUTE_TFRAG_COLOR, VertexAttributeValues::Uint32(b.colors))
+        } else { mesh };
+        let mesh = meshes.add(mesh);
+        #[cfg(feature = "vertex-data-textures")]
+        let mut index_source = index_source.map(|(indices, groups)| crate::world_indices::Source::new(&mesh, indices, groups));
         for pass in passes {
             let mut e = commands.spawn((
                 Mesh3d(mesh.clone()),
@@ -412,6 +532,8 @@ pub fn spawn_tfrags_on(
                 crate::pre_shadow::WorldDrawOrder([crate::pre_shadow::WorldDrawOrder::TFRAG, bi as u32, 0, 0, 0]),
                 Name::new(format!("tfrag tex {tex_index} {pass:?}")),
             ));
+            #[cfg(feature = "vertex-data-textures")]
+            if let Some(source) = index_source.take() { e.insert(source); }
             if let Some(l) = layer { e.insert(l.clone()); }
         }
     }
@@ -422,7 +544,7 @@ pub fn spawn_tfrags_on(
         vertices: n_vertices,
         meshes: n_meshes,
         blended_meshes: n_blend,
-        images: image_cache.len(),
+        images: image_cache.len() + usize::from(atlas.is_some()),
         mesh_build,
         upload: t0.elapsed(),
         min,

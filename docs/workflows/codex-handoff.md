@@ -1,6 +1,6 @@
 # Current Linux/Codex handoff
 
-Updated 2026-10-16. Read [AGENTS.md](../../AGENTS.md) first. The complete commands
+Updated 2026-10-19 UTC. Read [AGENTS.md](../../AGENTS.md) first. The complete commands
 and renderer design are in [render-backends.md](render-backends.md); test policy
 is in [testing.md](testing.md). This note records current changes, evidence and
 limits without requiring the ignored local reports.
@@ -38,6 +38,166 @@ This work used GPT 6.1 Sol xhigh for planning/coding and GPT 6 Luna for independ
 verification at the user's request. Current session/user instructions govern
 future model roles, delegation and commits; inspect Git state rather than
 assuming the older uncommitted snapshot.
+
+## RG40XX H / muOS port
+
+Updated 2026-10-20 06:12 UTC. **The >30 FPS physical feasibility milestone
+passes**, including a strict 45-second run and the same-candidate 90-second
+confirmation. Goal controller marked this feasibility objective complete at
+06:11 UTC after the final evidence check. **60 FPS remains the optimization target.** The user accepts graphical
+tradeoffs and prioritizes memory/performance before remaining controls/audio/
+packaging. The [performance report](../plan/rg40xxh-performance-2026-10-20.md)
+owns exact results and reproduction; use the [iteration workflow](handheld-iteration.md)
+and [process review](../plan/development-process-review-2026-10-19.md).
+
+### Current device and access
+
+- SSH root/root at 192.0.2.11 works. The user restored access on October 20.
+  Verified boot `03d6df2e-ebe6-48fb-916a-1591d22bd5b4`; actual official muOS
+  launcher script hashes still match. Screensaver remains 0.
+- Final read-only inventory/menu proof
+  `20261020T060804Z-device-inventory-ee632620e2bd` passes after cleanup: real
+  SD2 `/dev/mmcblk1p1` vfat/rw, 135,561,216 bytes free, native menu stable over
+  three observations after five-second settle, same boot, no owned processes
+  or loops. Ledger: 294 lab runs / 87 releases. All local/physical jobs are
+  terminal; no active GPU measurement or compilation.
+- **Use SD2 `/mnt/sdcard` for device task reads/writes**, with files confined to
+  `/mnt/sdcard/rerac/`. No SD1/internal fallback. Preserve user data, saves,
+  shared releases/dataset and incident evidence. Installed firmware reads and
+  documented native OS IPC remain the existing exceptions.
+- Today's MTP session failed with stale object handles; unmount/reopen failed
+  to open USB001,018. Working SSH published small deltas. Do not spend an FPS
+  experiment window repairing USB unless bulk transfer requires it.
+- Host key file `work/handheld/access/ba753efa2015157bd094d405.known_hosts`, SHA
+  `c753aa1ef1ffbfda40607c1f7ead044f87c1d998fa072da0bfb1fe527626c4a0`.
+  Use sandbox escalation for Podman/LAN access when needed; it works.
+
+### Performance proof and limits
+
+| Strict physical run | Mean FPS | Actual game Hz | Last successful presents, FPS |
+|---|---:|---:|---|
+| `20261020T054522Z-device-game-cef0e6054103`, 45 s | 30.789563 | 58.202494 | 30.7 / 30.4 / 30.4 |
+| `20261020T055546Z-device-game-d644633a8599`, 90 s | 30.467341 | 57.735778 | 30.3 / 30.5 / 30.3 |
+
+Both fixed clocks are 60.002 Hz. Same immutable engine/runtime/dataset/settings;
+only duration and owned run paths differ. Actual Veldin, 256×192 scaled640×480,
+Reduced0.5/coarse props, AA/shadows/audio off, threads1, normal clocks. Full
+2,938-file /4,209,359,527-byte verification in each; no exploratory session.
+All measured stalls retained. Raw p99 intervals46.035/48.405ms; this is not a
+locked30FPS floor. Actual clock is near the lower 57..63Hz accepted bound.
+
+Both images visually reviewed (Ratchet/ship/robot/world/sky; visibly pixelated),
+full503/731-line client logs audited (four established optional-feature/XSETTINGS
+warnings, no client errors), server fatal audits empty. Every client/application/
+worker exit0/unforced; runtime, memory group, namespace, loop and foreground
+cleanup pass. Sampled HWM561.340/561.063MiB; minimum MemAvailable352.395/351.469MiB;
+max temperatures71.180/74.015C; worker cgroup peaks432.152/433.512MiB, memory and
+memsw failcnt0. This does not establish whole-stack PSS/GPU650MiB, all levels,
+audio, broad controls, packaging, long thermal soak or60FPS acceptance.
+
+Original returned artifact tables contain48files but predate remote result.json.
+New reusable `device-inventory` retrieves complete final tables/metadata and
+both release hashes, then independently checks delayed stable native menu.
+Strict45 final inventory `20261020T060526Z-device-inventory-63e95a6b65e3` has
+48remainingfiles after exact runtime reclamation. Strict90 pre-cleanup inventory
+`20261020T060617Z-device-inventory-10d5b60695a2` has49files; final060804 has48files/
+936,151B after reclamation. Complete game/runtime releases have41files/90,516,720B
+and13files/362,184B including metadata. All requested content hashes agree.
+`access/review-192p-acceptance-20261020.py` reproduces the raw-evidence audit;
+`access/192p-acceptance-20261020.json` and each `review-summary.json` record it.
+
+Exploratory scout `20261020T053912Z-device-game-23b355f21d02` measured30.768778FPS,
+actual57.694235Hz, late30.3/31.1/30.7 and clean lifecycle/menu. Its cached-input
+mode remains target_met=false; it is not substituted for either strict pass.
+
+Previous240p `20261019T045946Z-device-game-84be64778605`:30.120162FPS,
+actual57.908011Hz, late29.9/30.0/30.2 FAIL. Previous480p
+`20261019T050643Z-device-game-9cc03604c91e`:16.604196FPS, actual33.030808Hz,
+late16.8/16.9/16.9 and delayed native-menu FAIL. Preserve the incident's run and
+runtime image. Manual recovery does not repair that automatic-lifecycle failure.
+The current192p and older240p candidates differ, so do not attribute their small
+FPS difference solely to resolution.
+
+### Immutable inputs and process improvements
+
+All engine/runtime candidate IDs below have prefix `work/handheld/`.
+
+| Input | Frozen candidate / proof |
+|---|---|
+| Current ARM control | `20261019T064236Z-build-8732ef8babfc/candidate`; ABI `20261019T065029Z-abi-a4a6b4778cee` |
+| Current runtime | `20261019T064221Z-build-bridge-runtime-05ce9d09af69/candidate`; ARM/FAT `20261019T064251Z-bridge-vm-c68d2caf46fd`; independent verifier `20261019T065123Z-verify-runtime-047a0c8d5c21` |
+| Dataset | `20261017T213033Z-device-data-ecc284e49a7d`; ID `2bb9b98383b7ccc84127e5891731463839828945e57772ff156618f8f61c05f0` |
+| Current native reference | `20261019T063755Z-vertex-data-render-255ea750bc4c/candidate` |
+| Prior deployed ARM | `20261019T045056Z-build-f7f828111e78/candidate`; release `c6bc82a1bc066b4331e2474a65f9489e8bba05238e7aee51ebdac36331b1b6e8` |
+| Delta trial base ARM | `20261019T042313Z-build-76e50bbe29d8/candidate`; release `c011170902f190cd5561499e9af89ab51eb84d9cbb8a7db39ab30d285a72bf22` |
+
+Current executable90,262,336B, SHA
+`1dbb47383253f4f0dfa9c2bc0dea518e1d1219cc9b6393649e37b1f56fab34e3`.
+Engine release `c64a91535847cafec7cae9c13484e0caf43db78a002b27d89c48c9ce907d5555`;
+runtime release `c2e64307dafecf01b0a98dd552f2591b2d3ebd6beb1be4e9dd13bbe07e6a9d3c`.
+SDK image `f2aedb2030ac03e82d9d5a8d870e361bf39e08db0fec18116df03cf6c7def82d`.
+ThinLTO/codegen1/opt3 build took436.842s; no universal build-speed claim.
+
+Renderer: framebuffer cache OFF; continuous updates, sparse palettes, world LOD
+cache, CPU staging, empty-buffer skip, framebuffer-state reuse, actor arrays,
+billboard cull, single-thread main/GL ON. Parallel poses, whole-system/CPU
+instrumentation and transfer-reset skip OFF. Use frozen cfg, not current working
+sources, as the settings authority.
+
+- Real ARM decoder `20261020T052744Z-delta-verify-c48415cdf3dc` passes:9,268,074B
+  reconstruct/hash-verify139,930,257B in1.084s; base verify0.549s/receive71.037s.
+  No publication. Large SSH exec source now compressed/bounded while stdin
+  remains the archive stream; owned SD2 argv remains visible.
+- Actual engine publication `20261020T053637Z-deploy-f959ecb06c9e` used4,092,911B
+  delta /4,216,465B wire /90,509,080B output,38reuse/1copy/1patch, reconstruct1.297s.
+  Runtime `20261020T053748Z-deploy-b515be9e9ec7` transferred5,863B. Empty failed
+  MTP stage053429 retains metadata only. Immutable bases preserved.
+- Cold/warm exploratory sessions053011/053328 took183.693s/0.984s. Session
+  `perf-20261020-03d6df2e` expires after2h; boot/media/fileset/metadata/receipt
+  changes invalidate it. Never count cached-input measurements as acceptance.
+- Separate symbols/strip-unneeded keeps runtime sections unchanged; target ABI
+  passed. Do not claim RAM gains from symbol stripping. Dynamic linking was
+  investigated; optimized delta publication is the selected initial approach.
+- Native192p scene and regular-font text samples reviewed. Three native240p/192p
+  samples each gave means334.505/337.898FPS, CV0.526%/1.094%, overlapping samples;
+  no useful gain or Mali prediction. Frozen late1200 image matches old reference.
+  Comparison `work/process-audit/20261019T063700Z-resolution-comparison.png`.
+- Stable `test-quick/job/full --vertex-data-textures` feature selection avoids
+  graph churn;14xtask checks and xtaskClippy pass. Warm five-case check0.79s.
+  Latest harness `20261020T060225Z-harness-0b19d212c675`:225passed. Strict combined
+  engine/game Clippy still reports unchanged baseline chunks/type-complexity
+  lints in saves.rs/view_bindings.rs/world_indices.rs; see ARM lint-summary.json.
+- User-requested GPT-6 Luna xhigh audit complete at
+  `work/process-audit/20261019T053144Z/`. The tracked review preserves conclusions.
+  Actual build/test/dependency work remains container-only.
+
+### Exact cleanup and next action
+
+Today's completed/retrieved/SHA-verified cleanup runs:
+`20261020T052355Z-archive-cleanup-a9937e6e55ca` (published39,962,861B stage),
+`052355Z-runtime-copy-cleanup-09528194f878` (old successful045946),
+`054455Z-runtime-copy-cleanup-b72434ab95bf` (exploratory scout),
+`055407Z-runtime-copy-cleanup-61ca6bfa4408` (strict45), and
+`060639Z-runtime-copy-cleanup-5bb8b901cc38` (strict90). Prefix20261020T on short IDs.
+Each runtime copy55,398,400B. Four receipts per cleanup retrieved/hash-verified;
+exact paths/journals retained. Host backup remains
+`20261017T061421Z-fetch-runtime-adeec2ca0a1f/inputs/weston_pkg_0.2.squashfs`, SHA
+`0bccaeebc11296bb1fe4278c9677cb82965c5a04bcd63745fa09d78228bc1a93`.
+Only duplicate transport/runtime files were removed; shared releases, all logs,
+captures, metadata, dataset and user content stay. Final060804 inventory/status
+above is authoritative after the final cleanup.
+
+Next60FPS experiment: retain the accepted candidate as control, measure
+CPU/driver/render overlap and threading with per-run knobs before rebuilding
+for another small source optimization. State hypothesis and stop condition,
+qualify correctness/visuals locally, then compare matched repeated physical
+exploratory samples; selected improvements still require strict confirmation.
+Do not infer A53/Mali performance from native Radeon or VM/software GLES rates.
+Remaining controls/audio/packaging and whole-stack memory acceptance stay open.
+
+The [archived handheld timeline](codex-handoff-history-2026-10-19.md) preserves
+older evidence. Keep this handoff concise and replace current state instead of
+prepending another chronological snapshot.
 
 ## Verified reference
 

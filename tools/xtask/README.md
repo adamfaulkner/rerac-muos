@@ -7,6 +7,10 @@ dependencies: it shells out to `cargo` and to `tools/package/package.sh`, so bui
 | Command | What it does |
 |---|---|
 | `cargo xtask help` | Lists the commands (also `cargo xtask` alone). |
+| `cargo xtask build-handheld [--vertex-data-textures]` | Explicit Cortex-A53 release graph; freeze a new candidate, matching shaders/symbols and ABI inventory. |
+| `cargo xtask test-handheld <lane> [options]` | Handheld preflight, CPU/ABI, native render/compare, windowed GPU/software surface probes, device probes and verified SD2 deployment; see `tools/handheld/README.md`. |
+| `cargo xtask handheld-image --image PATH [--partition N]` | Inspect/hash a GPT image and optionally extract its ext rootfs inside the lab container. |
+| `cargo xtask handheld-index --root DIR --kind runtime-rootfs\|development-sysroot --origin SOURCE --version VERSION` | Fingerprint the unmodified runtime or separate SDK without following guest links. |
 | `cargo xtask regen-data` | Rebuilds the dev game data folder `extracted/` from your disc image (below). |
 | `cargo xtask package [--no-build]` | Runs `tools/package/package.sh` with the same arguments (`docs/workflows/release.md`). |
 | `cargo xtask test-quick [crate]` | Unit tests of every crate (`--lib --bins`); with nextest, a crate name runs only its. |
@@ -20,6 +24,10 @@ dependencies: it shells out to `cargo` and to `tools/package/package.sh`, so bui
 
 The tiers of `docs/workflows/testing.md` §2 (the doc has the policy; this is the mechanics). They are the only way to
 run tests in this repo: there is no Cargo test alias, and `cargo test` / `cargo nextest` are never run by hand.
+`test-handheld` has a separate explicit ARM configuration and runner; it preserves
+the desktop feature/cache settings described below. Device probe payloads and
+logs use owned SD2 directories and manifests. Its host read-only inventory/runtime
+fetch helpers are `.devcontainer/handheld/access.sh inventory|fetch-runtime`.
 Every test command:
 * sets `RC_AUDIO=0` and runs from the repo root (other variables, e.g. `RC_SNAPSHOT_WRITE=1`, pass through);
 * uses cargo-nextest when `cargo nextest` answers (settings: `.config/nextest.toml`), with

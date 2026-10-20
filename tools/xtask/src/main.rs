@@ -2,6 +2,7 @@
 //! std only. Doc: `tools/xtask/README.md`.
 
 mod classify;
+mod handheld;
 mod regen;
 mod sweep;
 mod test;
@@ -14,6 +15,12 @@ const HELP: &str = "\
 cargo xtask <command> [options]    dev chores, one command each (tools/xtask/README.md)
 
 commands:
+  build-handheld [--vertex-data-textures] [--thin-lto]
+      Cross-build an explicit Cortex-A53 release graph and freeze a new candidate with symbols/assets.
+  handheld-image --image PATH [--partition NUMBER]
+      Inspect/hash a GPT image; optionally extract an ext rootfs with userspace tools inside a container.
+  handheld-index --root DIR --kind runtime-rootfs|development-sysroot --origin URL --version VERSION
+      Index an extracted target runtime or audited SDK inside a container; never follows guest symlinks.
   regen-data [--iso <image>] [--data-dir <dir>] [--force] [--check]
       Rebuild the dev game data folder (extracted/, or RC_EXTRACTED) from your disc image with the dev build of
       rerac-extract: extract into a staging folder, verify it, then swap it in and delete the old folder.
@@ -33,6 +40,17 @@ commands:
 
 test tiers (docs/workflows/testing.md §1-2): the only way to run tests; never `cargo test` / `cargo nextest` by hand.
 RC_AUDIO=0; cargo-nextest when installed, else `cargo test --workspace --features rc-engine/dev`.
+  test-handheld <lane> [options] (test-handheld --help lists every lane)
+      Handheld preflight lanes, each with a unique evidence directory; target fails on missing M0 pins.
+      Runs in a development container. Host SSH inventory: .devcontainer/handheld/access.sh inventory.
+      cpu cross-builds portable fixture tests and runs their audited ARM ELFs through A53/target userspace.
+      cpu --only-bin NAME runs one subset; abi --candidate DIR checks the frozen engine's startup contracts.
+      native-compare creates a fresh hero reference; compare --reference FILE --arm-run DIR compares ARM ticks.
+      device-gles verifies device/runtime identity, then stages an offscreen GLES probe in an owned SD2 run.
+      vertex-data-native tests integer data packing/GLSL and the precise capture-pipeline predicate.
+      vertex-data-render/storage-render capture native GLES; render-compare checks identical RGBA pixels.
+      device-platform inspects bridge prerequisites without device writes; deploy streams a candidate to SD2.
+      Render/package/VM lanes are pending (tools/handheld/README.md).
   test-quick [crate]
       Unit tests only: every crate's lib and bin tests (`--lib --bins`, about 5 s). With nextest a crate name runs
       just that crate's (without nextest every crate runs: a single one would rebuild).
@@ -60,6 +78,7 @@ RC_AUDIO=0; cargo-nextest when installed, else `cargo test --workspace --feature
       --nocapture         show the tests' output
     Options of the test commands:
       --cargo-test        use `cargo test --workspace --features rc-engine/dev` even when nextest is installed
+      --vertex-data-textures  keep the handheld engine feature graph warm across CPU/fixture checks
       -- <args>           passed on as is: to nextest, or to the test binaries under cargo test
   help
       This list.";
@@ -85,6 +104,10 @@ fn main() -> ExitCode {
         "regen-data" => regen::run(rest),
         "package" => package(rest),
         "test-quick" => test::quick(rest),
+        "test-handheld" => handheld::test(rest),
+        "handheld-index" => handheld::index(rest),
+        "handheld-image" => handheld::image(rest),
+        "build-handheld" => handheld::build(rest),
         "test-job" => test::job(rest),
         "test-full" => test::full(rest),
         "digest-baseline" => test::baseline(rest),

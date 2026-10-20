@@ -1,0 +1,16 @@
+[package]
+name = "rerac-surface-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Development-only pinned winit/wgpu GLES presentation probe."
+
+[dependencies]
+anyhow.workspace = true
+bevy_tasks = "=0.19.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Keep the actual game versions and root workspace HAL/Naga patches.
+wgpu = { version = "=29.0.4", default-features = false, features = ["std", "gles", "wgsl"] }
+winit = "=0.30.13"

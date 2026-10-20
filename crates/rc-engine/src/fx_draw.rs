@@ -792,6 +792,7 @@ fn draw_list1(
     scene: Option<Res<crate::scene_render::SceneRuntime>>,
     attach: Option<Res<crate::moby_attach::MobyAttach>>,
 ) {
+    let _system_time = crate::performance::system_scope("fx_draw.draw_list1");
     let Some(cam_t) = cams.iter().next() else { return };
     let counter = play.as_deref().map(|p| p.game.counter);
     let fog = fog.map(|f| f.uniform).unwrap_or_else(|| TfragFog::new(&level.0.fog));
