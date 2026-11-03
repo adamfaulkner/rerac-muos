@@ -1,5 +1,7 @@
 # Current Linux/Codex handoff
 
+**Planet sweep, 2026-11-03 UTC:** All 19 level IDs were sampled on the physical handheld using the same exploratory reduced-detail, audio/water-off, shrub-omission configuration. Umbris had the slowest final ~15 seconds at 19.37 FPS, including a 2.038-second stall; its preceding five-second windows were 22.4/22.3/22.4 FPS. Pokitaru was slowest sustained at 20.95 FPS and 41.90 actual ticks/s, followed by Kalebo III at 22.13 FPS. These are short starting-area samples, not a whole-game guarantee. Six intro-heavy scenes received longer gameplay follow-ups; their gameplay-only tick rate was unavailable. See [the complete sweep](../plan/planet-performance-sweep-2026-11-02.md) for all results, settings, limitations and paths. Do not recheck game data.
+
 **Kerwan >30 FPS experiment, 2026-11-02 16:27 UTC:** The physical RG40XX H
 met the current scene FPS/tick objective with the explicit shrub-omission
 option: `20261102T162434Z-device-game-7ee3a37d71c0` measured **32.459 FPS**,
