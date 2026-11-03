@@ -1187,7 +1187,11 @@ fn spawn_mobys(
     }
     st.palette = palette_len;
     // MAIN_WORLD too: the scheduler-driven instances' records are rewritten per tick (MobyOcclusion::drive).
-    let inst_buffer = buffers.add(ShaderBuffer::new(&rec, RenderAssetUsages::default()));
+    #[allow(unused_mut)]
+    let mut instance_source = ShaderBuffer::new(&rec, RenderAssetUsages::default());
+    #[cfg(feature = "vertex-data-textures")]
+    if std::env::var("RC_SPARSE_ACTOR_UPLOADS").as_deref() == Ok("1") { instance_source.enable_sparse_texture_updates(); }
+    let inst_buffer = buffers.add(instance_source);
     #[allow(unused_mut)]
     let mut palette_source = ShaderBuffer::new(&moby_anim::identity_palette(palette_len), RenderAssetUsages::default());
     #[cfg(feature = "vertex-data-textures")]
@@ -1201,7 +1205,11 @@ fn spawn_mobys(
     let cpu_colors = buffers.add(ShaderBuffer::new(&cpu_bytes, RenderAssetUsages::RENDER_WORLD));
     // MAIN_WORLD too: rewritten per frame at the same size (update_moby_occlusion).
     let lod_bytes = moby_lod::default_lod_records(m.instances.len());
-    let lods = buffers.add(ShaderBuffer::new(&lod_bytes, RenderAssetUsages::default()));
+    #[allow(unused_mut)]
+    let mut lod_source = ShaderBuffer::new(&lod_bytes, RenderAssetUsages::default());
+    #[cfg(feature = "vertex-data-textures")]
+    if std::env::var("RC_SPARSE_ACTOR_UPLOADS").as_deref() == Ok("1") { lod_source.enable_sparse_texture_updates(); }
+    let lods = buffers.add(lod_source);
     if m.cpu_light && moby_anim::anim_enabled() { println!("mobys: RC_MOBY_CPU_LIGHT=1 draws the bind pose (the CPU colours are for the identity palette)"); }
     commands.insert_resource(MobyAnim::new(animate, anims, palette.clone(), palette_len));
 
@@ -1329,7 +1337,12 @@ fn spawn_mobys(
         records: rec,
         instances: inst_buffer.clone(),
         driven_hidden: vec![false; n_inst],
+        pending_driven: vec![None; n_inst],
+        driven_light_keys: vec![None; n_inst],
         records_dirty: false,
+        record_dirty_ranges: Vec::new(),
+        #[cfg(feature = "vertex-data-textures")]
+        last_record_snapshot: None,
         look: m.placed.iter().map(|p| p.map_or(MobyLook { alpha: 0x80, mode: 0, glow: 0, shine_distance: 0, draw_dist: None, late: None }, |p| MobyLook::of_class(&m.classes[p.class]))).collect(),
         moved: vec![false; n_inst],
         lit_by_point: vec![false; n_inst],
@@ -1397,6 +1410,43 @@ struct Shown {
     late: bool,
 }
 
+type DrivenLightKey = ([u32; 9], [u8; 3], u32);
+
+/// Latest placement and light inputs for an instance whose GPU record may
+/// wait until it is selected by the current frame's visibility test.
+#[derive(Clone, Copy)]
+struct PendingDrivenRecord {
+    position: [f32; 3],
+    rows: [[f32; 3]; 3],
+    scale: f32,
+    light: Option<([u8; 3], u32)>,
+}
+
+fn materialize_driven_record(dst: &mut [u8], last_light: &mut Option<DrivenLightKey>, pending: PendingDrivenRecord,
+                             bank: Option<&rc_formats::tfrag_light::LightBank>) -> bool {
+    let model = extra_model(pending.rows, pending.scale, pending.position);
+    let lighting = pending.light.zip(bank).and_then(|((ambient, word), bank)| {
+        let key = (std::array::from_fn(|i| pending.rows[i / 3][i % 3].to_bits()), ambient, word);
+        if *last_light == Some(key) { return None; }
+        *last_light = Some(key);
+        let rows = pending.rows.map(|row| [row[0].to_bits(), row[1].to_bits(), row[2].to_bits(), 0]);
+        Some(rc_formats::moby_light::moby_lights(&rows, bank, word, ambient, 0x80))
+    });
+    if let Some(lights) = lighting {
+        let mut record = Vec::with_capacity(RECORD_SIZE);
+        write_record(&mut record, &model, &GpuLights::new(&lights), [0; 4]);
+        if dst[..192] != record[..192] { dst[..192].copy_from_slice(&record[..192]); return true; }
+        false
+    } else {
+        let mut changed = false;
+        for (bytes, value) in dst[..64].chunks_exact_mut(4).zip(model.to_cols_array()) {
+            let value = value.to_le_bytes();
+            if bytes != value { bytes.copy_from_slice(&value); changed = true; }
+        }
+        changed
+    }
+}
+
 /// What MobyProc reads from a moby besides its placement: +0x23 (alpha), +0x34 (mode bits: the blend, [`MobyBlend`], and
 /// the glow list, bit 0x10), +0x90 (glow colour) and +0x73 (the shine distance, 0 = no metal pass).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1440,6 +1490,8 @@ pub struct MobyOcclusion {
     instances: Handle<ShaderBuffer>,
     /// Per instance: hidden by the moby loop (deleted, or mode & 1): MobyProc skips it.
     driven_hidden: Vec<bool>,
+    pending_driven: Vec<Option<PendingDrivenRecord>>,
+    driven_light_keys: Vec<Option<DrivenLightKey>>,
     /// Per instance: what MobyProc reads from the moby's runtime struct besides its placement, set by
     /// [`MobyOcclusion::look`].
     look: Vec<MobyLook>,
@@ -1451,6 +1503,9 @@ pub struct MobyOcclusion {
     class_parts: HashMap<usize, [Vec<Part>; 2]>,
     cache: MatCache,
     records_dirty: bool,
+    record_dirty_ranges: Vec<std::ops::Range<usize>>,
+    #[cfg(feature = "vertex-data-textures")]
+    last_record_snapshot: Option<std::sync::Weak<crate::vertex_data::UploadSnapshot>>,
     bits: Vec<OcclBits>,
     /// The loader's words (`bits` as resolved at load), what a moby +0x36 of 0 stands for.
     loader_bits: Vec<OcclBits>,
@@ -1500,8 +1555,10 @@ pub fn update_moby_occlusion(
 ) {
     let _system_time = crate::performance::system_scope("moby_render.update_moby_occlusion");
     let Some(mut state) = state else { return };
+    if let Some(a) = anim.as_mut() { a.begin_visible_frame(); }
     let mask = occl.as_ref().map(|o| o.mask);
     let tans = crate::game_camera::projection_tans(cams.iter().next().and_then(|(_, p)| p));
+    let prepared_view = moby_lod::prepare_view(tans);
     let cam = cams.iter().next().map(|(t, _)| {
         let [fwd, left, up] = crate::game_camera::game_rows(t);
         (crate::game_camera::game_eye(t), moby_lod::camera_rows(fwd, left, up))
@@ -1538,7 +1595,7 @@ pub fn update_moby_occlusion(
             let sphere = moby_lod::world_sphere(&inp, seq);
             let v = moby_lod::view_centre(sphere, eye, &rows);
             let result = if s.lod_on {
-                moby_lod::moby_proc_view(v, sphere[3], &inp, tans)
+                moby_lod::moby_proc_prepared(v, sphere[3], &inp, prepared_view)
             } else {
                 Ok(ProcPick { low_lod: false, alpha: inp.alpha, fading: false, shine: moby_lod::shine_alpha(moby_lod::sphere_depth(v, sphere[3]), inp.shine_distance) })
             };
@@ -1573,13 +1630,34 @@ pub fn update_moby_occlusion(
             _ => (0x80, 0, 0, [[0.0; 3]; 3]),
         };
         moby_lod::write_lod_record(rec, alpha, flags, shine, moby_lod::glow_word(mode, look.glow), &e);
+        // Placement and culling inputs were published eagerly, but invisible
+        // instances do not need their GPU record rebuilt. On first reveal,
+        // apply the latest model/light inputs before point-light merging and
+        // before the unchanged-visibility fast path below.
+        if want.is_some() {
+            if let Some(pending) = s.pending_driven[ii].take() {
+                let at = ii * RECORD_SIZE;
+                if let Some(dst) = s.records.get_mut(at..at + RECORD_SIZE) {
+                    let bank = level.0.mobys.lighting.as_ref().map(|lighting| &lighting.bank);
+                    if materialize_driven_record(dst, &mut s.driven_light_keys[ii], pending, bank) {
+                        s.records_dirty = true;
+                        #[cfg(feature = "vertex-data-textures")]
+                        s.record_dirty_ranges.push(at..at + RECORD_SIZE);
+                    }
+                }
+            }
+        }
         // The point lights in range of the sphere centre become the third light (none: cleared).
         if !point_lights.0.is_empty() || s.lit_by_point[ii] {
             let merged = sphere.and_then(|(sp, _, _)| point_light_merge(&point_lights.0, [sp[0] / crate::game_camera::UNITS, sp[1] / crate::game_camera::UNITS, sp[2] / crate::game_camera::UNITS], &inp.rows));
             s.lit_by_point[ii] = merged.is_some();
             let at = ii * RECORD_SIZE;
             if let Some(r) = s.records.get_mut(at..at + RECORD_SIZE) {
-                if write_point_light(r, merged) { s.records_dirty = true; }
+                if write_point_light(r, merged) {
+                    s.records_dirty = true;
+                    #[cfg(feature = "vertex-data-textures")]
+                    s.record_dirty_ranges.push(at..at + RECORD_SIZE);
+                }
             }
         }
 
@@ -1602,6 +1680,7 @@ pub fn update_moby_occlusion(
             let required = want.is_some_and(|w| w.metal || !w.group.low
                 || level.0.mobys.classes[d.class].class.header.low_lod_joint_count != 0);
             a.require_palette(k, required);
+            if want.is_some() { a.note_visible(k, required); }
         }
         let moved = std::mem::take(&mut s.moved[ii]);
         if moved {
@@ -1649,12 +1728,17 @@ pub fn update_moby_occlusion(
             }
         }
     }
+    if let Some(a) = anim.as_mut() { a.finish_visible_frame(); }
     if lod_bytes != s.last_lod {
         crate::asset_write::set_buffer(&mut buffers, &s.lods, &lod_bytes);
         s.last_lod = lod_bytes;
     }
     if std::mem::take(&mut s.records_dirty) {
+        #[cfg(feature = "vertex-data-textures")]
+        crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &s.instances, &s.records, &s.record_dirty_ranges, &mut s.last_record_snapshot);
+        #[cfg(not(feature = "vertex-data-textures"))]
         crate::asset_write::set_buffer(&mut buffers, &s.instances, &s.records);
+        s.record_dirty_ranges.clear();
     }
     if let Some(mut o) = occl {
         o.mobys = crate::occlusion::CullCounts { occluded: hist[0], culled: hist[1] + hist[2] + hist[3], drawn: hist[4..8].iter().sum() };
@@ -1673,6 +1757,32 @@ pub fn update_moby_occlusion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_driven_record_matches_eager_lighting_and_preserves_misc() {
+        let bank = rc_formats::tfrag_light::LightBank::default();
+        let pending = PendingDrivenRecord {
+            position: [10.0, 20.0, 30.0],
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            scale: 0.75,
+            light: Some(([23, 45, 67], 0)),
+        };
+        let rows = pending.rows.map(|r| [r[0].to_bits(), r[1].to_bits(), r[2].to_bits(), 0]);
+        let lights = rc_formats::moby_light::moby_lights(&rows, &bank, 0, [23, 45, 67], 0x80);
+        let mut eager = Vec::new();
+        write_record(&mut eager, &extra_model(pending.rows, pending.scale, pending.position), &GpuLights::new(&lights), [0; 4]);
+        let mut record = vec![0xa5; RECORD_SIZE];
+        let mut last = None;
+        assert!(materialize_driven_record(&mut record, &mut last, pending, Some(&bank)));
+        assert_eq!(&record[..192], &eager[..192]);
+        assert_eq!(&record[192..], &[0xa5; 16], "palette and other misc bytes stay intact");
+
+        let moved = PendingDrivenRecord { position: [12.0, 20.0, 30.0], ..pending };
+        assert!(materialize_driven_record(&mut record, &mut last, moved, Some(&bank)));
+        assert_eq!(&record[64..192], &eager[64..192], "unchanged lighting is retained");
+        assert_eq!(&record[192..], &[0xa5; 16]);
+        assert!(!materialize_driven_record(&mut record, &mut last, moved, Some(&bank)));
+    }
 
     #[test]
     fn handheld_actor_arrays_keep_triangle_order_seams_skin_and_alpha_groups() {
@@ -2400,6 +2510,28 @@ fn update_extra_metal(
 }
 
 impl MobyOcclusion {
+    /// Reset directional-light provenance when the game rebuilds its table on
+    /// death; the next driven publication will supply each new instance state.
+    pub fn reset_driven_lights(&mut self) { self.driven_light_keys.fill(None); }
+
+    /// Publish culling inputs immediately and retain only the newest GPU work.
+    pub fn drive_deferred(&mut self, ii: usize, position: [f32; 3], rows: [[f32; 3]; 3], scale: f32,
+                          light: Option<([u8; 3], u32)>, hidden: bool) {
+        let Some(d) = self.draws.get_mut(ii) else { return };
+        self.driven_hidden[ii] = hidden;
+        if let Some(inp) = d.input.as_mut() {
+            inp.position = position;
+            inp.rows = rows;
+            inp.scale = scale;
+        }
+        let at = game_to_bevy(position);
+        if at != d.translation {
+            d.translation = at;
+            self.moved[ii] = true;
+        }
+        self.pending_driven[ii] = Some(PendingDrivenRecord { position, rows, scale, light });
+    }
+
     /// Moby +0x36 of static instance `ii` (`MobyProc` tests it): 0, the game's "unchanged", is the loader's word for
     /// the instance; any other value (0x7f80 for a creature revived or moved elsewhere, a thrown crate) is used as is.
     pub fn set_occlusion_word(&mut self, ii: usize, word: u16) {
@@ -2468,6 +2600,11 @@ impl MobyOcclusion {
     /// `update_moby_occlusion` when anything changed) and MobyProc's inputs.
     pub fn drive(&mut self, ii: usize, position: [f32; 3], rows: [[f32; 3]; 3], scale: f32, lights: Option<&MobyLights>, hidden: bool) {
         let Some(d) = self.draws.get_mut(ii) else { return };
+        self.pending_driven[ii] = None;
+        self.driven_hidden[ii] = hidden;
+        let unchanged = d.input.as_ref().is_some_and(|inp|
+            inp.position == position && inp.rows == rows && inp.scale == scale);
+        if unchanged && lights.is_none() { return; }
         if let Some(inp) = d.input.as_mut() {
             inp.position = position;
             inp.rows = rows;
@@ -2478,16 +2615,28 @@ impl MobyOcclusion {
             d.translation = at;
             self.moved[ii] = true;
         }
-        self.driven_hidden[ii] = hidden;
-        let mut rec = Vec::with_capacity(RECORD_SIZE);
         let model = extra_model(rows, scale, position);
-        write_record(&mut rec, &model, &lights.map(GpuLights::new).unwrap_or_default(), [0; 4]);
         let at = ii * RECORD_SIZE;
-        let n = if lights.is_some() { 192 } else { 64 };
-        let Some(dst) = self.records.get_mut(at..at + n) else { return };
-        if dst != &rec[..n] {
-            dst.copy_from_slice(&rec[..n]);
+        let mut changed = false;
+        if let Some(lights) = lights {
+            let mut rec = Vec::with_capacity(RECORD_SIZE);
+            write_record(&mut rec, &model, &GpuLights::new(lights), [0; 4]);
+            let Some(dst) = self.records.get_mut(at..at + 192) else { return };
+            if dst != &rec[..192] {
+                dst.copy_from_slice(&rec[..192]);
+                changed = true;
+            }
+        } else {
+            let Some(dst) = self.records.get_mut(at..at + 64) else { return };
+            for (bytes, value) in dst.chunks_exact_mut(4).zip(model.to_cols_array()) {
+                let value = value.to_le_bytes();
+                if bytes != value { bytes.copy_from_slice(&value); changed = true; }
+            }
+        }
+        if changed {
             self.records_dirty = true;
+            #[cfg(feature = "vertex-data-textures")]
+            self.record_dirty_ranges.push(at..at + RECORD_SIZE);
         }
     }
 }

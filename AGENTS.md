@@ -31,6 +31,9 @@ and the [verified hardware-access workflow](docs/workflows/handheld.md).
 - Keep frozen binaries, matching assets/manifests and evidence under `work/`
   intact. Choose new artifact/output names for new candidates. Ignored local
   reports are evidence, not the only documentation of how to reproduce a task.
+- The user explicitly prohibits repeating game-data verification. Reuse prior
+  dataset provenance without rehashing, rescanning or comparing file metadata
+  on each run. Continue the SD2 mount and owned-process lifecycle checks.
 - On the RG40XX H, use **SD2 (`/mnt/sdcard`) as the main drive for ReRAC
   reads and writes**, per the user's instruction. Verify SD2 is mounted before
   writing; do not fall back to SD1 or internal storage. Keep task files under
@@ -40,7 +43,10 @@ and the [verified hardware-access workflow](docs/workflows/handheld.md).
   [device storage policy](docs/workflows/handheld.md#device-storage-and-cleanup).
   Do not scatter loose task files at either card root. Retain an exact-path
   inventory of device artifacts and their cleanup status in the host evidence
-  and handoff; cleanup must preserve shared releases and user content.
+  and handoff. Keep the active lab candidate and at most two older backup
+  candidates on SD2, preserve the shared dataset, required runtime and user
+  content, and minimize large writes as described in the
+  [Kerwan loop](docs/workflows/kerwan-optimization-loop.md).
 
 ## Build and test
 

@@ -15,7 +15,7 @@ import unittest
 import traceback
 
 from common import PROFILE, REPO, new_run, require_container, run_logged, sha256, source_state, write_json
-from contract import check_baseline, check_inventory, check_pins, fixture_inventory, load_profile
+from contract import check_baseline, check_inventory, check_pins, load_profile
 from tree import check_runtime_match, index_tree, verify_tree
 from image import extract, partitions
 from runtime import assemble_runtime
@@ -90,10 +90,33 @@ def inventory(args, profile, run):
 
 def fixtures(args, run):
     root = args.data_dir or os.environ.get("RC_EXTRACTED", "/game-data")
-    result = fixture_inventory(root, REPO / "crates/rc-extract/data/scus_971_99.tsv")
+    if args.fixture_reference:
+        reference = args.fixture_reference.resolve(strict=True)
+        if (not reference.is_relative_to(REPO / 'work/handheld') or reference.is_symlink()
+                or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-(vertex-data-render|storage-render)-[a-f0-9]{12}', reference.name)
+                or json.loads((reference / 'result.json').read_text()).get('passed') is not True):
+            raise ValueError('Fixture provenance reuse requires a passing owned native render run')
+        receipt = reference / 'fixtures.json'
+        if receipt.is_symlink() or not receipt.is_file():
+            raise ValueError('Missing prior full fixture inventory')
+        previous = json.loads(receipt.read_text())
+        kind = previous.get('kind')
+        original = reference.name if kind == 'fixture-inventory' else previous.get('full_verification_run')
+        if (kind not in ('fixture-inventory', 'fixture-metadata-reuse', 'fixture-provenance-reuse')
+                or previous.get('errors') != [] or previous.get('levels') != list(range(19))
+                or not isinstance(previous.get('files'), list)
+                or not re.fullmatch(r'[a-f0-9]{64}', str(previous.get('table_sha256')))
+                or not isinstance(original, str)):
+            raise ValueError('Prior fixture provenance receipt is malformed or incomplete')
+        result = {'schema': 1, 'kind': 'fixture-provenance-reuse', 'table_sha256': previous.get('table_sha256'),
+                  'files': previous.get('files', []), 'levels': previous.get('levels'), 'errors': [],
+                  'all_bytes_verified': False, 'data_rechecked': False, 'full_verification_run': original}
+    else:
+        result = {'schema': 1, 'kind': 'fixture-unchecked', 'levels': None, 'errors': [],
+                  'all_bytes_verified': False, 'data_rechecked': False}
     write_json(run / "fixtures.json", result)
     errors = result["errors"][:]
-    if result["levels"] != list(range(19)):
+    if result["levels"] is not None and result["levels"] != list(range(19)):
         errors.append(f"Required 19 levels, found {result['levels']}")
     return errors, Path(root).resolve()
 
@@ -283,6 +306,7 @@ def main(argv=None, *, result_runs=None):
     signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lane", choices='inventory fetch-runtime target fixtures baseline harness index image runtime cpu-probe cpu native-compare compare device-gles device-platform device-status device-inventory device-recover device-session device-app device-memory device-audio-route device-data device-data-stage device-game build abi vertex-data-native prop-lod-native vertex-data-gpu vertex-data-render storage-render render-compare deploy deploy-stage delta-verify build-probe probe-abi device-vertex-data surface-native build-surface surface-abi bridge-scope bridge-abi bridge-start vm-prepare bridge-vm build-seatd egl-native egl-fault build-egl egl-abi build-bridge-runtime device-egl device-surface verify-runtime native-software-prepare'.split())
+    parser.add_argument('--harness-filter', help='harness only: run synthetic tests whose full names contain this string')
     parser.add_argument('--runtime-candidate', type=Path, help='bridge-vm/device-egl/device-surface/device-game: frozen shared runtime from build-bridge-runtime; cannot combine with --seatd-candidate')
     parser.add_argument('--data-reference', type=Path, help='device-game: successful complete device-data publication run')
     parser.add_argument('--vm-inputs', type=Path, help='Preserved vm-prepare run for bridge-vm')
@@ -316,10 +340,14 @@ def main(argv=None, *, result_runs=None):
     parser.add_argument('--strip-unneeded', action='store_true', help='abi only: verify startup of a stripped analysis copy while preserving the frozen candidate')
     parser.add_argument("--level", type=int, choices=range(19), default=1)
     parser.add_argument('--performance-seconds', type=int, choices=range(10, 1801), help='device-game: normal-clock timed benchmark after pipeline readiness and warmup')
-    parser.add_argument('--cpu-diagnostics', action='store_true', help='Native performance only: record CPU systems/stages; instrumented timings are diagnostic')
+    parser.add_argument('--cpu-diagnostics', action='store_true', help='Game performance only: record CPU systems/stages and detailed GL commands; instrumented timings are diagnostic')
+    parser.add_argument('--whole-system-timings', action='store_true', help='Native timed render only: opt in to expensive whole-system trace for coverage checks')
     parser.add_argument('--repeat', type=int, choices=range(1, 11), default=1, help='Performance only: sequential repeats of an explicit frozen candidate, with variability summary')
-    parser.add_argument('--exploratory-session', help='device-game performance only: reuse dataset verification for up to two hours on the same boot/media; never milestone acceptance')
-    parser.add_argument('--render-height', type=int, choices=[480,416,360,300,240,192], default=480, help='Native capture or performance: internal height; display remains 640x480')
+    parser.add_argument('--exploratory-session', help='device-session/device-game: reuse prior dataset provenance without rechecking game data')
+    parser.add_argument('--fixture-reference', type=Path, help='Native render: reuse prior fixture provenance without rechecking game data')
+    parser.add_argument('--disable-moby-metal', action='store_true', help='Native render diagnostic: omit moby shine pass')
+    parser.add_argument('--disable-water', action='store_true', help='Game performance diagnostic: omit water and associated field effects')
+    parser.add_argument('--render-height', type=int, choices=[480,416,360,300,240,192,160], default=480, help='Native capture or performance: internal height; display remains 640x480')
     parser.add_argument('--disable-aa', action='store_true', help='Native capture or performance: disable original antialiasing copies')
     parser.add_argument('--disable-shadows', action='store_true', help='Native capture or performance: omit moby shadows, an explicit visual tradeoff')
     parser.add_argument('--threads', type=int, choices=range(5), default=0, help='Native capture or performance: task-pool count, zero keeps Bevy default')
@@ -332,6 +360,7 @@ def main(argv=None, *, result_runs=None):
     parser.add_argument("--transfer-resets", choices=["reset", "skip"], help="Native GLES QA only: explicitly control resets before transfer-only command buffers")
     parser.add_argument("--window-updates", choices=["default", "continuous"], help="Native QA only: compare default and continuous focus-independent updates")
     parser.add_argument("--world-lods", choices=["fresh", "cached"], help="Native QA only: compare exact fresh and cached CPU world LOD decisions")
+    parser.add_argument("--baked-terrain-lod", type=int, choices=[0, 1], help="Native QA only: override the baked terrain fixed strip-list detail")
     parser.add_argument("--palette-updates", choices=["full", "sparse"], help="Native QA only: compare full and exact sparse bone-palette texture updates")
     parser.add_argument("--pose-executor", choices=["serial", "parallel"], help="Native QA only: explicitly compare serial and scoped-worker pose math; use a late capture to exercise active actors")
     parser.add_argument("--no-sway", action="store_true", help="Native render diagnosis only: disable wind sway; never ordinary acceptance")
@@ -350,6 +379,8 @@ def main(argv=None, *, result_runs=None):
     modes.add_argument("--diagnostic-readonly", action="store_true")
     modes.add_argument("--vertex-textures", action="store_true")
     args = parser.parse_args(argv)
+    if args.harness_filter and args.lane != 'harness':
+        parser.error('--harness-filter is available only for harness')
     if args.strip_unneeded and args.lane != 'abi':
         parser.error('--strip-unneeded is only for abi')
     if args.hud_text_demo and (not args.hud_demo or args.performance_seconds is not None or args.lane not in ('vertex-data-render', 'storage-render')):
@@ -362,12 +393,23 @@ def main(argv=None, *, result_runs=None):
         parser.error('--delta-from is only for deploy, deploy-stage or delta-verify')
     if args.lane == 'delta-verify' and not args.delta_from:
         parser.error('delta-verify requires --delta-from')
-    if args.exploratory_session and (args.lane not in ('device-game', 'device-session') or args.lane == 'device-game' and args.performance_seconds is None or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', args.exploratory_session)):
-        parser.error('--exploratory-session needs a bounded session name and device-session or game performance mode')
+    if args.exploratory_session and (args.lane not in ('device-game', 'device-session') or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', args.exploratory_session)):
+        parser.error('--exploratory-session needs a bounded session name and device-session or device-game')
+    if args.fixture_reference and args.lane not in ('vertex-data-render', 'storage-render'):
+        parser.error('--fixture-reference is only for native render lanes')
+    if args.disable_moby_metal and args.lane not in ('vertex-data-render', 'storage-render'):
+        parser.error('Metal diagnostic is only for native render lanes')
+    if args.disable_water and (args.lane not in ('vertex-data-render', 'storage-render', 'device-game')
+                               or args.lane == 'device-game' and args.performance_seconds is None):
+        parser.error('--disable-water requires native render or physical game performance mode')
+    if args.lane in ('vertex-data-render', 'storage-render') and not args.fixture_reference:
+        parser.error('Native render requires --fixture-reference; repeat full fixture hashing is disabled')
     if args.performance_seconds is not None and args.lane not in ('device-game', 'vertex-data-render', 'storage-render'):
         parser.error('--performance-seconds is only for game device/native render lanes')
-    if args.cpu_diagnostics and (args.performance_seconds is None or args.lane not in ('vertex-data-render', 'storage-render')):
-        parser.error('--cpu-diagnostics requires native performance mode')
+    if args.cpu_diagnostics and (args.performance_seconds is None or args.lane not in ('vertex-data-render', 'storage-render', 'device-game')):
+        parser.error('--cpu-diagnostics requires game performance mode')
+    if args.whole_system_timings and (args.performance_seconds is None or args.lane not in ('vertex-data-render', 'storage-render')):
+        parser.error('--whole-system-timings requires timed native render')
     if args.performance_seconds is not None and args.lane in ('vertex-data-render', 'storage-render') and (args.hud_demo or args.capture_frame != 180 or args.profile_allocations):
         parser.error('Native performance cannot combine deterministic captures or allocation instrumentation')
     quality = {'height':args.render_height, 'aa':'off' if args.disable_aa else 'original', 'shadows':not args.disable_shadows, 'threads':args.threads}
@@ -416,7 +458,7 @@ def main(argv=None, *, result_runs=None):
         parser.error("--vertex-data-textures is only for build")
     if args.thin_lto and args.lane != "build":
         parser.error("--thin-lto is only for build")
-    if (args.window_updates or args.world_lods or args.palette_updates or args.pose_executor or args.transfer_resets or args.gfx_detail or args.hud_demo or args.capture_frame != 180 or args.no_sway or args.keep_storage or args.omit or args.legacy_alpha or args.stable_mask is not None or args.trace_mask) and args.lane not in ("vertex-data-render", "storage-render"):
+    if (args.window_updates or args.world_lods or args.baked_terrain_lod is not None or args.palette_updates or args.pose_executor or args.transfer_resets or args.gfx_detail or args.hud_demo or args.capture_frame != 180 or args.no_sway or args.keep_storage or args.omit or args.legacy_alpha or args.stable_mask is not None or args.trace_mask) and args.lane not in ("vertex-data-render", "storage-render"):
         parser.error("--no-sway/--keep-storage/--omit are only for native renderer diagnosis")
     if args.lane not in ("inventory", "fetch-runtime"):
         require_container()
@@ -467,10 +509,11 @@ def main(argv=None, *, result_runs=None):
             import storage_inventory
             errors = storage_inventory.collect(run, profile, args.reference, ssh_argv)
         elif args.lane == 'device-session':
-            if not args.data_reference or not args.exploratory_session:
-                raise ValueError('device-session requires --data-reference and --exploratory-session')
+            if not args.data_reference or not args.exploratory_session or not args.reference:
+                raise ValueError('device-session requires --data-reference, --exploratory-session and --reference VERIFIED_GAME_RUN')
             import game_device
-            errors = game_device.session(run, profile, args.data_reference, args.exploratory_session, ssh_argv)
+            errors = game_device.session(run, profile, args.data_reference, args.exploratory_session, ssh_argv,
+                                         seed_reference=args.reference)
         elif args.lane == 'device-recover':
             if not args.recovery_action or not args.reference:
                 raise ValueError('device-recover requires --reference STATUS_RUN and --recovery-action')
@@ -515,8 +558,14 @@ def main(argv=None, *, result_runs=None):
         elif args.lane == 'device-game':
             if not all([args.candidate, args.runtime_candidate, args.reference, args.data_reference]):
                 raise ValueError('device-game requires --candidate ENGINE_DIR --runtime-candidate RUNTIME_DIR --reference PASSING_RUNTIME_VM_RUN --data-reference PUBLISHED_DATA_RUN')
+            if not args.exploratory_session:
+                raise ValueError('device-game requires --exploratory-session; repeat full dataset hashing is disabled')
             import game_device
             performance = None if args.performance_seconds is None else {'seconds':args.performance_seconds,'height':args.render_height,'aa':'off' if args.disable_aa else 'original','shadows':not args.disable_shadows,'threads':args.threads}
+            if performance is not None and args.cpu_diagnostics:
+                performance['cpu_diagnostics'] = True
+            if performance is not None and args.disable_water:
+                performance['disable_water'] = True
             errors = game_device.device(run, profile, args.candidate, args.runtime_candidate, args.reference, args.data_reference, ssh_argv, level=args.level, performance=performance, exploratory_session=args.exploratory_session)
         elif args.lane == 'device-audio-route':
             import audio_route
@@ -566,9 +615,10 @@ def main(argv=None, *, result_runs=None):
                     software_runtime=args.software_runtime, hud_demo=args.hud_demo,
                     hud_text_demo=args.hud_text_demo,
                     capture_frame=args.capture_frame, gfx_detail=args.gfx_detail,
-                    transfer_resets=args.transfer_resets, pose_executor=args.pose_executor, palette_updates=args.palette_updates, world_lods=args.world_lods, window_updates=args.window_updates,
-                    performance=None if args.performance_seconds is None else {'seconds':args.performance_seconds, **quality}, cpu_diagnostics=args.cpu_diagnostics,
-                    quality=quality if args.performance_seconds is None and quality_override else None)
+                    transfer_resets=args.transfer_resets, pose_executor=args.pose_executor, palette_updates=args.palette_updates, world_lods=args.world_lods, window_updates=args.window_updates, baked_terrain_lod=args.baked_terrain_lod,
+                    performance=None if args.performance_seconds is None else {'seconds':args.performance_seconds, **quality}, cpu_diagnostics=args.cpu_diagnostics, whole_system_timings=args.whole_system_timings,
+                    quality=quality if args.performance_seconds is None and quality_override else None,
+                    disable_moby_metal=args.disable_moby_metal, disable_water=args.disable_water)
         elif args.lane == "render-compare":
             if not args.reference or not args.candidate:
                 raise ValueError("render-compare requires --reference STORAGE_RUN and --candidate TEXTURE_RUN")
@@ -639,6 +689,14 @@ def main(argv=None, *, result_runs=None):
                 write_json(run / "runtime-inputs.json", {"base_index_sha256": sha256(args.base_index), "inventory_sha256": sha256(args.inventory)})
         else:
             suite = unittest.defaultTestLoader.discover(str(REPO / "tools/handheld/tests"))
+            if args.harness_filter:
+                def selected_tests(group):
+                    for test in group:
+                        if isinstance(test, unittest.TestSuite):
+                            yield from selected_tests(test)
+                        elif args.harness_filter in test.id():
+                            yield test
+                suite = unittest.TestSuite(selected_tests(suite))
             with (run / "harness.log").open("x") as log:
                 result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
             if not result.wasSuccessful() or result.testsRun == 0:

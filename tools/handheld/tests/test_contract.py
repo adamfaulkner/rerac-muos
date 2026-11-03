@@ -3,14 +3,17 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from common import PROFILE, sha256, write_json
-from contract import M0_PINS, check_baseline, check_inventory, check_pins, fixture_inventory, is_pal_copy, load_profile
+from contract import M0_PINS, check_baseline, check_inventory, check_pins, fixture_inventory, fixture_metadata_inventory, is_pal_copy, load_profile
 from main import ssh_argv
 
 
@@ -182,3 +185,23 @@ class Fixtures(unittest.TestCase):
         result = fixture_inventory(self.data, self.table)
         self.assertEqual(result["errors"], [])
         self.assertEqual(len(result["files"]), 1)
+
+    def test_metadata_reuse_never_rehashes_fixture_contents(self):
+        with self.table.open('a') as stream:
+            for level in range(19):
+                name = f'levels/{level:02}/tiny.bin'
+                path = self.data / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b'x')
+                stream.write(f'{name}\t1\t{hashlib.sha1(b"x").hexdigest()}\n')
+        verified = fixture_inventory(self.data, self.table)
+        self.assertEqual(verified['errors'], [])
+        verified_at_ns = time.time_ns()
+        with patch('contract.hashlib.sha1', side_effect=AssertionError('fixture bytes were read')):
+            result = fixture_metadata_inventory(self.data, self.table, verified, verified_at_ns)
+        self.assertEqual(result['errors'], [])
+        self.assertFalse(result['all_bytes_verified'])
+        path = self.data / 'levels/00/tiny.bin'
+        os.utime(path, ns=(verified_at_ns + 5_000_000_000, verified_at_ns + 5_000_000_000))
+        changed = fixture_metadata_inventory(self.data, self.table, verified, verified_at_ns)
+        self.assertTrue(any('newer' in error for error in changed['errors']))

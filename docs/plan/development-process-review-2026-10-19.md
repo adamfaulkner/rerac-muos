@@ -4,6 +4,9 @@ Reviewed 2026-10-19. The user requested an independent audit by GPT-6 Luna at
 xhigh, followed by the primary agent's analysis, then approved implementing the
 workflow improvements before returning to the active performance goal.
 The [iteration workflow](../workflows/handheld-iteration.md) owns current commands.
+The later [Kerwan operating model](../workflows/kerwan-optimization-loop.md)
+removes timed cache expiry and repeat full-dataset verification; the historical
+measurements below describe the earlier workflow.
 
 **Qualified on hardware, 2026-10-20:** the iteration improvements are implemented,
 and the first strict physical >30 FPS feasibility result now passes. Same-candidate
@@ -19,7 +22,7 @@ floor and broad/full-port acceptance remain open. See the
 | Verified delta transfer and unchanged-file reuse | Engine publication4,092,911-byte archive for90,509,080 output bytes,38reuse/1copy/1patch; reconstruct1.297s. Runtime update5,863B. |
 | Exact ARM patch decoding before publication | 9,268,074-byte trial reconstructs/hash-verifies139,930,257B in1.084s; base verification0.549s, Wi-Fi receive71.037s. |
 | Smaller optimized ARM staging | Executable139.684→90.262MB in analysis copy, allocated sections unchanged; separate debug preserved, four target startup checks pass. No symbol-stripping RAM claim. |
-| Explicit exploratory dataset reuse | Actual cold183.693s / warm0.984s; same boot/media/receipt/file metadata, two-hour expiry. Acceptance still rehashes all bytes. |
+| Explicit exploratory dataset reuse | Historical cold183.693s / warm0.984s. The later Kerwan loop seeds metadata from preserved verified evidence with no timed expiry or repeated full hash. |
 | Native screening and repetition | Reviewed192p scene/text; three240p/192p samples each, means334.505/337.898FPS, CV0.526%/1.094%, overlapping. No useful gain or Mali prediction claimed. |
 | Stable test feature graph | Warm five-case arithmetic check0.79s without rebuilding engine;14xtask checks and xtaskClippy pass. |
 | Reusable evidence collection | Phase timings, final SD2 run/release inventories including remote result.json, bounded/hash-checked metadata retrieval and delayed independent native-menu checks. Harness225passes. |
@@ -99,10 +102,10 @@ The trace also contains 50 ARM build spans, totaling about 2 h 27 min with a
 have a 5.9-s median; staging has a 7.3-s median and publication a 20.4-s median.
 Removing cheap checks should not be the first optimization.
 
-Every completed benchmark verifies all 2,938 dataset files. With the same
+At the time of this audit, every completed benchmark verified all 2,938 dataset files. With the same
 4,209,359,527-byte dataset, that means about 210.47 GB of dataset bytes hashed
-across these runs. `presentation_run.py` performs the full verification before
-each game run and creates a separate 55,398,400-byte runtime-image copy. Fifty
+across these runs. The older `presentation_run.py` performed full verification before
+each game run and created a separate 55,398,400-byte runtime-image copy. Fifty
 copies write another 2.77 GB. The trace does not isolate every hashing/copy
 phase, so these byte totals must not be converted to a measured time saving.
 
@@ -134,10 +137,13 @@ work and a status format that makes current state difficult to recover.
 2. **Add an explicitly exploratory benchmark path.** Verify the dataset and
    runtime at session entry, reuse those verified inputs for parameter sweeps,
    and label the results as exploratory. Keep SD2 checks, save/settings isolation,
-   exclusive device ownership, bounded jobs and cleanup. A promising candidate
-   still takes the existing full-validation route, including full-byte checks,
-   scene/log review, actual game clock, successful presents, memory and stable
-   native-menu return, followed by the same-candidate confirmation run. This lane is now implemented; the acceptance gates remain unchanged.
+   exclusive device ownership, bounded jobs and cleanup. This historical proposal
+   for repeat full-byte checks and a mandatory same-candidate confirmation run
+   was superseded by the [Kerwan operating model](../workflows/kerwan-optimization-loop.md).
+   Current runs reuse preserved dataset evidence without a timer or rehash, and
+   retain per-run scene/log, actual game clock, successful present, memory,
+   lifecycle and native-menu checks. Do not repeat a passing run solely to
+   satisfy this older proposal.
 
 3. **Make parameter changes cheap.** Freeze one optimized binary with validated
    per-run knobs and record every configuration. Sweep those knobs before

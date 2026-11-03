@@ -89,6 +89,7 @@ def candidate(run, profile, stage, ssh_argv, *, run_id=None, stage_only=False, r
     if not known_hosts.is_file() or known_hosts.stat().st_size == 0:
         return ["Enroll and verify the device key with inventory before deployment"]
     request = {"run_id": run_id or run.name, "identity": profile["identity"], "runtime_files": inventory["files"], "host_evidence": str(run), "files": files, "release_id": hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "archive_size": archive.stat().st_size, "archive_sha256": sha256(archive)}
+    request['reuse_recorded_inputs'] = True
     if delta is not None:
         request['delta'] = delta
     if verify_only:

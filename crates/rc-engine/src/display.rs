@@ -18,7 +18,7 @@
 //! 1440p / 2160p; the width follows the aspect) scaled to the window — and fullscreen (borderless on the current
 //! monitor). `RC_ASPECT=4:3|16:10|16:9`, `RC_RESOLUTION=window|416|720|1080|1440|2160` and
 //! `RC_FULLSCREEN=0|1` override the file at start; F11 toggles fullscreen and saves it.
-//! Lower 360p / 300p / 240p / 192p internal resolutions are also available for handheld performance tradeoffs.
+//! Lower 360p / 300p / 240p / 192p / 160p internal resolutions are also available for handheld performance tradeoffs.
 //!
 //! The frame's format is the window's swap-chain format (`Bgra8UnormSrgb`), so every pipeline is specialised as it
 //! was for the window; it can be copied (screenshots) and sampled (the present sprite, linear filtering).
@@ -52,7 +52,7 @@ use crate::game_camera::SCREEN_W;
 pub const PRESENT_LAYER: usize = 63;
 
 /// The offscreen image every game camera renders into, and its current size (physical pixels).
-#[derive(Resource, Clone, Debug)]
+#[derive(Resource, Clone, Debug, bevy::render::extract_resource::ExtractResource)]
 pub struct GameFrame {
     pub image: Handle<Image>,
     pub size: UVec2,
@@ -107,7 +107,7 @@ pub enum Resolution {
 
 impl Resolution {
     /// The Port Options row's values, in order.
-    pub const ALL: [Resolution; 10] = [
+    pub const ALL: [Resolution; 11] = [
         Resolution::Window,
         Resolution::Height(416),
         Resolution::Height(720),
@@ -118,6 +118,7 @@ impl Resolution {
         Resolution::Height(300),
         Resolution::Height(240),
         Resolution::Height(192),
+        Resolution::Height(160),
     ];
 
     pub fn index(self) -> u8 { Self::ALL.iter().position(|&r| r == self).unwrap_or(0) as u8 }
@@ -247,6 +248,7 @@ impl Plugin for DisplayPlugin {
             .add_systems(PostUpdate, (place_boxed, box_views, fly_view, refresh_resized_targets
                 .after(ResizeTargets)
                 .before(bevy::camera::CameraUpdateSystems)));
+        if crate::direct_present::enabled() { app.add_plugins(crate::direct_present::DirectPresentPlugin); }
     }
 }
 
@@ -261,6 +263,16 @@ fn redirect(add: On<Add, Camera>, frame: Res<GameFrame>, targets: Query<&RenderT
 /// The present camera and sprite live for the whole run: a level change keeps them (crate::level_switch despawns
 /// every other camera), else the window shows nothing after the first change.
 fn spawn_present(mut commands: Commands, frame: Res<GameFrame>) {
+    if crate::direct_present::enabled() {
+        commands.spawn((
+            Camera { order: 1000, clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
+            Projection::default(),
+            bevy::render::camera::CameraRenderGraph::new(crate::direct_present::DirectPresent),
+            RenderTarget::Window(WindowRef::Primary), Msaa::Off, PresentCamera,
+            crate::level_switch::KeepAcrossLevels, Name::new("direct present camera"),
+        ));
+        return;
+    }
     commands.spawn((
         Camera2d,
         crate::level_switch::KeepAcrossLevels,
@@ -405,6 +417,7 @@ mod tests {
         assert_eq!(frame_size(Resolution::Height(1080), o, UVec2::new(300, 300)), UVec2::new(1440, 1080));
         assert_eq!(frame_size(Resolution::Height(1080), Aspect::Wide16x10, UVec2::new(300, 300)), UVec2::new(1728, 1080));
         assert_eq!(frame_size(Resolution::Height(1080), w, UVec2::new(300, 300)), UVec2::new(1920, 1080));
+        assert_eq!(frame_size(Resolution::Height(160), o, UVec2::new(640, 480)), UVec2::new(213, 160));
         assert_eq!(frame_size(Resolution::Window, Aspect::Wide16x10, UVec2::new(3024, 1890)), UVec2::new(3024, 1890));
         assert_eq!(side_extra(Aspect::Wide16x10), 51);
         assert_eq!(Resolution::parse("720"), Some(Resolution::Height(720)));

@@ -150,6 +150,9 @@ pub struct MobyAttach {
     host_ambient: [u8; 3],
     items: Vec<Item>,
     extra: ExtraMobys,
+    /// Last published instance bytes. Hidden items retain their last record
+    /// until the frame in which they become visible again.
+    records: Vec<u8>,
     /// Clank's class joint lists' manipulator targets (`rc_formats::moby_anim::list_target`; the eyelid nodes) and
     /// his joint list 6's chain (the antenna, `MobyAttachToJoint(clank, 6)`).
     clank_targets: Vec<u8>,
@@ -157,6 +160,9 @@ pub struct MobyAttach {
     palette_len: u32,
     ticks: u64,
     uploaded: Option<u64>,
+    /// The game owns item animation. Publish only its final state after all
+    /// fixed ticks of a rendered frame, and skip frames with no game tick.
+    last_game_counter: Option<u64>,
 }
 
 impl MobyAttach {
@@ -200,8 +206,10 @@ impl Plugin for MobyAttachPlugin {
         // PostStartup pass (which tags gameplay entities by MeshTag and must not see these).
         app.add_systems(crate::level_switch::LevelUnload, crate::level_switch::remove::<MobyAttach>)
             .add_systems(PreUpdate, setup)
-            // After moby_anim's FixedUpdate tick (Ratchet's advance) within the same fixed step.
-            .add_systems(FixedPostUpdate, update)
+            // The standalone preview advances each fixed tick. Gameplay owns
+            // its item state, so publish once after the frame's fixed loop.
+            .add_systems(FixedPostUpdate, update_standalone)
+            .add_systems(RunFixedMainLoop, update_game.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop))
             .add_systems(PostUpdate, (upload, rope_draw))
             // After the vendor / scene show-again passes (they re-show every item entity), before visibility.
             .add_systems(
@@ -209,6 +217,7 @@ impl Plugin for MobyAttachPlugin {
                 keep_absent_hidden
                     .after(upload)
                     .after(crate::interact_render::hide_hero)
+                    .after(crate::travel_render::force_hidden)
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             );
     }
@@ -389,12 +398,13 @@ fn build(
         geometry.push(class);
     }
     let records = vec![0u8; items.len() * moby_render::EXTRA_RECORD_SIZE];
-    let extra = ExtraMobys::new(level, records, crate::moby_anim::identity_palette(palette_len), buffers);
+    let extra = ExtraMobys::new(level, records.clone(), crate::moby_anim::identity_palette(palette_len), buffers);
     let mut a = MobyAttach {
         host_k, host_class: placed.class, chains,
         host_rows: crate::moby_light::instance_rows(inst), host_pos: inst.position, host_scale: placed.scale,
         host_light: inst.light_word(), host_ambient: inst.ambient_rgb(),
-        items, extra, clank_targets: clank_targets(), clank_antenna_chain: clank_antenna_chain(), palette_len, ticks: 0, uploaded: None,
+        items, extra, records, clank_targets: clank_targets(), clank_antenna_chain: clank_antenna_chain(), palette_len, ticks: 0, uploaded: None,
+        last_game_counter: None,
     };
     // Placement before the first tick (the game creates the items in the first hero update).
     let host = &anim.instances[host_k];
@@ -477,10 +487,12 @@ fn model_of(item: &Item) -> Mat4 { moby_render::extra_model(rows_f32(&item.rows)
 fn place(a: &mut MobyAttach, host_class: &MobyAnimClass, host: &AnimState, snap: Option<&MobyFrame>, advance_back: bool, advance_hand: bool, mods: &[moby_anim::JointModifier]) {
     let chains: Vec<&[u8]> = a.chains.iter().map(|c| c.1.as_slice()).collect();
     let ps = moby_anim::evaluate_chains_posed(host_class, host, snap, &chains, &[], mods);
-    let ws: Vec<(usize, Rows)> = a.chains.iter().zip(&ps).map(|(c, p)| (c.0, moby_anim::attach_matrix(p, &a.host_rows, a.host_pos, a.host_scale))).collect();
+    let mut ws: Vec<(usize, Rows, Option<[V4; 3]>)> = a.chains.iter().zip(&ps)
+        .map(|(c, p)| (c.0, moby_anim::attach_matrix(p, &a.host_rows, a.host_pos, a.host_scale), None)).collect();
     for item in &mut a.items {
         if matches!(item.attach.slot, Slot::Hook | Slot::Antenna) { continue; }
-        let Some(&(_, w)) = ws.iter().find(|(l, _)| *l == item.attach.joint_list) else { continue };
+        let Some((_, w, normalised)) = ws.iter_mut().find(|(l, _, _)| *l == item.attach.joint_list) else { continue };
+        let w = *w;
         item.position = [w[3][0], w[3][1], w[3][2]];
         let adv = match item.attach.slot {
             Slot::Back => advance_back,
@@ -488,16 +500,42 @@ fn place(a: &mut MobyAttach, host_class: &MobyAnimClass, host: &AnimState, snap:
             _ => advance_hand && item.o_class == WRENCH_O_CLASS_I16,
         };
         if adv { moby_anim::advance(&mut item.state, &item.anim); }
-        let mut rows: [V4; 3] = [0, 1, 2].map(|i| w[i].map(f32::to_bits));
-        if item.attach.normalise { moby_anim::normalise_columns(&mut rows); }
-        item.rows = rows;
+        let rows: [V4; 3] = [0, 1, 2].map(|i| w[i].map(f32::to_bits));
+        item.rows = if item.attach.normalise {
+            *normalised.get_or_insert_with(|| {
+                let mut rows = rows;
+                moby_anim::normalise_columns(&mut rows);
+                rows
+            })
+        } else { rows };
     }
 }
 
-/// One 60 Hz tick, after Ratchet's `MobyAnimAdvance` (crate::moby_anim tick in FixedUpdate). With the game
-/// tick running, the hand item is the game's (`rc_game::hero::items`: which item, its animation, rows and
-/// position as `HeroItemsAttach` placed them) and the back items' animation is the hero's (`Hero::back`: pack
-/// and Clank, with Clank's fidgets); the back items are placed here.
+fn update_standalone(
+    attach: Option<ResMut<MobyAttach>>,
+    anim: Option<Res<MobyAnim>>,
+    level: Res<crate::Level>,
+    play: Option<Res<crate::gameplay::Play>>,
+) {
+    if play.is_none() { update(attach, anim, level, None); }
+}
+
+fn update_game(
+    mut attach: Option<ResMut<MobyAttach>>,
+    anim: Option<Res<MobyAnim>>,
+    level: Res<crate::Level>,
+    play: Option<Res<crate::gameplay::Play>>,
+) {
+    let (Some(a), Some(play)) = (attach.as_mut(), play) else { return };
+    if a.last_game_counter == Some(play.game.counter) { return; }
+    a.last_game_counter = Some(play.game.counter);
+    update(attach, anim, level, Some(play));
+}
+
+/// Publish the final item state for this frame, after Ratchet's `MobyAnimAdvance`.
+/// With the game running, the hand item is the game's (`rc_game::hero::items`:
+/// which item, animation, rows and position) and the back animation is the
+/// hero's (`Hero::back`: pack and Clank, including Clank's fidgets).
 fn update(attach: Option<ResMut<MobyAttach>>, anim: Option<Res<MobyAnim>>, level: Res<crate::Level>, play: Option<Res<crate::gameplay::Play>>) {
     let _system_time = crate::performance::system_scope("moby_attach.update");
     let (Some(mut a), Some(anim)) = (attach, anim) else { return };
@@ -641,6 +679,25 @@ pub(crate) fn hand_shows(o_class: i16, held: Option<&rc_game::hero::items::HandI
 }
 
 /// Palettes and records of the items after a tick, and the entities' transforms (blended-pass sorting).
+/// The cache belongs to one upload, where bank, word and ambient are fixed.
+fn shared_item_lights(cache: &mut Vec<([V4; 3], light::MobyLights)>, rows: [V4; 3],
+                      bank: &rc_formats::tfrag_light::LightBank, word: u32, ambient: [u8; 3]) -> light::MobyLights {
+    if let Some((_, lights)) = cache.iter().find(|(key, _)| *key == rows) { return *lights; }
+    let lights = light::moby_lights(&rows, bank, word, ambient, 0x80);
+    cache.push((rows, lights));
+    lights
+}
+
+/// Keep hidden bytes untouched; a reveal writes its complete current record.
+fn refresh_visible_record(records: &mut [u8], slot: usize, visible: bool,
+                          build: impl FnOnce() -> (Mat4, Vec<u8>)) -> Option<Mat4> {
+    if !visible { return None; }
+    let (model, record) = build();
+    let at = slot * moby_render::EXTRA_RECORD_SIZE;
+    records[at..at + moby_render::EXTRA_RECORD_SIZE].copy_from_slice(&record);
+    Some(model)
+}
+
 fn upload(
     attach: Option<ResMut<MobyAttach>>,
     level: Res<crate::Level>,
@@ -662,7 +719,10 @@ fn upload(
     }
     let lighting = level.0.mobys.lighting.as_ref();
     let mut palette = crate::moby_anim::identity_palette(a.palette_len);
-    let mut records = Vec::with_capacity(a.items.len() * moby_render::EXTRA_RECORD_SIZE);
+    let mut records = std::mem::take(&mut a.records);
+    // Every item shares this frame's bank, light word, ambient and alpha.
+    // Reuse the exact result for identical final rows (including overrides).
+    let mut shared_lights: Vec<([V4; 3], light::MobyLights)> = Vec::new();
     let a = &mut *a;
     for (slot, item) in a.items.iter_mut().enumerate() {
         // Hidden equipment still advances in `update`; evaluate its render
@@ -682,17 +742,18 @@ fn upload(
             item.gold_written = Some(item.gold);
             a.extra.set_gold(&mut commands, slot as u32, item.o_class as i32, item.gold);
         }
-        let lights: Option<light::MobyLights> = lighting.map(|l| light::moby_lights(&item.rows, &l.bank, a.host_light, a.host_ambient, 0x80));
-        let model = model_of(item);
-        let mut rec = moby_render::extra_record(&model, lights.as_ref(), item.base);
-        // The point lights (explosions, the Pyrocitor) reach the items as they reach every moby MobyProc draws
-        // (their centre: the item's position [L]).
-        if let Some(pl) = point_lights.as_ref().filter(|p| !p.0.is_empty()) {
-            let rows = item.rows.map(|r| [f32::from_bits(r[0]), f32::from_bits(r[1]), f32::from_bits(r[2])]);
-            moby_render::write_point_light(&mut rec, moby_render::point_light_merge(&pl.0, item.position, &rows));
-        }
-        records.extend_from_slice(&rec);
-        if item.visible {
+        let model = refresh_visible_record(&mut records, slot, item.visible, || {
+            let lights = lighting.map(|l| shared_item_lights(&mut shared_lights, item.rows, &l.bank, a.host_light, a.host_ambient));
+            let model = model_of(item);
+            let mut rec = moby_render::extra_record(&model, lights.as_ref(), item.base);
+            // Point lights are merged afresh for each visible item.
+            if let Some(pl) = point_lights.as_ref().filter(|p| !p.0.is_empty()) {
+                let rows = item.rows.map(|r| [f32::from_bits(r[0]), f32::from_bits(r[1]), f32::from_bits(r[2])]);
+                moby_render::write_point_light(&mut rec, moby_render::point_light_merge(&pl.0, item.position, &rows));
+            }
+            (model, rec)
+        });
+        if let Some(model) = model {
             let t = Transform::from_matrix(model);
             for &e in &item.entities {
                 if let Ok(mut tr) = transforms.get_mut(e) { tr.set_if_neq(t); }
@@ -701,6 +762,7 @@ fn upload(
     }
     crate::asset_write::set_buffer(&mut buffers, &a.extra.palette, &palette);
     crate::asset_write::set_buffer(&mut buffers, &a.extra.instances, &records);
+    a.records = records;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -830,6 +892,42 @@ fn rope_draw(
 mod tests {
     use super::*;
     use rc_game::hero::items::HandItem;
+
+    #[test]
+    fn shared_lighting_preserves_distinct_row_bits_and_exact_results() {
+        let bank = rc_formats::tfrag_light::LightBank::default();
+        let first: [V4; 3] = [[1.0f32.to_bits(), 0, 0, 0], [0, 1.0f32.to_bits(), 0, 0], [0, 0, 1.0f32.to_bits(), 0]];
+        let mut second = first;
+        second[0][0] = (-1.0f32).to_bits();
+        let mut cache = Vec::new();
+        for rows in [first, second, first, second] {
+            assert_eq!(shared_item_lights(&mut cache, rows, &bank, 0, [12, 34, 56]),
+                       light::moby_lights(&rows, &bank, 0, [12, 34, 56], 0x80));
+        }
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn hidden_record_is_retained_and_reveal_uses_current_model_and_lights() {
+        let mut records = vec![0u8; 2 * moby_render::EXTRA_RECORD_SIZE];
+        assert!(refresh_visible_record(&mut records, 1, false, || panic!("hidden records must not be built")).is_none());
+        let model = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let make = |model, point| {
+            let mut record = moby_render::extra_record(&model, None, 7);
+            if point { moby_render::write_point_light(&mut record, Some(([1.0, 0.0, 0.0], [0.5, 0.3, 0.1]))); }
+            (model, record)
+        };
+        let lit = make(model, true).1;
+        assert!(refresh_visible_record(&mut records, 1, true, || make(model, true)).is_some());
+        assert_eq!(&records[moby_render::EXTRA_RECORD_SIZE..], lit);
+        assert!(refresh_visible_record(&mut records, 1, false, || panic!("hidden movement waits for reveal")).is_none());
+        assert_eq!(&records[moby_render::EXTRA_RECORD_SIZE..], lit);
+        let moved = Mat4::from_translation(Vec3::new(4.0, 5.0, 6.0));
+        let unlit = make(moved, false).1;
+        assert!(refresh_visible_record(&mut records, 1, true, || make(moved, false)).is_some());
+        assert_eq!(&records[moby_render::EXTRA_RECORD_SIZE..], unlit, "reveal uses the new model and clears the previous light");
+        assert!(records[..moby_render::EXTRA_RECORD_SIZE].iter().all(|&b| b == 0));
+    }
 
     fn held(o_class: i16) -> HandItem {
         let anim = AnimState { seq_a: 0, frame_a: 0, seq_b: 0, frame_b: 0, t: 0.0, speed: 1.0, rate: 1.0, flags: 0, trigger_count: 0, skip_advance: false };

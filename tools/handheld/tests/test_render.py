@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +37,26 @@ class NativeReplayIntegrity(unittest.TestCase):
 
     def save(self):
         (self.stage / "build-info.json").write_text(json.dumps(self.info))
+
+    def test_fixture_reference_reuses_receipt_without_reading_data(self):
+        reference = self.evidence / '20261020T185111Z-vertex-data-render-9a062a4543c8'
+        reference.mkdir()
+        (reference / 'result.json').write_text(json.dumps({'passed': True}))
+        prior = {'kind': 'fixture-metadata-reuse', 'table_sha256': 'a' * 64, 'errors': [],
+                 'full_verification_run': 'original-full-run',
+                 'files': [{'path': 'levels/03/example', 'bytes': 10}], 'levels': list(range(19))}
+        (reference / 'fixtures.json').write_text(json.dumps(prior))
+        run = self.evidence / 'new-run'
+        run.mkdir()
+        args = SimpleNamespace(data_dir=str(self.root / 'missing-data'), fixture_reference=reference)
+        with patch.object(entry, 'REPO', self.root):
+            errors, _ = entry.fixtures(args, run)
+        self.assertEqual(errors, [])
+        new = json.loads((run / 'fixtures.json').read_text())
+        self.assertFalse(new['data_rechecked'])
+        self.assertFalse(new['all_bytes_verified'])
+        self.assertEqual(new['full_verification_run'], 'original-full-run')
+        self.assertEqual(render.fixture_provenance(reference / 'fixtures.json'), render.fixture_provenance(run / 'fixtures.json'))
 
     def test_automatic_success_cannot_override_rejected_visual_review(self):
         folder = self.stage.parent
@@ -95,7 +116,7 @@ class NativeRenderDispatch(unittest.TestCase):
     def test_low_resolution_hud_capture_keeps_deterministic_clock(self):
         with tempfile.TemporaryDirectory() as temp:
             with patch.object(entry, 'require_container'), patch.object(entry, 'new_run', return_value=Path(temp)), patch.object(entry, 'load_profile', return_value={}), patch.object(entry, 'source_state', return_value={}), patch.object(entry, 'fixtures', return_value=([], Path(temp))), patch.object(entry.render, 'native', return_value=[]) as handler, contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(entry.main(['vertex-data-render', '--hud-demo', '--hud-text-demo', '--render-height', '192', '--disable-aa', '--disable-shadows', '--threads', '1']), 0)
+                self.assertEqual(entry.main(['vertex-data-render', '--fixture-reference', '/synthetic', '--hud-demo', '--hud-text-demo', '--render-height', '192', '--disable-aa', '--disable-shadows', '--threads', '1']), 0)
             self.assertIsNone(handler.call_args.kwargs['performance'])
             self.assertTrue(handler.call_args.kwargs['hud_demo'])
             self.assertTrue(handler.call_args.kwargs['hud_text_demo'])
@@ -116,7 +137,7 @@ class NativeRenderDispatch(unittest.TestCase):
         for extra, stable, trace in [((), True, False), (("--stable-mask",), True, False), (("--no-stable-mask",), False, False), (("--trace-mask",), True, True), (("--sync-pipelines",), True, False), (("--profile-allocations",), True, False), (("--default-slab-nodes",), True, False), (("--software",), True, False), (("--software", "--software-runtime", "/synthetic"), True, False)]:
             with tempfile.TemporaryDirectory() as temp, self.subTest(extra=extra):
                 with patch.object(entry, "require_container"), patch.object(entry, "new_run", return_value=Path(temp)), patch.object(entry, "load_profile", return_value={}), patch.object(entry, "source_state", return_value={}), patch.object(entry, "fixtures", return_value=([], Path(temp))), patch.object(entry.render, "native", return_value=[]) as handler, contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(entry.main(["storage-render", *extra]), 0)
+                    self.assertEqual(entry.main(["storage-render", "--fixture-reference", "/synthetic", *extra]), 0)
                 self.assertEqual(handler.call_args.kwargs['stable_mask'], stable)
                 self.assertEqual(handler.call_args.kwargs['trace_mask'], trace)
                 self.assertEqual(handler.call_args.kwargs['sync_pipelines'], '--sync-pipelines' in extra)

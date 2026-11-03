@@ -106,10 +106,19 @@ pub struct MobyAnim {
     last_report: f32,
     /// The palette as last uploaded (`palette_len` matrices; identity outside the evaluated instances).
     bytes: Vec<u8>,
+    /// Conservative byte ranges changed by the latest ordered palette writes.
+    dirty_ranges: Vec<std::ops::Range<usize>>,
+    #[cfg(feature = "vertex-data-textures")]
+    last_palette_snapshot: Option<std::sync::Weak<crate::vertex_data::UploadSnapshot>>,
     /// One identity matrix as bytes.
     identity: [u8; MATRIX_BYTES],
     /// Per instance: its slot range holds a pose written by the last evaluation (else identity).
     written: Vec<bool>,
+    /// MobyProc already visits every draw each frame. Reuse its visible,
+    /// palette-reading indices instead of scanning all instances again.
+    active_indices: Vec<usize>,
+    /// Only ranges written by the previous evaluation may need retirement.
+    written_indices: Vec<usize>,
     /// Whether any selected mesh pass actually reads this instance's bones.
     /// Independent of visibility: rigid low LODs still advance their state.
     palette_required: Vec<bool>,
@@ -138,7 +147,11 @@ impl MobyAnim {
             enabled, instances, palette, palette_len, pose_dirty: false,
             snapshots: vec![None; n], pending: (0..n).map(|_| None).collect(), hidden: vec![false; n], mods: vec![Vec::new(); n],
             ticks: 0, evaluated: None, eval_time: Duration::ZERO, evals: 0, poses: 0, last_report: 0.0,
-            bytes: Vec::new(), identity: matrix_bytes(&IDENTITY), written: vec![false; n],
+            bytes: Vec::new(), dirty_ranges: Vec::new(),
+            #[cfg(feature = "vertex-data-textures")]
+            last_palette_snapshot: None,
+            identity: matrix_bytes(&IDENTITY), written: vec![false; n],
+            active_indices: (0..n).collect(), written_indices: Vec::new(),
             palette_required: vec![true; n],
             cached_poses: HashMap::new(), cached_pose_bytes: 0,
             pose_stats: PoseStats::default(),
@@ -147,6 +160,18 @@ impl MobyAnim {
 }
 
 impl MobyAnim {
+    pub(crate) fn begin_visible_frame(&mut self) { self.active_indices.clear(); }
+
+    pub(crate) fn note_visible(&mut self, k: usize, palette_required: bool) {
+        if palette_required { self.active_indices.push(k); }
+    }
+
+    pub(crate) fn finish_visible_frame(&mut self) {
+        // Evaluation preserves instance order, including overlapping ranges.
+        self.active_indices.sort_unstable();
+        self.active_indices.dedup();
+    }
+
     pub(crate) fn require_palette(&mut self, k: usize, required: bool) {
         let Some(previous) = self.palette_required.get_mut(k) else { return };
         if *previous != required {
@@ -266,7 +291,12 @@ fn upload_palette(anim: Option<ResMut<MobyAnim>>, level: Res<crate::Level>, mut 
     let t0 = Instant::now();
     let a = &mut *anim;
     let len = a.palette_len.max(1) as usize * MATRIX_BYTES;
-    if a.bytes.len() != len { a.bytes = identity_palette(a.palette_len); }
+    if a.bytes.len() != len {
+        a.bytes = identity_palette(a.palette_len);
+        #[cfg(feature = "vertex-data-textures")]
+        { a.last_palette_snapshot = None; }
+    }
+    a.dirty_ranges.clear();
     let changed = if a.enabled {
         let (changed, poses) = evaluate_all(a, &level.0.mobys.anim);
         a.eval_time += t0.elapsed();
@@ -277,6 +307,9 @@ fn upload_palette(anim: Option<ResMut<MobyAnim>>, level: Res<crate::Level>, mut 
         false
     };
     if changed || first {
+        #[cfg(feature = "vertex-data-textures")]
+        crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &a.palette, &a.bytes, &a.dirty_ranges, &mut a.last_palette_snapshot);
+        #[cfg(not(feature = "vertex-data-textures"))]
         crate::asset_write::set_buffer(&mut buffers, &a.palette, &a.bytes);
     }
     let now = time.elapsed_secs();
@@ -320,26 +353,33 @@ fn remember_pose(
 }
 
 fn evaluate_all_serial(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (bool, usize) {
-    let MobyAnim { instances, hidden, snapshots, mods, bytes, identity, written, palette_required,
+    let MobyAnim { instances, hidden, snapshots, mods, bytes, dirty_ranges, identity, written, active_indices, written_indices, palette_required,
         cached_poses, cached_pose_bytes, pose_stats, .. } = anim;
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let _ = &dirty_ranges;
     let mut changed = false;
     let mut put = |bytes: &mut Vec<u8>, at: usize, src: &[u8]| {
         let Some(dst) = bytes.get_mut(at..at + src.len()) else { return };
         if dst != src {
             dst.copy_from_slice(src);
             changed = true;
+            #[cfg(feature = "vertex-data-textures")]
+            dirty_ranges.push(at..at + src.len());
         }
     };
     let draws = |k: usize, i: &AnimInstance| i.visible && !hidden[k] && palette_required[k];
     // Slots written last time whose instance is not evaluated now go back to identity first.
-    for (k, i) in instances.iter().enumerate() {
-        if !written[k] || draws(k, i) { continue; }
+    for &k in written_indices.iter() {
+        let i = &instances[k];
+        if active_indices.binary_search(&k).is_ok() && draws(k, i) { continue; }
         written[k] = false;
         for s in 0..i.slots as usize { put(bytes, (i.base as usize + s) * MATRIX_BYTES, identity); }
     }
+    written_indices.clear();
     // Pose bytes per distinct key (all its matrices; an instance takes the first `slots`).
     let mut memo: HashMap<PoseKey, Arc<[u8]>> = HashMap::new();
-    for (k, i) in instances.iter().enumerate() {
+    for &k in active_indices.iter() {
+        let i = &instances[k];
         if !draws(k, i) { continue; }
         let s = &i.state;
         // A snapshot or a modifier list makes the pose the instance's own.
@@ -365,6 +405,7 @@ fn evaluate_all_serial(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (bool,
         // The rest of the range (slots past the joint count) is never written: it stays identity.
         put(bytes, at, &pose[..n]);
         written[k] = true;
+        written_indices.push(k);
     }
     (changed, memo.len())
 }
@@ -373,8 +414,10 @@ fn evaluate_all_serial(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (bool,
 /// palette writes, which retain instance order (including overlapping ranges).
 fn evaluate_all_parallel(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (bool, usize) {
     use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
-    let MobyAnim { instances, hidden, snapshots, mods, bytes, identity, written,
+    let MobyAnim { instances, hidden, snapshots, mods, bytes, dirty_ranges, identity, written, active_indices, written_indices,
         palette_required, cached_poses, cached_pose_bytes, pose_stats, .. } = anim;
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let _ = &dirty_ranges;
     let instances = &instances[..];
     let snapshots = &snapshots[..];
     let mods = &mods[..];
@@ -387,7 +430,7 @@ fn evaluate_all_parallel(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (boo
     };
     let mut memo: HashMap<PoseKey, Option<Arc<[u8]>>> = HashMap::new();
     let mut jobs = Vec::new();
-    for k in 0..instances.len() {
+    for &k in active_indices.iter() {
         if !draws(k) { continue; }
         let key = key_for(k);
         let std::collections::hash_map::Entry::Vacant(entry) = memo.entry(key) else { continue };
@@ -444,22 +487,27 @@ fn evaluate_all_parallel(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (boo
             if destination != source {
                 destination.copy_from_slice(source);
                 changed = true;
+                #[cfg(feature = "vertex-data-textures")]
+                dirty_ranges.push(at..at + source.len());
             }
         }
     };
     // Retire hidden ranges before applying visible ranges in original order.
-    for (k, i) in instances.iter().enumerate() {
-        if written[k] && !draws(k) {
-            written[k] = false;
-            for slot in 0..i.slots as usize { put((i.base as usize + slot) * MATRIX_BYTES, identity); }
-        }
+    for &k in written_indices.iter() {
+        if active_indices.binary_search(&k).is_ok() && draws(k) { continue; }
+        let i = &instances[k];
+        written[k] = false;
+        for slot in 0..i.slots as usize { put((i.base as usize + slot) * MATRIX_BYTES, identity); }
     }
-    for (k, i) in instances.iter().enumerate() {
+    written_indices.clear();
+    for &k in active_indices.iter() {
+        let i = &instances[k];
         if !draws(k) { continue; }
         let pose = memo[&key_for(k)].as_ref().expect("joined pose missing");
         let n = pose.len().min(i.slots as usize * MATRIX_BYTES);
         put(i.base as usize * MATRIX_BYTES, &pose[..n]);
         written[k] = true;
+        written_indices.push(k);
     }
     (changed, memo.len())
 }
@@ -507,6 +555,9 @@ mod tests {
             parallel.palette_required.clone_from(&serial.palette_required);
             parallel.mods.clone_from(&serial.mods);
             parallel.snapshots.clone_from(&serial.snapshots);
+            serial.active_indices = (0..serial.instances.len())
+                .filter(|&k| serial.instances[k].visible && serial.palette_required[k]).collect();
+            parallel.active_indices.clone_from(&serial.active_indices);
             assert_eq!(evaluate_all_serial(&mut serial, &classes), evaluate_all_parallel(&mut parallel, &classes));
             assert_eq!(parallel.bytes, serial.bytes, "frame {frame}: preserve every byte and overlapping write order");
             assert!(parallel.cached_pose_bytes <= POSE_CACHE_BYTES);
@@ -614,6 +665,7 @@ mod tests {
             uncached.snapshots.clone_from(&cached.snapshots);
             uncached.bytes.clone_from(&cached.bytes);
             uncached.written.clone_from(&cached.written);
+            uncached.written_indices.clone_from(&cached.written_indices);
             assert_eq!(evaluate_all(&mut cached, &classes), evaluate_all(&mut uncached, &classes));
             assert_eq!(cached.bytes, uncached.bytes, "frame {frame}");
             assert!(cached.cached_poses.keys().all(|key| key.6.is_none()));

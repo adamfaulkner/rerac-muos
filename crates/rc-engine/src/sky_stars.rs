@@ -347,7 +347,7 @@ fn build_meshes(
     }
     for (_, sprites, h) in groups.iter_mut() {
         if sprites.len() == 0 { continue; }
-        crate::asset_write::set_buffer(&mut buffers, &*h, &sprites.contents());
+        crate::asset_write::set_buffer(&mut buffers, &*h, sprites.contents());
     }
 }
 

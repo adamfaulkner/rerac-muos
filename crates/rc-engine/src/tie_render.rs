@@ -78,6 +78,9 @@ pub const ATTRIBUTE_TIE_DELTA: MeshVertexAttribute = MeshVertexAttribute::new("T
 pub const ATTRIBUTE_TIE_TEXTURE: MeshVertexAttribute = MeshVertexAttribute::new("TieTexture", 0x5449_4554, VertexFormat::Uint32);
 #[cfg(feature = "vertex-data-textures")]
 const ATTRIBUTE_TIE_BAKED: MeshVertexAttribute = MeshVertexAttribute::new("TieBaked", 0x5449_4542, VertexFormat::Uint32x4);
+/// Compact handheld baked vertex: packed RGBA and `(instance << 2) | LOD`.
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_TIE_BAKED_FIXED: MeshVertexAttribute = MeshVertexAttribute::new("TieBakedFixed", 0x5449_4546, VertexFormat::Uint32x2);
 
 /// Tie classes, instances and their lit colour tables after load.
 pub struct LevelTies {
@@ -156,6 +159,9 @@ pub struct TieMaterial {
     /// One `vec4<u32>` per instance, rewritten every frame (`tie_lod::TieLodState`).
     #[cfg_attr(not(feature = "vertex-data-textures"), storage(5, read_only, visibility(vertex)))]
     pub lods: Handle<ShaderBuffer>,
+    /// Fixed baked geometry reads its per-instance LOD and fog from this bank.
+    #[cfg(feature = "vertex-data-textures")]
+    pub fixed_lod_bank: Handle<ShaderBuffer>,
     /// This draw's GS state (crate::gs_state).
     pub pass: GsPass,
 }
@@ -170,7 +176,10 @@ crate::vertex_data_material!(TieMaterial, TieMaterialTextureBindings, GsPass, |m
         4 => instances: bevy::render::render_resource::ShaderStages::VERTEX,
         5 => lods: bevy::render::render_resource::ShaderStages::VERTEX,
     },
-    { 2 => fog: bevy::render::render_resource::ShaderStages::VERTEX_FRAGMENT }
+    {
+        2 => fog: bevy::render::render_resource::ShaderStages::VERTEX_FRAGMENT,
+        6 => fixed_lod_bank: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
 );
 
 impl From<&TieMaterial> for GsPass {
@@ -191,6 +200,7 @@ impl Material for TieMaterial {
         crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize(descriptor);
+        #[cfg(not(feature = "vertex-data-textures"))]
         let attributes = vec![
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
             Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
@@ -199,14 +209,28 @@ impl Material for TieMaterial {
             ATTRIBUTE_TIE_DELTA.at_shader_location(4),
         ];
         #[cfg(feature = "vertex-data-textures")]
-        let attributes = { let mut attributes = attributes; attributes.push(ATTRIBUTE_TIE_TEXTURE.at_shader_location(5)); attributes };
-        #[cfg(feature = "vertex-data-textures")]
-        let attributes = if layout.0.contains(ATTRIBUTE_TIE_BAKED) {
-            descriptor.vertex.shader_defs.push("RERAC_BAKED_TIE".into());
-            let mut attributes = attributes;
-            attributes.push(ATTRIBUTE_TIE_BAKED.at_shader_location(6));
+        let attributes = {
+            let fixed = layout.0.contains(ATTRIBUTE_TIE_BAKED_FIXED);
+            let mut attributes = vec![
+                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+                Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
+                ATTRIBUTE_TIE_INFO.at_shader_location(2),
+            ];
+            if !fixed {
+                attributes.push(ATTRIBUTE_TIE_MORPH.at_shader_location(3));
+                attributes.push(ATTRIBUTE_TIE_DELTA.at_shader_location(4));
+            }
+            attributes.push(ATTRIBUTE_TIE_TEXTURE.at_shader_location(5));
+            if fixed {
+                descriptor.vertex.shader_defs.push("RERAC_BAKED_TIE".into());
+                descriptor.vertex.shader_defs.push("RERAC_FIXED_BAKED_TIE".into());
+                attributes.push(ATTRIBUTE_TIE_BAKED_FIXED.at_shader_location(6));
+            } else if layout.0.contains(ATTRIBUTE_TIE_BAKED) {
+                descriptor.vertex.shader_defs.push("RERAC_BAKED_TIE".into());
+                attributes.push(ATTRIBUTE_TIE_BAKED.at_shader_location(6));
+            }
             attributes
-        } else { attributes };
+        };
         descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
         Ok(())
     }
@@ -585,6 +609,8 @@ fn spawn_ties_on(
                             params: TieParams { misc: Vec4::new(crate::game_camera::NEAR, mxl as f32, tint, 0.0) },
                             instances: inst_buffer.clone(),
                             lods: lod_buffer.clone(),
+                            #[cfg(feature = "vertex-data-textures")]
+                            fixed_lod_bank: lod_state.fixed_lod_bank.clone(),
                             pass,
                         })
                     })

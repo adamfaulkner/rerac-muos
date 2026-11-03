@@ -18,6 +18,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::assign_op_pattern, clippy::needless_range_loop, clippy::too_many_arguments)] // FPU compare semantics, op order and lane loops are spelled out on purpose.
 
 use std::collections::HashMap;
+use std::cell::OnceCell;
 
 use crate::hero::physics::{self as ph, V4};
 use crate::hero::Hero;
@@ -1525,6 +1526,8 @@ pub struct World<'a> {
     /// Class updates ported outside `moby_update` (the emitters 27, …), run in the moby order.
     pub external: Option<&'a mut dyn ExternalUpdates>,
     pub svc: &'a mut Services,
+    /// Lazily built class candidates for creature target searches in this world pass.
+    target_decoys: OnceCell<(Vec<MobyId>, Vec<MobyId>)>,
 }
 
 /// Updates of classes whose ports live outside `moby_update` (the
@@ -1588,8 +1591,28 @@ impl<'a> World<'a> {
             inventory: &NoInventory,
             external: None,
             svc,
+            target_decoys: OnceCell::new(),
         }
     }
+
+    /// Candidate classes only: target acquisition still reads each moby's current state,
+    /// command, position and region, in the original two-pass/index order.
+    pub(crate) fn target_decoys(&self) -> (&[MobyId], &[MobyId]) {
+        let (state3, cmd) = self.target_decoys.get_or_init(|| {
+            let mut state3 = Vec::new();
+            let mut cmd = Vec::new();
+            for (id, m) in self.table.mobys.iter().enumerate() {
+                if m.state == crate::moby_runtime::state::END { break; }
+                if crate::moby_update::creature::target::DECOY_STATE3.contains(&m.o_class) { state3.push(id); }
+                if m.o_class == crate::moby_update::creature::target::DECOY_CMD { cmd.push(id); }
+            }
+            (state3, cmd)
+        });
+        (state3, cmd)
+    }
+
+    /// A new or changed class may enter either candidate list later in this pass.
+    pub(crate) fn invalidate_target_decoys(&mut self) { self.target_decoys.take(); }
 
     pub fn m(&self, id: MobyId) -> &Moby { &self.table.mobys[id] }
     pub fn mm(&mut self, id: MobyId) -> &mut Moby { &mut self.table.mobys[id] }
@@ -1769,6 +1792,7 @@ impl<'a> World<'a> {
     pub fn create_moby(&mut self, o_class: i16) -> Option<MobyId> {
         let info = self.classes.info(o_class);
         let id = self.table.create(o_class, info.as_ref(), self.counter)?;
+        self.invalidate_target_decoys();
         crate::moby_update::anim_sound::init(&mut self.table.mobys[id], self.classes.anim(o_class));
         if self.svc.snapshots.len() <= id { self.svc.snapshots.resize(id + 1, None); }
         self.svc.snapshots[id] = None;
@@ -2325,17 +2349,23 @@ impl Services {
     pub fn hero_scene(&self, table: &MobyTable, classes: Arc<dyn ClassData + Send + Sync>, hero: Option<MobyId>) -> crate::collision_query::OwnedScene {
         let n = table.mobys.len();
         let mut copy = self.hero_copy_pool.lock().unwrap().take().unwrap_or_default();
-        // Read the large runtime records once, retaining every slot (including
-        // noncollidable/deleted entries) and its exact raw-bit projection.
-        copy.records.extend(table.mobys.iter().map(|m| HeroMoby {
+        // Retain every slot (including noncollidable/deleted entries) and its
+        // exact raw-bit projection. Read animation snapshot keys during the
+        // same walk instead of fetching the large runtime records twice.
+        let project = |m: &Moby| HeroMoby {
             collision: crate::collision_query::CollMoby::of(m), anim: m.anim,
-        }));
+        };
         // A snapshot is read only as key A of a transition. Completed blends
         // keep their allocations in Services, but need no copy into this view.
         if self.coll_classes.values().any(|c| c.joint_counts != [0, 0]) {
-            copy.snapshots.extend(self.snapshots.iter().take(n).zip(&table.mobys).map(|(snapshot, m)| {
-                if m.anim.seq_a == rc_formats::moby_anim::SNAPSHOT_SEQ { snapshot.clone() } else { None }
-            }));
+            let with_snapshot = n.min(self.snapshots.len());
+            for (m, snapshot) in table.mobys[..with_snapshot].iter().zip(&self.snapshots[..with_snapshot]) {
+                copy.records.push(project(m));
+                copy.snapshots.push(if m.anim.seq_a == rc_formats::moby_anim::SNAPSHOT_SEQ { snapshot.clone() } else { None });
+            }
+            copy.records.extend(table.mobys[with_snapshot..].iter().map(project));
+        } else {
+            copy.records.extend(table.mobys.iter().map(project));
         }
         let mobys = HeroMobys {
             copy, pool: self.hero_copy_pool.clone(), classes,
@@ -2354,6 +2384,34 @@ pub struct SharedServices<'a, 'b> {
 impl crate::tick::MobySystem for SharedServices<'_, '_> {
     fn scene(&mut self, table: &MobyTable) -> Option<crate::collision_query::OwnedScene> {
         Some(self.svc.borrow().hero_scene(table, self.classes.clone(), None))
+    }
+    fn with_camera_scene(&mut self, table: &MobyTable, use_scene: &mut dyn FnMut(Option<&crate::collision_query::MobyScene<'_>>)) {
+        // CameraUpdate only reads collision state. The hero has already
+        // written back and re-registered Ratchet, so this borrowed view sees
+        // the same live table/grid/snapshots as the former full projection.
+        let svc = self.svc.borrow();
+        let parts = svc.scene_parts(table, self.classes.as_ref());
+        let scene = svc.scene(&parts);
+        use_scene(Some(&scene));
+    }
+    fn supports_borrowed_hero_scene(&self) -> bool { true }
+    fn with_borrowed_hero_scene(
+        &self, before: &[Moby], hero_id: MobyId,
+        hero: crate::collision_query::CollMoby,
+        hero_anim: rc_formats::moby_anim::AnimState,
+        after: &[Moby],
+        use_scene: &mut dyn FnMut(&crate::collision_query::MobyScene<'_>, Option<&dyn crate::hero::swim::WaterQuery>),
+    ) -> bool {
+        let svc = self.svc.borrow();
+        let source = crate::collision_query::mobys::SplitHeroMobys {
+            before, after, hero_id, hero, hero_anim,
+            classes: self.classes.as_ref(), snapshots: &svc.snapshots,
+        };
+        let scene = crate::collision_query::MobyScene {
+            mobys: &source, grid: &svc.grid, classes: &svc.coll_classes, cache: &svc.pose_cache,
+        };
+        use_scene(&scene, Some(self));
+        true
     }
     fn build_matrix(&mut self, table: &mut MobyTable, id: MobyId) { self.svc.borrow_mut().build_matrix_in(table, &*self.classes, id); }
     fn deliver_hit(&mut self, table: &mut MobyTable, target: MobyId, tmpl: &HitTemplate) {
@@ -2381,6 +2439,11 @@ impl crate::tick::MobySystem for SharedServices<'_, '_> {
     fn queue_race(&mut self, out: crate::follow_camera::race::RaceOut) { self.svc.borrow_mut().camera_race.push(out); }
     fn run_list(&self, table: &MobyTable, camera: V4) -> Option<Vec<MobyId>> {
         Some(crate::moby_update::scheduler::build_active_list(table, camera, &self.svc.borrow().groups).0)
+    }
+    fn projected_run_list(&self, table: &MobyTable, camera: V4, projection: crate::tick::RunListProjection) -> Option<Vec<MobyId>> {
+        Some(crate::moby_update::scheduler::build_active_list_projected(
+            table, camera, &self.svc.borrow().groups, projection,
+        ))
     }
     fn volumes(&self) -> Option<Arc<rc_formats::volumes::Volumes>> { Some(self.svc.borrow().volumes.clone()) }
     fn water(&self) -> Option<&dyn crate::hero::swim::WaterQuery> { Some(self) }
@@ -2434,6 +2497,40 @@ pub fn normalize_angle(a: Pf) -> Pf {
 mod tests {
     use super::*;
     use crate::particles::type11;
+
+    #[test]
+    fn borrowed_hero_scene_preserves_the_old_hero_and_all_other_slots() {
+        let mut svc = Services::new();
+        let classes: Arc<dyn ClassData + Send + Sync> = Arc::new(crate::moby_update::ClassTable::default());
+        let mut table = MobyTable::new(vec![Moby::zeroed(); 4], 0);
+        for (i, m) in table.mobys.iter_mut().enumerate() {
+            m.position[0] = i as f32 + 1.0;
+            m.o_class = i as i16;
+            m.uid_hi = i as u32 + 1;
+        }
+        table.mobys[3].state = 0xfd;
+        let owned = svc.hero_scene(&table, classes.clone(), None);
+        let hero_id = 1;
+        let old = crate::collision_query::CollMoby::of(&table.mobys[hero_id]);
+        let old_anim = table.mobys[hero_id].anim;
+        let cell = std::cell::RefCell::new(&mut svc);
+        let shared = SharedServices { svc: &cell, classes };
+        let (before, tail) = table.mobys.split_at_mut(hero_id);
+        let (hero, after) = tail.split_first_mut().unwrap();
+        let called = crate::tick::MobySystem::with_borrowed_hero_scene(
+            &shared, before, hero_id, old, old_anim, after,
+            &mut |scene, _| {
+                hero.position[0] = 99.0;
+                hero.anim.frame_a = 37;
+                for id in 0..4 {
+                    assert_eq!(scene.mobys.moby(id), owned.mobys.moby(id));
+                    assert_eq!(scene.mobys.joints(id, 2), owned.mobys.joints(id, 2));
+                }
+                assert!(scene.mobys.moby(4).is_none());
+            },
+        );
+        assert!(called);
+    }
 
     #[test]
     fn hero_collision_copy_reuses_only_dropped_snapshots_and_bounds_retention() {

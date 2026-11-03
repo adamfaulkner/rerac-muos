@@ -44,7 +44,9 @@ pub struct LoadedLevel {
     pub sea: crate::sea_render::LevelSea,
     /// The level collision mesh (the hero and the follow camera query it, crate::gameplay); None when it
     /// does not parse (warned; the game tick is then off).
-    pub collision: Option<rc_formats::collision::Collision>,
+    /// Immutable level collision shared by gameplay, particles, audio and the
+    /// bounded static-line cache. Replacement on level travel gets a new Arc.
+    pub collision: Option<std::sync::Arc<rc_formats::collision::Collision>>,
     /// Level settings +0x28: the death height the game copies to `0x15f638` (player_controller.md §10).
     pub death_z: f32,
     /// Sound bank, defs, sound instances and music (crate::audio_out); None with `RC_AUDIO=0`.
@@ -157,8 +159,8 @@ pub fn load_level(root: &Path, index: u32) -> Result<LoadedLevel> {
     let background = crate::game_camera::level_background(&gameplay).context("parsing level settings")?;
     let collision = rc_formats::collision::parse_collision(&core, &core_data)
         .map_err(|e| eprintln!("level {index:02}: collision not parsed ({e}); no game tick"))
-        .ok();
-    let mobys = crate::moby_render::load_mobys(root, &core, &core_data, &gameplay, collision.as_ref()).context("loading mobys")?;
+        .ok().map(std::sync::Arc::new);
+    let mobys = crate::moby_render::load_mobys(root, &core, &core_data, &gameplay, collision.as_deref()).context("loading mobys")?;
     let ties = crate::tie_render::load_ties(&core, &core_data, &gs_ram, &gameplay, &textures).context("loading ties")?;
     let shrubs = crate::shrub_render::load_shrubs(&core, &core_data, &gs_ram, &gameplay, &textures).context("loading shrubs")?;
     release_world_texture_bases(&mut textures);

@@ -77,6 +77,7 @@ pub fn targets(ports: &LevelPorts, o_class: i16) -> Vec<i16> {
 
 /// The run-time class swap (module table): moby `id` becomes class `o_class`.
 pub fn swap(w: &mut World, id: MobyId, o_class: i16) {
+    w.invalidate_target_decoys();
     let classes = w.classes;
     let info = classes.info(o_class);
     let m = w.mm(id);

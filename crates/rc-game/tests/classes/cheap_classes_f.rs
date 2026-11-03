@@ -145,6 +145,24 @@ fn air_traffic_flies_its_paths_with_its_sounds_and_freezes_unseen_groups() {
 }
 
 #[test]
+fn air_traffic_freeze_skips_dead_leader_and_nonleaders() {
+    let Some((mut lv, _sink, all)) = loaded() else { eprintln!("skipped"); return };
+    let g = all.iter().map(|&id| lv.table.mobys[id].group).find(|&g| {
+        g >= 0 && lv.svc.groups.lists.get(g as usize).and_then(Option::as_ref).is_some_and(|v| v.len() >= 3)
+    }).expect("a traffic group with at least three members");
+    let members: Vec<usize> = lv.svc.groups.lists[g as usize].as_ref().unwrap().iter().map(|&id| id as usize).collect();
+    for &id in &members { lv.table.mobys[id].state = 1; }
+    lv.table.mobys[members[0]].state = 0xfe;
+    let leader = members[1];
+    let other = members[2];
+    with(&mut lv, [0.0; 3], None, |w| air_traffic::group_freeze(w, other));
+    assert_eq!(lv.table.mobys[leader].state, 1, "nonleader leaves the group alone");
+    with(&mut lv, [0.0; 3], None, |w| air_traffic::group_freeze(w, leader));
+    assert_eq!(lv.table.mobys[members[0]].state, 0xfe, "dead members stay dead");
+    assert!(members[1..].iter().all(|&id| lv.table.mobys[id].state == 3), "first live member parks the remaining group");
+}
+
+#[test]
 fn air_traffic_exhaust_per_class_and_the_trail_235() {
     let Some((mut lv, _sink, all)) = loaded() else { eprintln!("skipped"); return };
     let of = |lv: &Lv, c: i16| all.iter().copied().find(|&i| lv.table.mobys[i].o_class == c && lv.table.mobys[i].state == 1);

@@ -4,6 +4,7 @@
 
 use super::*;
 use rc_formats::collision::{CollisionFace, CollisionLeafHeader, PackedCollisionVertex};
+use std::sync::Arc;
 
 /// A cell at cell coordinates `c` holding world-space vertices `verts` (exactly representable at
 /// 1/16 in x/y and 1/64 in z relative to the cell centre), triangles `tris` and quads `quads`
@@ -63,6 +64,45 @@ fn line_hit_and_miss() {
     // Zero length (same x1024 integer point) never hits.
     assert!(coll_line(&m, [9.0, 9.0, 10.0], [9.0, 9.0, 10.0], QueryFlags::TWO_SIDED).is_none());
     assert!(cells_for_line([9.0, 9.0, 10.0], [9.0, 9.0, 10.0002]).is_none());
+}
+
+#[test]
+fn immutable_line_cache_matches_raw_queries_and_replaces_mesh_identity() {
+    let a = [9.0, 9.0, 11.0];
+    let b = [9.0, 9.0, 8.0];
+    let m = Arc::new(floor(10.0, 0x21));
+    let expected = coll_line(&m, a, b, QueryFlags::NONE);
+    {
+        let _scope = immutable_line_cache_scope(&m);
+        assert_eq!(coll_line(&m, a, b, QueryFlags::NONE), expected);
+        assert_eq!(coll_line(&m, a, b, QueryFlags::NONE), expected);
+        assert!(coll_line(&m, a, b, QueryFlags::SKIP_WORLD).is_none());
+        assert!(coll_line(&m, a, b, QueryFlags::exclude_surface(1)).is_none());
+    }
+    let mut raw = floor(10.0, 0x21);
+    assert_eq!(coll_line(&raw, a, b, QueryFlags::NONE), expected);
+    raw.cells[0].faces[0].surface = 0x22;
+    assert_eq!(coll_line(&raw, a, b, QueryFlags::NONE).unwrap().kind, 0x1022);
+    let replacement = Arc::new(floor(9.0, 0x23));
+    let expected_replacement = coll_line(&replacement, a, b, QueryFlags::NONE);
+    let _scope = immutable_line_cache_scope(&replacement);
+    assert_eq!(coll_line(&replacement, a, b, QueryFlags::NONE), expected_replacement);
+    assert_ne!(expected, expected_replacement);
+}
+
+#[test]
+fn immutable_line_cache_preserves_long_vertical_ground_probes() {
+    let mesh = Arc::new(floor(10.0, 0x21));
+    let a = [9.0, 9.0, 200.0];
+    let b = [9.0, 9.0, 0.01];
+    assert!(cells_for_line(a, b).unwrap().len() > 16);
+    let expected = coll_line(&mesh, a, b, QueryFlags::NONE);
+    assert!(expected.is_some());
+    let _scope = immutable_line_cache_scope(&mesh);
+    assert_eq!(coll_line(&mesh, a, b, QueryFlags::NONE), expected);
+    assert!(line_cache::contains(a, b, QueryFlags::NONE), "long vertical probe must be cached");
+    assert_eq!(coll_line(&mesh, a, b, QueryFlags::NONE), expected);
+    assert!(coll_line(&mesh, a, b, QueryFlags::SKIP_WORLD).is_none());
 }
 
 #[test]
@@ -398,13 +438,22 @@ use super::mobys::GRID_NONE;
 fn moby_mesh_line_hits_top_face_after_the_world() {
     let w = World::new();
     scene!(w, src, sc);
-    let none = Collision::default();
+    let none = Arc::new(Collision::default());
     let h = coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, None).expect("box top");
     assert_eq!((h.moby, h.primitive, h.kind), (Some(0), None, 0x1021));
     assert_eq!(h.point, [9.2, 9.1, 5.0]);
     assert_eq!(h.tri[0], [9.5, 8.5, 5.0]); // the second top triangle (2, 1, 3)
     assert!(coll_line_m(&none, None, [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, None).is_none());
     assert!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, Some(0)).is_none(), "ignored");
+    {
+        let _scope = immutable_line_cache_scope(&none);
+        assert_eq!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, None), Some(h));
+        assert!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, Some(0)).is_none(), "cached world seed must still check live moby ignore");
+        let (a, b) = ([9.2, 9.1, 200.0], [9.2, 9.1, 3.0]);
+        assert_eq!(coll_line_m(&none, Some(&sc), a, b, QueryFlags::NONE, None).unwrap().moby, Some(0));
+        assert!(line_cache::contains(a, b, QueryFlags::NONE));
+        assert!(coll_line_m(&none, Some(&sc), a, b, QueryFlags::NONE, Some(0)).is_none(), "cached long probe still checks live moby ignore");
+    }
     // Flag 0x1 (and 0x8) restrict the line's moby pass to mode 0x4000.
     assert!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags(0x9), None).is_none());
     // The world floor at z 10 over [8,12]^2 is nearer from above; from below it the box wins.

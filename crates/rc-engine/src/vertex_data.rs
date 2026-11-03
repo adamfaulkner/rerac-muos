@@ -14,7 +14,7 @@ use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use crate::render_data::ShaderBuffer;
 use bevy::render::{Render, RenderApp, RenderSystems};
-use std::sync::{Arc, LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, LazyLock, Mutex, Weak, atomic::{AtomicU64, Ordering}};
 use std::ops::Range;
 
 const UPLOAD_POOL_MIN: usize = 16 * 1024;
@@ -22,7 +22,10 @@ const UPLOAD_POOL_BYTES: usize = 2 * 1024 * 1024;
 const UPLOAD_POOL_ENTRIES: usize = 8;
 
 #[derive(Default)]
-struct UploadPool { buffers: Vec<Vec<u8>>, bytes: usize, reused: u64, allocated: u64 }
+struct UploadPool {
+    buffers: Vec<Vec<u8>>, bytes: usize, reused: u64, allocated: u64,
+    allocated_bytes: u64, allocated_large: u64, evicted: u64,
+}
 
 impl UploadPool {
     fn take(&mut self, size: usize) -> Vec<u8> {
@@ -36,14 +39,25 @@ impl UploadPool {
                 return bytes;
             }
             self.allocated += 1;
+            self.allocated_bytes += size as u64;
+            self.allocated_large += u64::from(size >= 256 * 1024);
         }
         Vec::with_capacity(size)
     }
 
     fn put(&mut self, mut bytes: Vec<u8>) {
         let capacity = bytes.capacity();
-        if !(UPLOAD_POOL_MIN..=UPLOAD_POOL_BYTES).contains(&capacity)
-            || self.buffers.len() >= UPLOAD_POOL_ENTRIES || self.bytes + capacity > UPLOAD_POOL_BYTES { return; }
+        if !(UPLOAD_POOL_MIN..=UPLOAD_POOL_BYTES).contains(&capacity) { return; }
+        // A large snapshot is expensive to reallocate every frame. Preserve
+        // it when smaller free buffers have filled the entry/byte budget.
+        while self.buffers.len() >= UPLOAD_POOL_ENTRIES || self.bytes + capacity > UPLOAD_POOL_BYTES {
+            let Some((smallest, size)) = self.buffers.iter().enumerate()
+                .min_by_key(|(_, buffer)| buffer.capacity())
+                .map(|(index, buffer)| (index, buffer.capacity())) else { return };
+            if size >= capacity { return; }
+            self.bytes -= self.buffers.swap_remove(smallest).capacity();
+            self.evicted += 1;
+        }
         bytes.clear();
         self.bytes += capacity;
         self.buffers.push(bytes);
@@ -70,6 +84,36 @@ pub(crate) fn copy_upload_bytes(bytes: &[u8]) -> Vec<u8> {
     copy
 }
 
+#[cfg(test)]
+mod upload_pool_tests {
+    use super::*;
+
+    #[test]
+    fn returning_large_snapshot_displaces_smaller_free_buffers() {
+        let mut pool = UploadPool::default();
+        for _ in 0..UPLOAD_POOL_ENTRIES {
+            pool.put(Vec::with_capacity(48 * 1024));
+        }
+        let palette = 543_360;
+        pool.put(Vec::with_capacity(palette));
+        assert!(pool.buffers.len() <= UPLOAD_POOL_ENTRIES);
+        assert!(pool.bytes <= UPLOAD_POOL_BYTES);
+        assert!(pool.buffers.iter().any(|buffer| buffer.capacity() >= palette));
+        assert!(pool.take(palette).capacity() >= palette);
+        assert_eq!(pool.reused, 1);
+    }
+
+    #[test]
+    fn large_snapshot_fits_byte_budget_without_eviction_of_larger_buffers() {
+        let mut pool = UploadPool::default();
+        for _ in 0..5 { pool.put(Vec::with_capacity(400 * 1024)); }
+        pool.put(Vec::with_capacity(600 * 1024));
+        assert!(pool.buffers.len() <= UPLOAD_POOL_ENTRIES);
+        assert!(pool.bytes <= UPLOAD_POOL_BYTES);
+        assert!(pool.take(600 * 1024).capacity() >= 600 * 1024);
+    }
+}
+
 /// A distinct source asset prevents Bevy's ordinary buffer uploader from
 /// duplicating these textures. Delegate byte construction and CPU operations
 /// to the original type, preserving its static/dynamic extraction policy.
@@ -79,6 +123,8 @@ pub struct VertexDataBuffer {
     buffer: bevy::render::storage::ShaderBuffer,
     sparse_texture: bool,
     streamed: Option<Arc<UploadSnapshot>>,
+    // Publication ownership is not shared with extracted or user clones.
+    snapshot_pool: Option<Arc<Mutex<SnapshotRecycle>>>,
 }
 
 impl Clone for VertexDataBuffer {
@@ -90,22 +136,26 @@ impl Clone for VertexDataBuffer {
             buffer_description: self.buffer.buffer_description.clone(),
             asset_usage: self.buffer.asset_usage,
             copy_on_resize: self.buffer.copy_on_resize,
-        }, sparse_texture: self.sparse_texture, streamed: self.streamed.clone() }
+        }, sparse_texture: self.sparse_texture, streamed: self.streamed.clone(), snapshot_pool: None }
     }
 }
 
 impl VertexDataBuffer {
     pub fn new(data: &[u8], usage: RenderAssetUsages) -> Self {
-        Self { buffer: bevy::render::storage::ShaderBuffer::new(data, usage), sparse_texture: false, streamed: None }
+        Self { buffer: bevy::render::storage::ShaderBuffer::new(data, usage), sparse_texture: false, streamed: None, snapshot_pool: None }
     }
 
-    /// Opt in only the large, changing animation palette. Other assets retain
-    /// their existing upload policy and do not keep a host-side GPU snapshot.
+    /// Opt in a large, changing vertex-data texture. Other assets retain their
+    /// existing upload policy and do not keep a host-side GPU snapshot.
     pub(crate) fn enable_sparse_texture_updates(&mut self) {
         assert!(!self.buffer.buffer_description.usage.contains(BufferUsages::UNIFORM));
         if self.buffer.data.as_ref().is_some_and(|data| data.len() <= SNAPSHOT_LIMIT) {
             self.sparse_texture = true;
-            self.streamed = self.buffer.data.take().map(|data| Arc::new(UploadSnapshot(data)));
+            if let Some(data) = self.buffer.data.take() {
+                self.snapshot_pool = SnapshotRecycle::owner(data.len());
+                let tag = self.snapshot_pool.as_ref().map(|pool| (Arc::downgrade(pool), 0));
+                self.streamed = Some(Arc::new(UploadSnapshot(data, None, tag)));
+            }
         }
     }
 
@@ -120,7 +170,40 @@ impl VertexDataBuffer {
     pub(crate) fn set_streamed_bytes(&mut self, bytes: &[u8]) {
         assert!(self.sparse_texture);
         self.buffer.data = None;
-        self.streamed = Some(Arc::new(UploadSnapshot(copy_upload_bytes(bytes))));
+        self.snapshot_pool = SnapshotRecycle::owner(bytes.len());
+        let tag = self.snapshot_pool.as_ref().map(|pool| (Arc::downgrade(pool), 0));
+        self.streamed = Some(Arc::new(UploadSnapshot(copy_upload_bytes(bytes), None, tag)));
+    }
+
+    pub(crate) fn snapshot_token(&self) -> Option<Weak<UploadSnapshot>> { self.streamed.as_ref().map(Arc::downgrade) }
+
+    pub(crate) fn snapshot_matches(&self, token: &Weak<UploadSnapshot>) -> bool {
+        self.streamed.as_ref().zip(token.upgrade()).is_some_and(|(current, old)| Arc::ptr_eq(current, &old))
+    }
+
+    pub(crate) fn set_streamed_bytes_with_hint(&mut self, bytes: &[u8], ranges: &[Range<usize>]) {
+        assert!(self.sparse_texture);
+        let hint = self.streamed.as_ref().map(|base| SnapshotHint { base: Arc::downgrade(base), ranges: ranges.to_vec() });
+        self.buffer.data = None;
+        let (data, tag) = if let Some(pool) = self.snapshot_pool.as_ref().filter(|pool| {
+            let pool = pool.lock().unwrap();
+            pool.len == bytes.len() && pool.epoch < u64::MAX
+        }) {
+            let (retired, repairs, epoch) = pool.lock().unwrap().prepare(ranges);
+            let data = if let Some(mut data) = retired {
+                for range in repairs { data[range.clone()].copy_from_slice(&bytes[range]); }
+                SNAPSHOT_RECYCLED.fetch_add(1, Ordering::Relaxed);
+                data
+            } else {
+                copy_upload_bytes(bytes)
+            };
+            (data, Some((Arc::downgrade(pool), epoch)))
+        } else {
+            self.snapshot_pool = SnapshotRecycle::owner(bytes.len());
+            let tag = self.snapshot_pool.as_ref().map(|pool| (Arc::downgrade(pool), 0));
+            (copy_upload_bytes(bytes), tag)
+        };
+        self.streamed = Some(Arc::new(UploadSnapshot(data, hint, tag)));
     }
 }
 
@@ -129,14 +212,93 @@ static SPARSE_FULL_BYTES: AtomicU64 = AtomicU64::new(0);
 static SPARSE_WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 static SPARSE_UPDATES: AtomicU64 = AtomicU64::new(0);
 static SPARSE_REGIONS: AtomicU64 = AtomicU64::new(0);
+static SPARSE_HINT_HITS: AtomicU64 = AtomicU64::new(0);
+static SPARSE_HINT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+// Only the large palette benefits enough to justify a dedicated bounded pool.
+// Every 1 KiB chunk records the latest publication that wrote it. A retired
+// buffer can then be repaired from the producer's current complete bytes even
+// if it missed several publications or a value changed and later changed back.
+const RECYCLE_MIN: usize = 256 * 1024;
+const RECYCLE_CHUNK: usize = 1024;
+const RECYCLE_LIMIT: usize = 2;
+const RECYCLE_BYTES_LIMIT: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+struct SnapshotRecycle {
+    len: usize,
+    epoch: u64,
+    changed_at: Vec<u64>,
+    retired: Vec<(Vec<u8>, u64)>,
+}
+
+impl SnapshotRecycle {
+    fn owner(len: usize) -> Option<Arc<Mutex<Self>>> {
+        (len >= RECYCLE_MIN).then(|| Arc::new(Mutex::new(Self {
+            len, epoch: 0, changed_at: vec![0; len.div_ceil(RECYCLE_CHUNK)], retired: Vec::new(),
+        })))
+    }
+
+    fn prepare(&mut self, ranges: &[Range<usize>]) -> (Option<Vec<u8>>, Vec<Range<usize>>, u64) {
+        self.epoch += 1; // The owner replaces the pool before overflow.
+        for range in ranges {
+            if range.start == range.end { continue; }
+            for chunk in range.start / RECYCLE_CHUNK..=(range.end - 1) / RECYCLE_CHUNK {
+                self.changed_at[chunk] = self.epoch;
+            }
+        }
+        if let Some((data, previous)) = self.retired.pop() {
+            RECYCLE_BYTES.fetch_sub(data.capacity() as u64, Ordering::Relaxed);
+            let mut repairs = Vec::new();
+            for (chunk, &changed) in self.changed_at.iter().enumerate() {
+                if changed > previous {
+                    let start = chunk * RECYCLE_CHUNK;
+                    let end = (start + RECYCLE_CHUNK).min(self.len);
+                    repairs.push(start..end);
+                }
+            }
+            (Some(data), repairs, self.epoch)
+        } else {
+            (None, Vec::new(), self.epoch)
+        }
+    }
+}
+
+static SNAPSHOT_RECYCLED: AtomicU64 = AtomicU64::new(0);
+static RECYCLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for SnapshotRecycle {
+    fn drop(&mut self) {
+        let bytes: u64 = self.retired.iter().map(|(data, _)| data.capacity() as u64).sum();
+        RECYCLE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
 
 /// A snapshot belongs to the last successfully prepared texture, so skipped
 /// extraction frames, replacement and resize cannot leave an incorrect base.
 #[derive(Debug)]
-pub struct UploadSnapshot(Vec<u8>);
+pub struct UploadSnapshot(Vec<u8>, Option<SnapshotHint>, Option<(Weak<Mutex<SnapshotRecycle>>, u64)>);
+
+#[derive(Debug)]
+struct SnapshotHint { base: Weak<UploadSnapshot>, ranges: Vec<Range<usize>> }
 
 impl Drop for UploadSnapshot {
-    fn drop(&mut self) { recycle_upload_bytes([std::mem::take(&mut self.0)]); }
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.0);
+        if let Some((pool, epoch)) = self.2.as_ref().and_then(|(pool, epoch)| pool.upgrade().map(|pool| (pool, *epoch))) {
+            let mut pool = pool.lock().unwrap();
+            let size = bytes.capacity() as u64;
+            let room = bytes.len() == pool.len && epoch <= pool.epoch && pool.retired.len() < RECYCLE_LIMIT
+                && RECYCLE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(size).filter(|&next| next <= RECYCLE_BYTES_LIMIT)
+                }).is_ok();
+            if room {
+                pool.retired.push((bytes, epoch));
+                return;
+            }
+        }
+        recycle_upload_bytes([bytes]);
+    }
 }
 
 /// Logical payload spans; the physical texture has one preceding header texel.
@@ -152,17 +314,81 @@ fn changed_rows(previous: &[u8], next: &[u8], width: u32) -> Option<Vec<Range<us
         let end = row_end.min(next.len());
         let before = &previous[start..end];
         let after = &next[start..end];
-        if before != after {
-            let mut chunks = before.as_chunks::<16>().0.iter().zip(after.as_chunks::<16>().0);
-            let first = chunks.clone().position(|(a, b)| a != b).unwrap();
-            let last = chunks.rposition(|(a, b)| a != b).unwrap();
-            regions.push(start + first * 16..start + (last + 1) * 16);
+        // Compare wide blocks with the platform's optimized byte comparison,
+        // then refine only the first and last differing blocks to texels.
+        // This avoids two word-at-a-time walks across mostly unchanged rows.
+        const BLOCK: usize = 256;
+        if let Some(first_block) = before.chunks(BLOCK).zip(after.chunks(BLOCK))
+            .position(|(a, b)| a != b)
+        {
+            let first_start = first_block * BLOCK;
+            let first_end = (first_start + BLOCK).min(before.len());
+            let first_word = before[first_start..first_end].as_chunks::<16>().0.iter()
+                .zip(after[first_start..first_end].as_chunks::<16>().0)
+                .position(|(a, b)| a != b).unwrap();
+            let last_block = before.rchunks(BLOCK).zip(after.rchunks(BLOCK))
+                .position(|(a, b)| a != b).unwrap();
+            let last_end = before.len() - last_block * BLOCK;
+            let last_start = last_end.saturating_sub(BLOCK);
+            let last_word = before[last_start..last_end].as_chunks::<16>().0.iter()
+                .zip(after[last_start..last_end].as_chunks::<16>().0)
+                .rposition(|(a, b)| a != b).unwrap();
+            regions.push(start + first_start + first_word * 16
+                ..start + last_start + (last_word + 1) * 16);
+            if regions.len() > 8 { return None; }
         }
         start = end;
     }
     let bytes: usize = regions.iter().map(|r| r.len()).sum();
-    if regions.len() > 8 || bytes.saturating_mul(10) > next.len().saturating_mul(9) { return None; }
+    if bytes.saturating_mul(10) > next.len().saturating_mul(9) { return None; }
     Some(regions)
+}
+
+/// Compare only producer-reported writes, then merge them into at most one
+/// physical span per texture row. A hint is used only for its exact base.
+fn hinted_changed_rows(previous: &[u8], next: &[u8], width: u32, hints: &[Range<usize>]) -> Option<Vec<Range<usize>>> {
+    if width == 0 || previous.len() != next.len() || !next.len().is_multiple_of(16)
+        || next.len() > SNAPSHOT_LIMIT { return None; }
+    let mut rows = std::collections::BTreeMap::<usize, Range<usize>>::new();
+    for hint in hints {
+        if hint.start > hint.end || hint.end > next.len() { return None; }
+        let mut start = hint.start / 16 * 16;
+        let end = hint.end.div_ceil(16).saturating_mul(16).min(next.len());
+        while start < end {
+            let physical = start / 16 + 1;
+            let row = physical / width as usize;
+            let row_end = ((row + 1) * width as usize - 1) * 16;
+            let stop = row_end.min(end);
+            if stop <= start { return None; }
+            let before = previous[start..stop].as_chunks::<16>().0;
+            let after = next[start..stop].as_chunks::<16>().0;
+            if let Some(first) = before.iter().zip(after).position(|(a, b)| a != b) {
+                let last = before.iter().zip(after).rposition(|(a, b)| a != b).unwrap();
+                let changed = start + first * 16..start + (last + 1) * 16;
+                rows.entry(row).and_modify(|span| {
+                    span.start = span.start.min(changed.start);
+                    span.end = span.end.max(changed.end);
+                }).or_insert(changed);
+            }
+            start = stop;
+        }
+    }
+    if rows.len() > 8 { return None; }
+    let regions: Vec<_> = rows.into_values().collect();
+    let bytes: usize = regions.iter().map(Range::len).sum();
+    if bytes.saturating_mul(10) > next.len().saturating_mul(9) { return None; }
+    Some(regions)
+}
+
+fn snapshot_changed_rows(previous: &Arc<UploadSnapshot>, current: &Arc<UploadSnapshot>, width: u32) -> Option<Vec<Range<usize>>> {
+    let hint = current.1.as_ref().filter(|hint| hint.base.upgrade().is_some_and(|base| Arc::ptr_eq(&base, previous)));
+    if let Some(hint) = hint {
+        SPARSE_HINT_HITS.fetch_add(1, Ordering::Relaxed);
+        hinted_changed_rows(&previous.0, &current.0, width, &hint.ranges)
+    } else {
+        if current.1.is_some() { SPARSE_HINT_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+        changed_rows(&previous.0, &current.0, width)
+    }
 }
 
 pub struct VertexDataPlugin;
@@ -180,9 +406,11 @@ fn report_allocations(assets: Res<RenderAssets<GpuVertexData>>, mut previous: Lo
         *frames += 1;
         if *frames == 60 {
             let mut pool = UPLOAD_POOL.lock().unwrap();
-            println!("vertex data upload pool: {} reused, {} allocated over 60 frames; {} retained capacity bytes in {} buffers (limit {})", pool.reused, pool.allocated, pool.bytes, pool.buffers.len(), UPLOAD_POOL_BYTES);
-            (pool.reused, pool.allocated) = (0, 0);
-            println!("sparse palette uploads: {} partial updates/{} row spans, {} bytes written versus {} full payload bytes over 60 frames", SPARSE_UPDATES.swap(0, Ordering::Relaxed), SPARSE_REGIONS.swap(0, Ordering::Relaxed), SPARSE_WRITTEN_BYTES.swap(0, Ordering::Relaxed), SPARSE_FULL_BYTES.swap(0, Ordering::Relaxed));
+            println!("vertex data upload pool: {} reused, {} allocated ({} requested bytes, {} >=256KiB), {} evicted over 60 frames; {} retained capacity bytes in {} buffers (limit {})", pool.reused, pool.allocated, pool.allocated_bytes, pool.allocated_large, pool.evicted, pool.bytes, pool.buffers.len(), UPLOAD_POOL_BYTES);
+            (pool.reused, pool.allocated, pool.allocated_bytes, pool.allocated_large, pool.evicted) = (0, 0, 0, 0, 0);
+            println!("sparse vertex-data uploads: {} partial updates/{} row spans, {} bytes written versus {} full payload bytes over 60 frames", SPARSE_UPDATES.swap(0, Ordering::Relaxed), SPARSE_REGIONS.swap(0, Ordering::Relaxed), SPARSE_WRITTEN_BYTES.swap(0, Ordering::Relaxed), SPARSE_FULL_BYTES.swap(0, Ordering::Relaxed));
+            println!("sparse vertex-data hints: {} matching base, {} fallback comparisons over 60 frames", SPARSE_HINT_HITS.swap(0, Ordering::Relaxed), SPARSE_HINT_FALLBACKS.swap(0, Ordering::Relaxed));
+            println!("palette snapshot reuse: {} retired buffers repaired over 60 frames; {} retained bytes (limit {})", SNAPSHOT_RECYCLED.swap(0, Ordering::Relaxed), RECYCLE_BYTES.load(Ordering::Relaxed), RECYCLE_BYTES_LIMIT);
             *frames = 0;
         }
     }
@@ -267,6 +495,7 @@ impl RenderAsset for GpuVertexData {
         (device, queue): &mut SystemParamItem<Self::Param>,
         previous: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<ShaderBuffer>> {
+        let _total = crate::performance::render_asset_scope("vertex.prepare.total");
         let uniform = source.buffer_description.usage.contains(BufferUsages::UNIFORM);
         let mut owned_data = source.data.take();
         let streamed = source.streamed.take();
@@ -291,7 +520,10 @@ impl RenderAsset for GpuVertexData {
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false,
                 }),
             };
-            queue.write_buffer(&buffer, 0, data);
+            {
+                let _write = crate::performance::render_asset_scope("vertex.prepare.write_buffer");
+                queue.write_buffer(&buffer, 0, data);
+            }
             let byte_len = data.len();
             if previous.is_some() { if let Some(data) = owned_data.take() { recycle_upload_bytes([data]); } }
             return Ok(Self::Uniform { buffer, byte_len });
@@ -302,6 +534,7 @@ impl RenderAsset for GpuVertexData {
         let (texture, view) = match previous {
             Some(Self::Texture { texture, view, extent: old_extent, .. }) if *old_extent == extent => (texture.clone(), view.clone()),
             _ => {
+                let _create = crate::performance::render_asset_scope("vertex.prepare.create_texture");
                 let texture = device.create_texture(&TextureDescriptor {
                     label: Some("ReRAC integer vertex data"), size: extent,
                     mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
@@ -315,13 +548,21 @@ impl RenderAsset for GpuVertexData {
         };
         let sparse = source.sparse_texture && data.len() <= SNAPSHOT_LIMIT && data.len().is_multiple_of(16);
         let regions = if sparse {
+            let _compare = crate::performance::render_asset_scope("vertex.prepare.changed_rows");
             match previous {
-                Some(Self::Texture { extent: old, snapshot: Some(snapshot), .. }) if *old == extent => changed_rows(&snapshot.0, data, width),
+                Some(Self::Texture { extent: old, snapshot: Some(snapshot), .. }) if *old == extent => {
+                    if let Some(current) = streamed.as_ref() {
+                        snapshot_changed_rows(snapshot, current, width)
+                    } else {
+                        changed_rows(&snapshot.0, data, width)
+                    }
+                }
                 _ => None,
             }
         } else { None };
         if let Some(regions) = regions {
             let bytes: usize = regions.iter().map(|range| range.len()).sum();
+            let _write = crate::performance::render_asset_scope("vertex.prepare.write_texture");
             for range in &regions {
                 let physical = range.start / 16 + 1;
                 let texels = (range.len() / 16) as u32;
@@ -342,12 +583,18 @@ impl RenderAsset for GpuVertexData {
                 REPORTED.call_once(|| println!("sparse palette texture updates: exact changed row spans; full uploads retained for initialization and resize"));
             }
         } else {
-            let (_, packed) = pack(data, device.limits().max_texture_dimension_2d).unwrap();
-            queue.write_texture(
-                TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
-                &packed,
-                TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: Some(height) }, extent,
-            );
+            let (_, packed) = {
+                let _pack = crate::performance::render_asset_scope("vertex.prepare.pack");
+                pack(data, device.limits().max_texture_dimension_2d).unwrap()
+            };
+            {
+                let _write = crate::performance::render_asset_scope("vertex.prepare.write_texture");
+                queue.write_texture(
+                    TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
+                    &packed,
+                    TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: Some(height) }, extent,
+                );
+            }
             if sparse {
                 SPARSE_WRITTEN_BYTES.fetch_add(packed.len() as u64, Ordering::Relaxed);
                 SPARSE_FULL_BYTES.fetch_add(packed.len() as u64, Ordering::Relaxed);
@@ -355,7 +602,7 @@ impl RenderAsset for GpuVertexData {
             if previous.is_some() { recycle_upload_bytes([packed]); }
         }
         let byte_len = data.len();
-        let snapshot = if sparse { streamed.or_else(|| owned_data.take().map(|data| Arc::new(UploadSnapshot(data)))) }
+        let snapshot = if sparse { streamed.or_else(|| owned_data.take().map(|data| Arc::new(UploadSnapshot(data, None, None)))) }
             else { if previous.is_some() { if let Some(data) = owned_data.take() { recycle_upload_bytes([data]); } } None };
         Ok(Self::Texture { texture, view, extent, byte_len, snapshot })
     }
@@ -450,6 +697,56 @@ mod gpu_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_changed_rows(previous: &[u8], next: &[u8], width: u32) -> Option<Vec<Range<usize>>> {
+        if width == 0 || previous.len() != next.len() || !next.len().is_multiple_of(16)
+            || next.len() > SNAPSHOT_LIMIT { return None; }
+        let mut regions = Vec::new();
+        let mut start = 0;
+        while start < next.len() {
+            let physical = start / 16 + 1;
+            let row_end = ((physical / width as usize + 1) * width as usize - 1) * 16;
+            let end = row_end.min(next.len());
+            let before = &previous[start..end];
+            let after = &next[start..end];
+            if before != after {
+                let mut chunks = before.as_chunks::<16>().0.iter().zip(after.as_chunks::<16>().0);
+                let first = chunks.clone().position(|(a, b)| a != b).unwrap();
+                let last = chunks.rposition(|(a, b)| a != b).unwrap();
+                regions.push(start + first * 16..start + (last + 1) * 16);
+            }
+            start = end;
+        }
+        let bytes: usize = regions.iter().map(Range::len).sum();
+        if regions.len() > 8 || bytes.saturating_mul(10) > next.len().saturating_mul(9) { None } else { Some(regions) }
+    }
+
+    #[test]
+    fn sparse_row_spans_match_previous_exact_boundaries_and_fallbacks() {
+        for width in [1, 2, 17, 64, 2048] {
+            for words in [0, 1, 2, 31, 256, 2048, 12_000] {
+                let before: Vec<u8> = (0..words * 16).map(|i| (i as u8).wrapping_mul(37)).collect();
+                for pattern in 0..6 {
+                    let mut next = before.clone();
+                    for word in 0..words {
+                        let changed = match pattern {
+                            0 => word == 0,
+                            1 => word + 1 == words,
+                            2 => word == words / 2,
+                            3 => word % 257 == 0,
+                            4 => word % 17 == 0,
+                            _ => true,
+                        };
+                        if changed { next[word * 16 + word % 16] ^= 0x80; }
+                    }
+                    assert_eq!(changed_rows(&before, &next, width),
+                        reference_changed_rows(&before, &next, width),
+                        "width={width} words={words} pattern={pattern}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn sparse_texture_rows_reconstruct_full_uploads_and_reject_unsafe_bases() {
         for width in [1u32, 2, 16, 64, 2048] {
@@ -491,6 +788,7 @@ mod tests {
         assert!(changed_rows(&base, &changed, 0).is_none());
         let large = vec![0u8; SNAPSHOT_LIMIT + 16];
         assert!(changed_rows(&large, &large, 2048).is_none());
+
         let mut asset = ShaderBuffer::new(&base, RenderAssetUsages::default());
         asset.enable_sparse_texture_updates();
         let clone = asset.clone();
@@ -503,6 +801,82 @@ mod tests {
         assert!(!crate::asset_write::set_buffer(&mut buffers, &handle, &changed));
         assert_eq!(clone.source_bytes(), Some(base.as_slice()), "queued extraction must retain its original version");
         println!("sparse texture rows: exact reconstruction, bit patterns, header/row boundaries, unchanged/resize/dense fallback and frozen extraction passed");
+    }
+
+    #[test]
+    fn hinted_palette_snapshots_handle_skips_overlaps_and_replacement() {
+        let base = vec![0u8; 65_536];
+        let mut asset = ShaderBuffer::new(&base, RenderAssetUsages::default());
+        asset.enable_sparse_texture_updates();
+        let first = asset.streamed.as_ref().unwrap().clone();
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        let handle = buffers.add(asset);
+        let mut token = None;
+        assert!(!crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &base, &[], &mut token));
+        let mut second_bytes = base.clone();
+        second_bytes[32_752..32_784].fill(7);
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &second_bytes,
+            &[32_752..32_784, 32_760..32_776], &mut token));
+        let second = buffers.get(&handle).unwrap().streamed.as_ref().unwrap().clone();
+        let mut third_bytes = second_bytes.clone();
+        third_bytes[16..32].fill(9);
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &third_bytes, &[16..32], &mut token));
+        let third = buffers.get(&handle).unwrap().streamed.as_ref().unwrap().clone();
+        for (old, new) in [(&first, &second), (&second, &third), (&first, &third)] {
+            let regions = snapshot_changed_rows(old, new, 2048).unwrap();
+            let mut reconstructed = old.0.clone();
+            for range in regions { reconstructed[range.clone()].copy_from_slice(&new.0[range]); }
+            assert_eq!(reconstructed, new.0, "including skipped intermediate extraction");
+        }
+        assert_eq!(first.0, base, "older extracted snapshot remains immutable");
+        let mut replacement = ShaderBuffer::new(&base, RenderAssetUsages::default());
+        replacement.enable_sparse_texture_updates();
+        buffers.insert(&handle, replacement).unwrap();
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &third_bytes, &[16..32], &mut token));
+        assert_eq!(buffers.get(&handle).unwrap().source_bytes(), Some(third_bytes.as_slice()), "replacement falls back to full comparison");
+    }
+
+    #[test]
+    fn retired_palette_repairs_all_intervening_changes_and_keeps_clones_independent() {
+        let mut bytes = vec![0u8; 256 * 1024];
+        let mut asset = ShaderBuffer::new(&bytes, RenderAssetUsages::default());
+        asset.enable_sparse_texture_updates();
+        let first = asset.streamed.as_ref().unwrap().clone();
+        let first_ptr = first.0.as_ptr();
+        let pool = asset.snapshot_pool.as_ref().unwrap().clone();
+        let mut buffers = Assets::<ShaderBuffer>::default();
+        let handle = buffers.add(asset);
+        let mut token = buffers.get(&handle).unwrap().snapshot_token();
+        bytes[10] = 5;
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &bytes, &[10..11], &mut token));
+        let second = buffers.get(&handle).unwrap().streamed.as_ref().unwrap().clone();
+        bytes[10] = 0; // A -> B -> A is still dirty for an older retired buffer.
+        bytes[5000] = 8;
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &bytes, &[10..11, 5000..5001], &mut token));
+        drop(first);
+        assert_eq!(pool.lock().unwrap().retired.len(), 1);
+        bytes[100_000] = 3;
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &bytes, &[100_000..100_001], &mut token));
+        let fourth = buffers.get(&handle).unwrap().streamed.as_ref().unwrap().clone();
+        assert_eq!(fourth.0.as_ptr(), first_ptr, "only an exclusively retired allocation may be reused");
+        assert_eq!(fourth.0, bytes, "all chunks changed since the buffer's epoch are repaired");
+        let mut reconstructed = second.0.clone();
+        for span in snapshot_changed_rows(&second, &fourth, 2048).unwrap() {
+            reconstructed[span.clone()].copy_from_slice(&fourth.0[span]);
+        }
+        assert_eq!(reconstructed, bytes, "a skipped render snapshot retains the full-compare fallback");
+
+        let independent = buffers.get(&handle).unwrap().clone();
+        assert!(independent.snapshot_pool.is_none(), "clones do not share a publication owner");
+        let clone_handle = buffers.add(independent);
+        let mut clone_token = buffers.get(&clone_handle).unwrap().snapshot_token();
+        let mut clone_bytes = bytes.clone();
+        clone_bytes[200_000] = 7;
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &clone_handle, &clone_bytes, &[200_000..200_001], &mut clone_token));
+        bytes[42] = 9;
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &bytes, &[42..43], &mut token));
+        assert_eq!(buffers.get(&clone_handle).unwrap().source_bytes(), Some(clone_bytes.as_slice()));
+        assert_eq!(fourth.0[42], 0, "a snapshot still held by extraction is never modified");
     }
 
     #[test]

@@ -50,9 +50,9 @@ def file_record(path):
     return record
 
 
-def collect():
+def collect_identity():
     pm = "/mnt/mmc/MUOS/PortMaster"
-    identity = {
+    return {
         "board": read("/opt/muos/device/config/board/name"),
         "firmware": read("/opt/muos/config/system/version"),
         "build": read("/opt/muos/config/system/build"),
@@ -61,6 +61,11 @@ def collect():
         "libc": command(["getconf", "GNU_LIBC_VERSION"]).get("stdout", "").strip(),
         "portmaster": read(pm + "/version"),
     }
+
+
+def collect():
+    pm = "/mnt/mmc/MUOS/PortMaster"
+    identity = collect_identity()
     patterns = [
         "/etc/os-release", "/opt/muos/device/config/board/name",
         "/opt/muos/config/system/version", "/opt/muos/config/system/build",

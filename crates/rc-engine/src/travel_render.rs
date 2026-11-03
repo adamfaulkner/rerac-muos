@@ -360,7 +360,7 @@ fn pre_tick(
                 Request::Demo { scene, frame, gold } => match usize::try_from(scene).ok().and_then(demo_lump) {
                     Some(l) => {
                         let (off, yaw) = if gold { (space::GOLD_DEMO_OFFSET, space::GOLD_DEMO_YAW) } else { (space::VENDOR_DEMO_OFFSET, space::VENDOR_DEMO_YAW) };
-                        with_world(p, level.0.collision.as_ref(), |w| {
+                        with_world(p, level.0.collision.as_deref(), |w| {
                             let fr = space::DemoFrame::of_moby(w, frame, off, yaw);
                             t.mode.demo_start(w, l.clone(), fr, space::DEMO_STREAM);
                         });
@@ -402,7 +402,7 @@ fn ship_travel(t: &mut Travel, p: &mut Play, mm: &mut MenuMode, gs: Option<&mut 
     let ship = p.svc.travel.ship;
     let o2 = p.game.hero.owned.0.get(space::ITEM_O2_MASK).is_some_and(|&b| b != 0);
     let landing = (dest == level).then(|| space::lump_and_stream(space::SUB_LANDING, level, ship, o2, false).0).and_then(space_lump);
-    let revisit = with_world(p, lv.collision.as_ref(), |w| t.mode.travel_to(w, dest, landing.clone(), &mut out));
+    let revisit = with_world(p, lv.collision.as_deref(), |w| t.mode.travel_to(w, dest, landing.clone(), &mut out));
     if !revisit {
         if let Some(g) = gs { crate::saves::memcard_save(p, &mut g.0, false, dest); }
     } else if let Some(l) = landing {
@@ -447,7 +447,7 @@ fn level_entry(t: &mut Travel, p: &mut Play, mm: &mut MenuMode, gs: Option<&mut 
     // 0x13d3f0 = global flag 0x68 (level 14's landing).
     let flag = gs.as_deref().is_some_and(|g| g.0.global.flags[0x68] != 0);
     let mut out = SpaceFrame::default();
-    let lands = with_world(p, lv.collision.as_ref(), |w| t.mode.landing_start(w, lump.clone(), flag, &mut out));
+    let lands = with_world(p, lv.collision.as_deref(), |w| t.mode.landing_start(w, lump.clone(), flag, &mut out));
     if lands {
         mm.state.set(Mode::Ship);
         if let Some(l) = lump { start_actors(t, l); }
@@ -543,7 +543,7 @@ fn post_tick(
         match space_lump(k) {
             Some(l) => {
                 let mut out = SpaceFrame::default();
-                with_world(p, lv.collision.as_ref(), |w| t.mode.take_off(w, l.clone(), &mut out));
+                with_world(p, lv.collision.as_deref(), |w| t.mode.take_off(w, l.clone(), &mut out));
                 apply_audio(&out.audio);
                 start_actors(t, l);
                 t.hero_hidden = true;
@@ -563,7 +563,7 @@ fn post_tick(
     let fly = t.mode.sub == space::SUB_FLYAWAY;
     // The view of the last drawn frame (0x16d140): the main camera with its projection's tangents.
     let view = cams.iter().next().map(|(tr, proj)| crate::particle_render::bsphere_view(tr, crate::particle_render::view_tans(Some(proj))));
-    let out = with_world_view(p, lv.collision.as_ref(), view.as_ref(), |w| t.mode.frame(w, pressed, world_ran));
+    let out = with_world_view(p, lv.collision.as_deref(), view.as_ref(), |w| t.mode.frame(w, pressed, world_ran));
     // GameStateUpdate sub 3: `CameraUpdate` after the body (the tick ran without its camera update).
     if fly && world_ran {
         if let Some(coll) = lv.collision.as_ref() { fly_away_camera(p, coll); }
@@ -760,7 +760,7 @@ fn transition_frame(
                 let rigs = crate::flight_render::rigs();
                 let (first, dest) = (tr.plan.first_arrival, tr.plan.dest);
                 let mut out = SpaceFrame::default();
-                with_world(p, lv.collision.as_ref(), |w| t.mode.flight_start(w, variants, first, dest, rigs, &mut out));
+                with_world(p, lv.collision.as_deref(), |w| t.mode.flight_start(w, variants, first, dest, rigs, &mut out));
                 apply_audio(&out.audio);
                 flight.active = true;
                 flight.draw = None;
@@ -771,7 +771,7 @@ fn transition_frame(
             }
             (StepState::Flight, Step::Flight) => {
                 t.mode.flight.loaded = loaded;
-                let out = with_world(p, lv.collision.as_ref(), |w| t.mode.frame(w, 0, false));
+                let out = with_world(p, lv.collision.as_deref(), |w| t.mode.frame(w, 0, false));
                 t.lump = t.mode.lump.clone();
                 apply_frame(t, p, &out, active);
                 flight.draw = out.flight.clone();
@@ -1141,7 +1141,7 @@ pub(crate) fn spawn_gfx(
 
 /// Hidden wins over the occlusion system's visibility writes (the hero and his items while mode 6 hides them).
 #[allow(clippy::type_complexity)]
-fn force_hidden(
+pub(crate) fn force_hidden(
     mut commands: Commands,
     t: Res<Travel>,
     hero: Query<(Entity, &Name), (With<MeshMaterial3d<MobyMaterial>>, Without<AttachedTo>, Without<TravelHidden>)>,

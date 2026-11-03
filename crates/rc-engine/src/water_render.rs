@@ -891,6 +891,8 @@ fn draw_fire_fields(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<FxPrimMaterial>>,
+    #[cfg(feature = "vertex-data-textures")]
+    dummy_bank: Res<crate::fx_draw::FxDummyBank>,
     mut vis: Query<&mut Visibility>,
 ) {
     let Some(mut st) = state else { return };
@@ -950,7 +952,12 @@ fn draw_fire_fields(
                         q.write(&mut m);
                         let mesh = meshes.add(m);
                         let params = FxPrimParams::blend(g == 0);
-                        let mat = materials.add(FxPrimMaterial { texture: img.clone(), fog, params, order: LIST2_BIAS + (slot_no * 3 + g as u32) as f32 });
+                        let mat = materials.add(FxPrimMaterial { texture: img.clone(), fog, params, order: LIST2_BIAS + (slot_no * 3 + g as u32) as f32,
+                            #[cfg(feature = "vertex-data-textures")]
+                            vertex_bank: dummy_bank.0.clone(),
+                            #[cfg(feature = "vertex-data-textures")]
+                            retained: false,
+                        });
                         let e = commands
                             .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::IDENTITY, NoFrustumCulling, Visibility::Inherited, crate::display_blend::DisplayEffect, Name::new(format!("fire field {slot_no} group {g}"))))
                             .id();

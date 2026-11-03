@@ -88,7 +88,7 @@ def check_quality(log, options):
     return ['Missing actual native quality evidence: ' + marker for marker in markers if marker not in log]
 
 
-def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_storage=False, omit=None, candidate=None, legacy_alpha=False, stable_mask=True, trace_mask=False, sync_pipelines=False, profile_allocations=False, default_slab_nodes=False, software=False, software_runtime=None, hud_demo=False, capture_frame=180, gfx_detail=None, transfer_resets=None, pose_executor=None, palette_updates=None, world_lods=None, window_updates=None, performance=None, cpu_diagnostics=False, quality=None, hud_text_demo=False):
+def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_storage=False, omit=None, candidate=None, legacy_alpha=False, stable_mask=True, trace_mask=False, sync_pipelines=False, profile_allocations=False, default_slab_nodes=False, software=False, software_runtime=None, hud_demo=False, capture_frame=180, gfx_detail=None, transfer_resets=None, pose_executor=None, palette_updates=None, world_lods=None, window_updates=None, baked_terrain_lod=None, performance=None, cpu_diagnostics=False, whole_system_timings=False, quality=None, hud_text_demo=False, disable_moby_metal=False, disable_water=False):
     if hud_text_demo and (not hud_demo or performance is not None):
         raise ValueError('Text readability QA needs a deterministic HUD demo')
     if performance is not None or quality is not None:
@@ -103,6 +103,8 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         validate_performance(performance)
         if hud_demo or capture_frame != 180 or profile_allocations:
             raise ValueError('Normal-clock performance cannot use a deterministic capture or allocation profiler')
+    elif whole_system_timings:
+        raise ValueError('Whole-system timing requires native performance mode')
     if profile_allocations and not all(shutil.which(name) for name in ['heaptrack', 'heaptrack_print']):
         raise ValueError('Allocation profiling needs container-local heaptrack and heaptrack_print')
     prefix = None
@@ -141,6 +143,9 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         # Arrival cinematics hide the HUD and can consume its demo trigger
         # ticks. A HUD-only QA run uses the existing static-world play switch.
         RC_PLAY="0" if hud_demo else "1",
+        RC_MOBY_METAL='0' if disable_moby_metal else '1',
+        RC_DIRECT_PRESENT='1' if os.environ.get('RERAC_NATIVE_DIRECT_PRESENT') == '1' else '0',
+        RC_WATER='0' if disable_water else '1',
         RC_SWAY="0" if no_sway else "1",
         RC_VERTEX_DATA_KEEP_STORAGE="1" if keep_storage else "0",
         RC_MESH_SLAB_DEFAULT_NODES="1" if default_slab_nodes else "0",
@@ -164,6 +169,10 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         if world_lods not in {'fresh', 'cached'}:
             raise ValueError('Unknown world LOD override')
         env['RC_CACHE_WORLD_LODS'] = '1' if world_lods == 'cached' else '0'
+    if baked_terrain_lod is not None:
+        if baked_terrain_lod not in (0, 1):
+            raise ValueError('Unknown baked terrain LOD override')
+        env['RC_TFRAG_FIXED_LOD1'] = str(baked_terrain_lod)
     if palette_updates is not None:
         if palette_updates not in {'full', 'sparse'}:
             raise ValueError('Unknown palette update override')
@@ -186,7 +195,7 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         env.update(RC_PERF_SECONDS=str(performance['seconds']), RC_PERF_REPORT=str(run / 'performance.json'),
                    RC_NOVSYNC='1', RC_FRAME_CAP='0', RC_PIPELINE_SYNC='1',
                    RC_RENDER_DIAG='0', WGPU_GLES_TIMINGS='1',
-                   RC_CPU_DIAGNOSTICS='1' if cpu_diagnostics else '0', RC_WHOLE_SYSTEM_TIMINGS='0')
+                   RC_CPU_DIAGNOSTICS='1' if cpu_diagnostics else '0', RC_WHOLE_SYSTEM_TIMINGS='1' if whole_system_timings else '0')
     if software:
         env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe')
     client = [str(binary), '--data-dir', str(root)]
@@ -205,7 +214,7 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         write_json(run / 'profiler.json', {'argv': client, 'version': subprocess.check_output([str(tools[0]), '--version'], text=True, timeout=10), 'package': subprocess.check_output(['rpm', '-q', 'heaptrack'], text=True, timeout=10), 'files': {str(path): sha256(path) for path in [*tools, *libraries]}, 'scope': 'Owned native game only; malloc-family allocation stacks, not total RSS, opaque GPU allocations, target memory or performance; no runtime attachment or debug downloads'})
     argv = ["bash", str(REPO / ".devcontainer/with-validation-display.sh"), *client]
     deadline = 300 + performance['seconds'] if performance is not None else 1200 if software else 900 if profile_allocations else 300
-    write_json(run / "render-command.json", {"argv": argv, "vertex_data_textures": vertex_data_textures, "allocation_profile": profile_allocations, "software": software, "native_performance": performance, "capture_quality": quality, "cpu_diagnostics": cpu_diagnostics, "deadline_seconds": deadline, "diagnostic_no_sway": no_sway, "diagnostic_keep_storage": keep_storage, "diagnostic_omit": omit, "diagnostic_legacy_alpha": legacy_alpha, "environment": {name: value for name, value in env.items() if name.startswith(("RC_", "WGPU_", "MESA_", "LIBGL_", "GALLIUM_", "RERAC_VALIDATION_")) or name == "XDG_RUNTIME_DIR"}, "scope": "Native local screening and primary-window capture; native CPU/GPU timings do not establish ARM/Mali performance"})
+    write_json(run / "render-command.json", {"argv": argv, "vertex_data_textures": vertex_data_textures, "allocation_profile": profile_allocations, "software": software, "native_performance": performance, "capture_quality": quality, "cpu_diagnostics": cpu_diagnostics, "whole_system_timings": whole_system_timings, "deadline_seconds": deadline, "diagnostic_no_sway": no_sway, "diagnostic_keep_storage": keep_storage, "diagnostic_omit": omit, "diagnostic_legacy_alpha": legacy_alpha, "environment": {name: value for name, value in env.items() if name.startswith(("RC_", "WGPU_", "MESA_", "LIBGL_", "GALLIUM_", "RERAC_VALIDATION_")) or name == "XDG_RUNTIME_DIR"}, "scope": "Native local screening and primary-window capture; native CPU/GPU timings do not establish ARM/Mali performance"})
     status = run_logged(argv, run / "render.log", timeout=deadline, env=env)
     log = (run / "render.log").read_text(errors="replace")
     errors = []
@@ -231,8 +240,12 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         if f"screenshot of frame {capture_frame} saved to " not in log:
             errors.append("Missing requested deterministic capture-frame marker")
     else:
+        if whole_system_timings:
+            coverage = re.search(r'performance whole-system timings: (\d+) initial Render systems wrapped before compatibility cleanup', log)
+            if coverage is None or int(coverage[1]) <= 100 or 'whole.Render.' not in log or 'prepare_assets<rerac::vertex_data::GpuVertexData>' not in log:
+                errors.append('Native whole-system trace did not cover the expected Render systems')
         import game_device
-        errors += game_device.check_performance(run, run, performance, exploratory=True, log_name='render.log')
+        errors += game_device.check_performance(run, run, performance, exploratory=True, physical=False, log_name='render.log')
         for marker in ['performance complete:', 'normal game time', 'performance screenshot saved to ']:
             if marker not in log:
                 errors.append('Missing native performance marker: ' + marker)
@@ -302,6 +315,11 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
     return errors
 
 
+def fixture_provenance(path):
+    fixture = json.loads(Path(path).read_text())
+    return fixture.get('table_sha256'), fixture.get('files'), fixture.get('levels')
+
+
 def compare(run, reference, candidate):
     """Strict pixels after provenance/settings gates; never regenerate a reference."""
     from PIL import Image, ImageChops
@@ -321,7 +339,9 @@ def compare(run, reference, candidate):
         sources.append({name: value for name, value in source.items() if name.startswith(("crates/", "vendor/")) or name in ("Cargo.toml", "Cargo.lock")})
         command = json.loads((folder / "render-command.json").read_text())
         settings.append({key: value for key, value in command["environment"].items() if key not in ("RC_SCREENSHOT", "XDG_RUNTIME_DIR", "RERAC_VALIDATION_LOG", "MESA_SHADER_CACHE_DIR")})
-        fixtures.append(sha256(folder / "fixtures.json"))
+        # Receipt format can change without changing the referenced dataset;
+        # compare its recorded provenance, not an inventory of the data again.
+        fixtures.append(fixture_provenance(folder / "fixtures.json"))
         audit = json.loads((folder / "log-audit.json").read_text())
         if audit["error_lines"] or audit["exit_code"] or audit["log_sha256"] != sha256(folder / "render.log"):
             raise ValueError("Render log audit changed or failed")

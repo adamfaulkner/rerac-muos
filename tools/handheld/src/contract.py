@@ -139,3 +139,40 @@ def fixture_inventory(root, table):
         raise ValueError("Empty fixture table")
     levels = sorted({int(PurePosixPath(record["path"]).parts[1]) for record in records if record["path"].startswith("levels/")})
     return {"schema": 1, "kind": "fixture-inventory", "table_sha256": sha256(table), "files": records, "levels": levels, "errors": errors}
+
+
+def fixture_metadata_inventory(root, table, verified, verified_at_ns):
+    """Check metadata against a prior full inventory without reading fixture bytes."""
+    root, table = Path(root), Path(table)
+    info_path = root / 'extract-info.json'
+    if info_path.is_symlink() or not info_path.is_file():
+        raise ValueError('Missing regular extract-info.json')
+    info = json.loads(info_path.read_text())
+    if info.get('disc') != 'SCUS_971.99' or info.get('data_format') != 1 or type(info.get('ntsc_only')) is not bool:
+        raise ValueError('Metadata reuse requires the pinned SCUS_971.99 extraction format')
+    if verified.get('kind') != 'fixture-inventory' or verified.get('errors') != [] or verified.get('table_sha256') != sha256(table):
+        raise ValueError('Prior full fixture inventory differs from the committed table')
+    expected = []
+    for line in table.read_text().splitlines():
+        if not line or line.startswith('#'):
+            continue
+        name, size, digest = line.split('\t')
+        path = PurePosixPath(name)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError('Unsafe fixture table path')
+        if info['ntsc_only'] and is_pal_copy(name):
+            continue
+        expected.append({'path': name, 'bytes': int(size), 'sha1': digest})
+    if verified.get('files') != expected or verified.get('levels') != list(range(19)):
+        raise ValueError('Prior full fixture inventory lacks the exact committed dataset')
+    errors = []
+    for record in expected:
+        path = root / record['path']
+        if (path.is_symlink() or not path.resolve().is_relative_to(root.resolve())
+                or not path.is_file() or path.stat().st_size != record['bytes']):
+            errors.append('Missing/wrong-sized fixture: ' + record['path'])
+        elif path.stat().st_mtime_ns > verified_at_ns + 2_000_000_000:
+            errors.append('Fixture metadata newer than verified inventory: ' + record['path'])
+    return {'schema': 1, 'kind': 'fixture-metadata-reuse', 'table_sha256': verified['table_sha256'],
+            'files': expected, 'levels': list(range(19)), 'all_bytes_verified': False,
+            'errors': errors}

@@ -68,6 +68,70 @@ class DeltaPublication(unittest.TestCase):
             self.assertLess(result['transport_bytes'], 4096)
             self.assertIn('reconstruct_verify_seconds', result['timings'])
 
+    def test_ram_staging_is_cleaned_on_success_and_bad_archive(self):
+        for corrupt in (False, True):
+            with tempfile.TemporaryDirectory() as temp, patch.object(device_run, 'SD2', Path(temp)), self.subTest(corrupt=corrupt):
+                ram = Path(temp) / 'volatile'
+                ram.mkdir()
+                request, payload, helpers, base, _ = self.fixture(Path(temp))
+                if corrupt:
+                    request['archive_sha256'] = '0' * 64
+                with patch.object(deploy_run, 'volatile_delta_root', return_value=(ram, None)):
+                    result = deploy_run.deploy(request, lambda: {}, io.BytesIO(payload), helpers)
+                self.assertEqual(result['passed'], not corrupt, result)
+                staging = result['delta_staging']
+                self.assertEqual(staging['medium'], 'tmpfs')
+                self.assertTrue(staging['cleaned'])
+                self.assertFalse(Path(staging['path']).exists())
+                self.assertEqual(list(ram.iterdir()), [])
+                manifest = json.loads((Path(temp) / 'rerac/lab/runs' / request['run_id'] / 'manifest.json').read_text())
+                self.assertEqual(manifest['delta_staging']['path'], staging['path'])
+                self.assertTrue(base.is_dir())
+
+    def test_ram_staging_falls_back_to_sd2_before_receiving(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(device_run, 'SD2', Path(temp)):
+            request, payload, helpers, _, _ = self.fixture(Path(temp))
+            with patch.object(deploy_run, 'volatile_delta_root', return_value=(None, 'insufficient space')):
+                result = deploy_run.deploy(request, lambda: {}, io.BytesIO(payload), helpers)
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['delta_staging']['medium'], 'sd2')
+            self.assertEqual(result['delta_staging']['fallback_reason'], 'insufficient space')
+            self.assertTrue(Path(result['delta_staging']['path']).is_dir())
+
+    def test_ram_cleanup_failure_blocks_success_but_keeps_published_release(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(device_run, 'SD2', Path(temp)):
+            ram = Path(temp) / 'volatile'
+            ram.mkdir()
+            request, payload, helpers, base, _ = self.fixture(Path(temp))
+            with patch.object(deploy_run, 'volatile_delta_root', return_value=(ram, None)), \
+                 patch.object(deploy_run.shutil, 'rmtree', side_effect=OSError('cleanup failed')):
+                result = deploy_run.deploy(request, lambda: {}, io.BytesIO(payload), helpers)
+            self.assertFalse(result['passed'])
+            self.assertTrue(result['published'])
+            self.assertFalse(result['delta_staging']['cleaned'])
+            self.assertTrue(Path(result['delta_staging']['path']).is_dir())
+            self.assertTrue(Path(result['device_path']).is_dir())
+            self.assertTrue(base.is_dir())
+
+    def test_ram_directory_creation_failure_falls_back_before_reading(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(device_run, 'SD2', Path(temp)):
+            ram = Path(temp) / 'volatile'
+            ram.mkdir()
+            request, payload, helpers, _, _ = self.fixture(Path(temp))
+            mkdir = Path.mkdir
+            def fail_ram(path, *args, **kwargs):
+                if path.parent == ram:
+                    raise OSError('tmpfs full')
+                return mkdir(path, *args, **kwargs)
+            with patch.object(deploy_run, 'volatile_delta_root', return_value=(ram, None)), \
+                 patch.object(Path, 'mkdir', fail_ram):
+                result = deploy_run.deploy(request, lambda: {}, io.BytesIO(payload), helpers)
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['delta_staging']['medium'], 'sd2')
+            self.assertTrue(Path(result['delta_staging']['path']).is_dir())
+            fallback = Path(temp) / 'rerac/lab/runs' / request['run_id'] / 'delta-staging-fallback.json'
+            self.assertEqual(json.loads(fallback.read_text()), result['delta_staging'])
+
     def test_corrupt_base_or_output_never_publishes(self):
         for mode in ('base', 'output', 'archive'):
             with tempfile.TemporaryDirectory() as temp, patch.object(device_run, 'SD2', Path(temp)), self.subTest(mode=mode):

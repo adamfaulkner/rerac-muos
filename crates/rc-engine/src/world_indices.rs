@@ -90,6 +90,20 @@ struct Scratch {
     evaluated: u64,
 }
 
+/// Preserve Bevy's resource change tick when a cached selection is unchanged;
+/// extraction can then reuse its previous map instead of cloning it each frame.
+fn publish_indices(visible: &mut ResMut<VisibleIndices>, mesh: AssetId<Mesh>, indices: &Arc<[u32]>) {
+    if visible.0.get(&mesh).is_none_or(|old| !Arc::ptr_eq(old, indices)) {
+        visible.0.insert(mesh, indices.clone());
+    }
+}
+
+fn remove_stale_indices(visible: &mut ResMut<VisibleIndices>, live: &HashSet<AssetId<Mesh>>) {
+    // Every live mesh has already been inserted or found above, so the map is
+    // a superset of live and equal lengths prove there is nothing to remove.
+    if visible.0.len() != live.len() { visible.0.retain(|mesh, _| live.contains(mesh)); }
+}
+
 fn compact(
     cams: Query<(&Transform, &Frustum), (With<Camera3d>, Without<crate::sky_render::SkyCamera>)>,
     (ties, terrain): (Option<Res<crate::tie_lod::TieLodState>>, Option<Res<crate::tfrag_lod::TfragLodState>>),
@@ -99,7 +113,10 @@ fn compact(
     mut scratch: Local<Scratch>,
 ) {
     let _system_time = crate::performance::system_scope("world_indices.compact");
-    let Some((camera, frustum)) = cams.iter().next() else { visible.0.clear(); return };
+    let Some((camera, frustum)) = cams.iter().next() else {
+        if !visible.0.is_empty() { visible.0.clear(); }
+        return;
+    };
     // A mesh can be shared by multiple GS passes/entities. Skip its per-group
     // work only when NONE of those entities passed ANY camera's visibility.
     // Keep the source selection/indices cached so reappearance restores them
@@ -116,7 +133,7 @@ fn compact(
     for mut source in &mut sources {
         scratch.live.insert(source.mesh);
         if !scratch.drawn.contains(&source.mesh) {
-            visible.0.insert(source.mesh, scratch.empty.clone());
+            publish_indices(&mut visible, source.mesh, &scratch.empty);
             continue;
         }
         let evaluated = source.select_cached(inputs, |selection| match selection {
@@ -126,9 +143,9 @@ fn compact(
                 eye, forward, scale) && frustum.intersects_sphere(sphere, true),
         });
         if evaluated { scratch.evaluated += 1; } else { scratch.reused += 1; }
-        visible.0.insert(source.mesh, source.published.clone());
+        publish_indices(&mut visible, source.mesh, &source.published);
     }
-    visible.0.retain(|mesh, _| scratch.live.contains(mesh));
+    remove_stale_indices(&mut visible, &scratch.live);
     if crate::performance::enabled() {
         scratch.frames += 1;
         if scratch.frames.is_multiple_of(60) {
@@ -150,6 +167,19 @@ fn upload(
 ) {
     uploaded.retain(|mesh, _| visible.0.contains_key(mesh));
     for (id, indices) in &visible.0 {
+        if indices.is_empty() {
+            // A rebuilt RenderMesh can restore its full source count while the
+            // selection stays empty, so clear it every frame. Forget the prior
+            // upload even if the mesh is absent: a later reveal must upload.
+            uploaded.remove(id);
+            if let Some(mesh) = meshes.get_mut(*id) {
+                if let RenderMeshBufferInfo::Indexed { count, index_format } = &mut mesh.buffer_info {
+                    assert_eq!(*index_format, bevy::render::render_resource::IndexFormat::Uint32);
+                    *count = 0;
+                }
+            }
+            continue;
+        }
         let (Some(slice), Some(mesh)) = (allocator.mesh_index_slice(id), meshes.get_mut(*id)) else { continue };
         let RenderMeshBufferInfo::Indexed { count, index_format } = &mut mesh.buffer_info else { continue };
         assert_eq!(*index_format, bevy::render::render_resource::IndexFormat::Uint32);
@@ -179,6 +209,41 @@ fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_tracks_changed_selections_and_removed_meshes() {
+        #[derive(Resource)]
+        struct Sequence { step: usize, first: Arc<[u32]>, second: Arc<[u32]> }
+        #[derive(Resource, Default)]
+        struct Observed(Vec<(bool, Vec<u32>)>);
+        fn publish(mut visible: ResMut<VisibleIndices>, mut sequence: ResMut<Sequence>) {
+            let mesh = Handle::<Mesh>::default().id();
+            match sequence.step {
+                0 | 1 => publish_indices(&mut visible, mesh, &sequence.first),
+                2 | 3 => publish_indices(&mut visible, mesh, &sequence.second),
+                4 | 5 => remove_stale_indices(&mut visible, &HashSet::new()),
+                6 => publish_indices(&mut visible, mesh, &sequence.first),
+                7 | 8 => if !visible.0.is_empty() { visible.0.clear(); },
+                _ => unreachable!(),
+            }
+            sequence.step += 1;
+        }
+        fn observe(visible: Res<VisibleIndices>, mut observed: ResMut<Observed>) {
+            let data = visible.0.values().next().map_or_else(Vec::new, |indices| indices.to_vec());
+            observed.0.push((visible.is_changed(), data));
+        }
+        let mut app = App::new();
+        app.init_resource::<VisibleIndices>().init_resource::<Observed>()
+            .insert_resource(Sequence { step: 0, first: Arc::from([1, 2, 3]), second: Arc::from([4, 5]) })
+            .add_systems(Update, (publish, observe).chain());
+        for _ in 0..9 { app.update(); }
+        assert_eq!(app.world().resource::<Observed>().0, vec![
+            (true, vec![1, 2, 3]), (false, vec![1, 2, 3]),
+            (true, vec![4, 5]), (false, vec![4, 5]),
+            (true, vec![]), (false, vec![]),
+            (true, vec![1, 2, 3]), (true, vec![]), (false, vec![]),
+        ]);
+    }
 
     fn inputs() -> SelectionInputs {
         SelectionInputs { eye: Vec3::ZERO, forward: Vec3::Z, scale: 1.0,

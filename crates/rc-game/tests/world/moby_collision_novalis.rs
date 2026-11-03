@@ -88,6 +88,9 @@ const CRATE_342: usize = 342;
 #[test]
 fn owned_collision_pose_matches_live_during_and_after_a_snapshot_transition() {
     use rc_game::collision_query::MobySource;
+    use rc_game::moby_update::services::SharedServices;
+    use rc_game::tick::MobySystem;
+    use std::cell::RefCell;
     use std::sync::Arc;
     let Some(lv) = load() else { eprintln!("skipped: no extracted/"); return };
     let (mut game, mut svc, classes) = loaded(&lv, true, 0);
@@ -118,6 +121,21 @@ fn owned_collision_pose_matches_live_during_and_after_a_snapshot_transition() {
     assert_eq!(after.mobys.joints(id, count), source.joints(id, count));
     for slot in 0..game.mobys.mobys.len() {
         assert_eq!(after.mobys.moby(slot), source.moby(slot), "every collision field and slot survives snapshot packing");
+    }
+    // CameraUpdate now borrows the post-hero table. Its callback must expose
+    // the same live collision fields and pose as the former owned projection.
+    let (expected_moby, expected_joints) = (after.mobys.moby(id), after.mobys.joints(id, count));
+    {
+        let cell = RefCell::new(&mut svc);
+        let mut shared = SharedServices { svc: &cell, classes: classes.clone() };
+        let mut calls = 0;
+        shared.with_camera_scene(&game.mobys, &mut |view| {
+            let view = view.expect("live camera collision scene");
+            assert_eq!(view.mobys.moby(id), expected_moby);
+            assert_eq!(view.mobys.joints(id, count), expected_joints);
+            calls += 1;
+        });
+        assert_eq!(calls, 1, "camera update receives one scene");
     }
     svc.snapshots[id] = None;
     assert_eq!(during.mobys.joints(id, count), expected, "an owned transition keeps its original pose");

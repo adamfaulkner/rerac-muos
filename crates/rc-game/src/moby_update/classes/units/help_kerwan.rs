@@ -94,12 +94,15 @@ pub fn update(w: &mut World, id: MobyId) {
     let falls = pvi(w, id, pv::FALLS);
     if fall && m(w, 3) == 0 && ok && falls % 6 == 0 && falls != 0 && idle(w) && h(w, 0x16) == 0 { request(w, 0xbba, 0x16); }
     if in_cuboid(w, id, 0x28) && ok && idle(w) && h(w, 0x18) == 0 && older_than(w, w.svc.help.records.moves[9].time, 0x34bc0) { request(w, 0xbbc, 0x18); }
-    let near = run_list(w).into_iter().filter(|&k| w.classes.info(w.m(k).o_class).is_some_and(|i| i.ty == 5) && hero_dist(w, k) < 8.0).count();
-    if in_cuboid(w, id, 0x3c) && near == 0 && ok && w.hero.state != 0x1e {
-        let ammo = crate::moby_update::classes::pickup::item_ammo(w, 15);
-        if owned(w, 15) && ammo >= 0x15 && idle(w) && h(w, 0x4a) == 0 && m(w, 19) == 0 { request(w, 20000, 0x4a); }
-    } else if w.hero.state == 0x1e {
+    if w.hero.state == 0x1e {
         bump_move(w, 19);
+    } else if in_cuboid(w, id, 0x3c) && ok && owned(w, 15)
+        && crate::moby_update::classes::pickup::item_ammo(w, 15) >= 0x15
+        && idle(w) && h(w, 0x4a) == 0 && m(w, 19) == 0
+        && !run_list(w).into_iter().any(|k| w.classes.info(w.m(k).o_class).is_some_and(|i| i.ty == 5) && hero_dist(w, k) < 8.0)
+    {
+        // The complete run list is only needed when every other help gate is open.
+        request(w, 20000, 0x4a);
     }
     let look = in_cuboid(w, id, 0x38) && ok;
     if look && w.hero.help.looks <= 2 && idle(w) && h(w, 0x40) == 0 { request(w, 0x3ec, 0x40); }

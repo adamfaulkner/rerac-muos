@@ -13,12 +13,27 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import device_run
 from deploy import CANDIDATES, candidate_files
-from deploy_run import HashedReader, deploy, deploy_staged, stage_archive, unpack_payload, validate_files
+from deploy_run import HashedReader, deploy, deploy_staged, stage_archive, unpack_payload, validate_files, reuse_release_receipt
 from common import sha256
 
 
 def record(contents):
     return {"size": len(contents), "sha256": hashlib.sha256(contents).hexdigest(), "executable": False}
+
+
+class RecordedReleaseReuse(unittest.TestCase):
+    def test_reuses_matching_receipt_without_reading_payload_and_rejects_mismatch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'release'
+            root.mkdir()
+            files = {'app': record(b'old')}
+            receipt = {'kind': 'rerac-immutable-device-release', 'release_id': 'a' * 64,
+                       'device_path': str(root), 'files': files}
+            (root / 'deployment.json').write_text(json.dumps(receipt))
+            # No app file exists: reuse reads only the publication receipt.
+            reuse_release_receipt(root, files, 'a' * 64)
+            with self.assertRaisesRegex(ValueError, 'receipt differs'):
+                reuse_release_receipt(root, files, 'b' * 64)
 
 
 def archive(entries):

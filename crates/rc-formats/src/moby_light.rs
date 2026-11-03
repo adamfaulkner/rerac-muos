@@ -66,6 +66,14 @@ pub fn rotation_rows(rot: [f32; 3]) -> [V4; 3] {
     let r = rot.map(f32::to_bits);
     // add.xyz vf31, vf01, vf00: the MAC zero flags of this add decide which steps run.
     let a = [ps2::add(r[0], 0), ps2::add(r[1], 0), ps2::add(r[2], 0)];
+    // With zero pitch and roll the final Z matrix multiplies identity. Keep
+    // the same VU polynomial and PS2 zero canonicalization, without applying
+    // a generic 3x3 product to all four lanes of all three rows.
+    if is_zero(a[0]) && is_zero(a[1]) && !is_zero(a[2]) {
+        let (s, c) = vu0_sin_cos(ps2::add(0, a[2]));
+        return [[ps2::add(0, c), ps2::add(0, s), 0, 0],
+            [ps2::sub(0, s), ps2::add(0, c), 0, 0], [0, 0, one, 0]];
+    }
     let (mut r0, mut r1, mut r2): (V4, V4, V4) = ([one, 0, 0, 0], [0, one, 0, 0], [0, 0, one, 0]);
     // Rows' = Y0 * row.x + Y1 * row.y + Y2 * row.z (`L5`), using the rows as they were before the step.
     let apply = |y0: V4, y1: V4, y2: V4, rows: [V4; 3]| rows.map(|row| mat3(y0, y1, y2, [row[0], row[1], row[2]]));
@@ -237,6 +245,49 @@ pub fn light_lod(submeshes: &[MobySubmesh], l: &MobyLights, table: &NormalTable)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Original generic VU operation sequence, retained as a differential oracle.
+    fn generic_rotation_rows(rot: [f32; 3]) -> [V4; 3] {
+        let one = ps2::ONE;
+        let r = rot.map(f32::to_bits);
+        let a = [ps2::add(r[0], 0), ps2::add(r[1], 0), ps2::add(r[2], 0)];
+        let (mut r0, mut r1, mut r2): (V4, V4, V4) = ([one, 0, 0, 0], [0, one, 0, 0], [0, 0, one, 0]);
+        let apply = |y0: V4, y1: V4, y2: V4, rows: [V4; 3]| rows.map(|row| mat3(y0, y1, y2, [row[0], row[1], row[2]]));
+        if !is_zero(a[0]) {
+            let (s, c) = vu0_sin_cos(r[0]);
+            r1[1] = ps2::add(0, c); r1[2] = ps2::add(0, s);
+            r2[2] = ps2::add(0, c); r2[1] = ps2::sub(0, s);
+        }
+        if !is_zero(a[1]) {
+            let (s, c) = vu0_sin_cos(ps2::add(0, a[1]));
+            [r0, r1, r2] = apply([ps2::add(0, c), 0, ps2::sub(0, s), 0], [0, one, 0, 0], [ps2::add(0, s), 0, ps2::add(0, c), 0], [r0, r1, r2]);
+        }
+        if !is_zero(a[2]) {
+            let (s, c) = vu0_sin_cos(ps2::add(0, a[2]));
+            [r0, r1, r2] = apply([ps2::add(0, c), ps2::add(0, s), 0, 0], [ps2::sub(0, s), ps2::add(0, c), 0, 0], [0, 0, one, 0], [r0, r1, r2]);
+        }
+        [r0, r1, r2]
+    }
+
+    #[test]
+    fn yaw_only_fast_path_matches_generic_ps2_rows() {
+        let small = [0, 0x8000_0000, 1, 0x8000_0001, 0x007f_ffff, 0x807f_ffff];
+        let yaw = [0, 0x8000_0000, 1, 0x0080_0000, 0x3f80_0000, 0xbf80_0000, PI_2,
+            PI, NEG_PI, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234];
+        for x in small { for y in small { for z in yaw {
+            let input = [x, y, z].map(f32::from_bits);
+            assert_eq!(rotation_rows(input), generic_rotation_rows(input), "x={x:#x} y={y:#x} z={z:#x}");
+        } } }
+        let mut seed = 0xc1b5_6a3du32;
+        for _ in 0..100_000 {
+            let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+            let x = (next() & 0x807f_ffff) as u32;
+            let y = (next() & 0x807f_ffff) as u32;
+            let z = next();
+            let input = [x, y, z].map(f32::from_bits);
+            assert_eq!(rotation_rows(input), generic_rotation_rows(input), "x={x:#x} y={y:#x} z={z:#x}");
+        }
+    }
 
     fn f(x: f32) -> u32 { x.to_bits() }
     fn v(r: V4) -> [f32; 4] { r.map(f32::from_bits) }

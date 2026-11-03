@@ -329,11 +329,17 @@ pub fn spawn_tfrags_on(
     // disc), so it travels per vertex (bits 18..29 of the reference) instead of splitting batches.
     let mut batches: BTreeMap<(i32, SamplerKey), Batch> = BTreeMap::new();
     let mut n_tris = [0usize; 3];
+    #[cfg(feature = "vertex-data-textures")]
+    let mut has_lod1 = Vec::with_capacity(level.tfrags.len());
     let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
     for (ti, t) in level.tfrags.iter().enumerate() {
         let alpha = AlphaRange::of(t.rgba.iter().take(t.positions.len()).map(|c| c.a));
+        #[cfg(feature = "vertex-data-textures")]
+        let mut lod1_available = false;
         for (list, n_list) in n_tris.iter_mut().enumerate() {
             let tris = tfrag_triangles(t, list).expect("tfrag strips were validated by the golden test");
+            #[cfg(feature = "vertex-data-textures")]
+            if list == 1 { lod1_available = !tris.is_empty(); }
             *n_list += tris.len();
             for tri in &tris {
                 let ad = &t.ad_gifs[tri.ad_gif as usize];
@@ -363,6 +369,8 @@ pub fn spawn_tfrags_on(
                 }
             }
         }
+        #[cfg(feature = "vertex-data-textures")]
+        has_lod1.push(lod1_available);
     }
     info!("tfrag triangles per strip list (LOD 0 / 1 / 2): {n_tris:?}");
     let used: std::collections::BTreeSet<_> = batches.keys().map(|(texture, _)| *texture).collect();
@@ -404,8 +412,14 @@ pub fn spawn_tfrags_on(
     let state = {
         let mut state = state;
         if baked {
-            state.use_highest_detail();
-            println!("handheld baked terrain: fixed retail LOD0 geometry/static lighting; per-fragment visibility/fog retained; morphing and dynamic terrain point lights omitted");
+            if std::env::var("RC_TFRAG_FIXED_LOD1").as_deref() == Ok("1") {
+                let fallback = has_lod1.iter().filter(|&&available| !available).count();
+                state.use_medium_detail(has_lod1);
+                println!("handheld baked terrain: fixed retail LOD1 geometry ({fallback} fragments fall back to LOD0); per-fragment visibility/fog retained; morphing and dynamic terrain point lights omitted");
+            } else {
+                state.use_highest_detail();
+                println!("handheld baked terrain: fixed retail LOD0 geometry/static lighting; per-fragment visibility/fog retained; morphing and dynamic terrain point lights omitted");
+            }
         }
         state
     };
@@ -432,6 +446,10 @@ pub fn spawn_tfrags_on(
     let mut n_blend = 0usize;
     let mut n_vertices = 0;
     let n_meshes = batches.len();
+    // Match the baked prop/shrub policy: at reduced detail, retain the
+    // depth-writing alpha-tested terrain and omit only its low-alpha RGB pass.
+    let split_world_alpha = std::env::var("RC_WORLD_ALPHA_SPLIT").as_deref() == Ok("1");
+    info!("tfrag low-alpha colour-only pass {split_world_alpha}");
     for (bi, ((tex_index, skey), b)) in batches.into_iter().enumerate() {
         let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
             (atlas.image.clone(), atlas_alpha.unwrap(), 7)
@@ -473,7 +491,10 @@ pub fn spawn_tfrags_on(
             .clone() };
         n_vertices += b.positions.len();
         let vertex_alpha = b.vertex_alpha.unwrap_or(AlphaRange::OPAQUE);
-        let passes = gs_state::draws(gs_state::AREF_WORLD, texel_alpha, vertex_alpha);
+        let passes: Vec<_> = gs_state::draws(gs_state::AREF_WORLD, texel_alpha, vertex_alpha)
+            .into_iter()
+            .filter(|pass| split_world_alpha || !matches!(pass, GsPass::ColorOnlyLowAlpha { .. }))
+            .collect();
         if passes != [GsPass::Opaque] {
             n_blend += 1;
             info!("tfrag tex {tex_index} {skey:?}: texel alpha {texel_alpha:?}, vertex alpha {vertex_alpha:?}: draws {passes:?}");

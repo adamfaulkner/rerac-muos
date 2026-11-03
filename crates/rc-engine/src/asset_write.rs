@@ -30,3 +30,29 @@ pub fn set_buffer(buffers: &mut Assets<ShaderBuffer>, h: &Handle<ShaderBuffer>, 
     }
     true
 }
+
+/// Palette producer knows the ranges it changed. Trust them only while the
+/// asset still holds exactly the snapshot that producer last published.
+#[cfg(feature = "vertex-data-textures")]
+pub fn set_buffer_with_dirty_ranges(
+    buffers: &mut Assets<ShaderBuffer>, h: &Handle<ShaderBuffer>, bytes: &[u8],
+    ranges: &[std::ops::Range<usize>], last: &mut Option<std::sync::Weak<crate::vertex_data::UploadSnapshot>>,
+) -> bool {
+    let trusted = buffers.get(h).is_some_and(|buffer| {
+        buffer.sparse_updates() && last.as_ref().is_some_and(|token| buffer.snapshot_matches(token))
+            && buffer.source_bytes().is_some_and(|old| old.len() == bytes.len())
+            && ranges.iter().all(|range| range.start <= range.end && range.end <= bytes.len())
+    });
+    let changed = if trusted {
+        let old = buffers.get(h).and_then(ShaderBuffer::source_bytes).unwrap();
+        if ranges.iter().any(|range| old[range.clone()] != bytes[range.clone()]) {
+            let Some(mut buffer) = buffers.get_mut(h) else { *last = None; return false };
+            buffer.set_streamed_bytes_with_hint(bytes, ranges);
+            true
+        } else { false }
+    } else {
+        set_buffer(buffers, h, bytes)
+    };
+    *last = buffers.get(h).and_then(ShaderBuffer::snapshot_token);
+    changed
+}

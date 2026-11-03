@@ -65,8 +65,8 @@ class ClientEnvironment(unittest.TestCase):
         game = {'dataset': str(dataset), 'dataset_id': identifier, 'receipt_sha256': hashlib.sha256(receipt.read_bytes()).hexdigest(), 'level': 1}
         return game, dataset, ['--data-dir', str(dataset)]
 
-    def test_game_capture_rejects_arbitrary_environment_paths_receipts_and_output_reuse(self):
-        for mode in ['extra-env', 'foreign-dataset', 'level-bool', 'level-range', 'arguments', 'receipt-hash', 'receipt-link', 'capture-exists', 'capture-link']:
+    def test_game_capture_rejects_arbitrary_environment_paths_and_output_reuse(self):
+        for mode in ['extra-env', 'foreign-dataset', 'level-bool', 'level-range', 'arguments', 'receipt-format', 'capture-exists', 'capture-link']:
             with tempfile.TemporaryDirectory() as temp, self.subTest(mode=mode):
                 root = Path(temp)
                 game, dataset, arguments = self.game_fixture(root)
@@ -82,17 +82,22 @@ class ClientEnvironment(unittest.TestCase):
                         game['level'] = 19
                     elif mode == 'arguments':
                         arguments += ['--foreign']
-                    elif mode == 'receipt-hash':
-                        (dataset / 'dataset.json').write_text('{}')
-                    elif mode == 'receipt-link':
-                        (dataset / 'dataset.json').rename(root / 'receipt.json')
-                        (dataset / 'dataset.json').symlink_to(root / 'receipt.json')
+                    elif mode == 'receipt-format':
+                        game['receipt_sha256'] = 'invalid'
                     elif mode == 'capture-exists':
                         (root / 'frame.png').write_bytes(b'preserve capture')
                     else:
                         (root / 'frame.png').symlink_to(root / 'nonexistent')
                     with self.assertRaises(ValueError):
                         client.validate_game(game, root, arguments)
+
+    def test_game_capture_does_not_reread_dataset_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game, dataset, arguments = self.game_fixture(root)
+            (dataset / 'dataset.json').unlink()
+            with patch.object(client, 'DATASETS', dataset.parent):
+                self.assertEqual(client.validate_game(game, root, arguments), dataset)
 
     def test_game_mount_requires_the_actual_owned_worker_before_any_mount(self):
         with patch.object(client.namespaces, 'require_worker', side_effect=RuntimeError('foreign scope')), patch.object(client.namespaces, 'Linux') as linux, self.assertRaises(RuntimeError):
@@ -112,12 +117,26 @@ class ClientEnvironment(unittest.TestCase):
                 self.assertEqual(env['RC_PERF_SECONDS'],'45')
                 self.assertEqual(env['RC_RESOLUTION'],'300')
                 self.assertEqual(env['WGPU_GLES_TIMINGS'],'1')
+                self.assertNotIn('RC_MOBY_METAL', env)
                 self.assertTrue(all(env[k]=='0' for k in ['RC_AUDIO','RC_SETTINGS_FILE','RC_SAVE_DIR','RC_CACHE']))
                 (root/'performance.json').write_text('preserve existing measurement')
                 with self.assertRaises(ValueError):client.validate_game(game,root,arguments)
             original=game['performance']
             client.validate_performance({**original, 'height':192})
-            for key,value in [('seconds',True),('seconds',9),('seconds',1801),('height',True),('height',1),('height',128),('aa','foreign'),('shadows',1),('threads',True),('threads',9),('RC_SAVE_DIR','/user-card')]:
+            client.validate_performance({**original, 'height':160})
+            game['performance'] = {**original, 'cpu_diagnostics': True, 'disable_water': True, 'disable_moby_metal': True, 'direct_present': True, 'whole_system_timings': True, 'minimal_detail': True, 'terrain_lod1': True, 'omit_shrubs': True}
+            client.validate_performance(game['performance'])
+            diagnostics = client.game_environment(game, root)
+            self.assertEqual(diagnostics['RC_CPU_DIAGNOSTICS'], '1')
+            self.assertEqual(diagnostics['WGPU_GLES_COMMAND_TIMINGS'], '1')
+            self.assertEqual(diagnostics['RC_WATER'], '0')
+            self.assertEqual(diagnostics['RC_MOBY_METAL'], '0')
+            self.assertEqual(diagnostics['RC_DIRECT_PRESENT'], '1')
+            self.assertEqual(diagnostics['RC_HANDHELD_MINIMAL_DETAIL'], '1')
+            self.assertEqual(diagnostics['RC_TFRAG_FIXED_LOD1'], '1')
+            self.assertEqual(diagnostics['RC_NO_SHRUBS'], '1')
+            self.assertEqual(diagnostics['RC_WHOLE_SYSTEM_TIMINGS'], '1')
+            for key,value in [('seconds',True),('seconds',9),('seconds',1801),('height',True),('height',1),('height',128),('aa','foreign'),('shadows',1),('threads',True),('threads',9),('cpu_diagnostics',1),('disable_water',1),('disable_moby_metal',1),('direct_present',1),('whole_system_timings',1),('minimal_detail',1),('terrain_lod1',1),('omit_shrubs',1),('RC_SAVE_DIR','/user-card')]:
                 with self.subTest(key=key,value=value),self.assertRaises(ValueError):
                     client.validate_performance({**original,key:value})
 

@@ -4,7 +4,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 
-const OPTIONS: [(&str, &str); 25] = [
+const OPTIONS: [(&str, &str); 31] = [
     ("framebuffer_cache", "WGPU_GLES_FRAMEBUFFER_CACHE"),
     ("skip_empty_command_buffers", "WGPU_GLES_SKIP_EMPTY"),
     ("split_world_alpha", "RC_WORLD_ALPHA_SPLIT"),
@@ -22,14 +22,20 @@ const OPTIONS: [(&str, &str); 25] = [
     ("actor_texture_arrays", "RC_ACTOR_TEXTURE_ARRAYS"),
     ("parallel_poses", "RC_PARALLEL_POSES"),
     ("sparse_palette_uploads", "RC_SPARSE_PALETTE_UPLOADS"),
+    ("sparse_actor_uploads", "RC_SPARSE_ACTOR_UPLOADS"),
+    ("matrix_rotation_cache", "RC_MATRIX_ROTATION_CACHE"),
     ("cache_world_lods", "RC_CACHE_WORLD_LODS"),
     ("continuous_updates", "RC_HANDHELD_CONTINUOUS"),
     ("whole_system_timings", "RC_WHOLE_SYSTEM_TIMINGS"),
     ("cpu_diagnostics", "RC_CPU_DIAGNOSTICS"),
     ("coarse_actor_fades", "RC_COARSE_ACTOR_FADES"),
     ("coarse_world_props", "RC_COARSE_WORLD_PROPS"),
+    ("fixed_baked_props", "RC_FIXED_BAKED_PROPS"),
     ("reduced_world_detail", "RC_HANDHELD_REDUCED_DETAIL"),
     ("minimal_world_detail", "RC_HANDHELD_MINIMAL_DETAIL"),
+    ("fixed_baked_terrain_lod1", "RC_TFRAG_FIXED_LOD1"),
+    ("half_emitter_density", "RC_HALF_EMITTER_DENSITY"),
+    ("half_rate_sea_animation", "RC_HALF_RATE_SEA_ANIMATION"),
 ];
 
 fn parse(text: &str) -> Result<[bool; OPTIONS.len()]> {
@@ -41,7 +47,7 @@ fn parse(text: &str) -> Result<[bool; OPTIONS.len()]> {
         let (key, value) = line.split_once('=').context("Renderer profile expects key = value")?;
         let (key, value) = (key.trim(), value.trim());
         if key == "schema" {
-            ensure!(!schema && value == "18", "Expected one renderer profile schema = 18");
+            ensure!(!schema && value == "24", "Expected one renderer profile schema = 24");
             schema = true;
             continue;
         }
@@ -119,7 +125,7 @@ pub(crate) fn continuous_window_updates(app: &mut bevy::prelude::App) {
 mod tests {
     use super::*;
     const PROFILE: &str = include_str!("../assets/handheld-render.cfg");
-    const VALID: &str = "schema = 18\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nreduced_world_detail = false\nminimal_world_detail = false\n";
+    const VALID: &str = "schema = 24\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\nsparse_actor_uploads = false\nmatrix_rotation_cache = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nfixed_baked_props = false\nreduced_world_detail = false\nminimal_world_detail = false\nfixed_baked_terrain_lod1 = false\nhalf_emitter_density = false\nhalf_rate_sea_animation = false\n";
 
     #[test]
     fn candidate_profile_is_complete_and_has_only_renderer_switches() {
@@ -131,10 +137,10 @@ mod tests {
 
     #[test]
     fn malformed_profiles_fail_before_app_initialization() {
-        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 18"] {
+        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 24"] {
             assert!(parse(&format!("{VALID}\n{extra}\n")).is_err());
         }
-        assert!(parse(&VALID.replace("schema = 18", "schema = 99")).is_err());
+        assert!(parse(&VALID.replace("schema = 24", "schema = 99")).is_err());
         assert!(parse(&VALID.replace("cpu_staging = true", "cpu_staging = perhaps")).is_err());
         assert!(parse(&VALID.replace("cpu_staging = true", "")).is_err());
     }

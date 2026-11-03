@@ -23,6 +23,18 @@ pub(crate) fn diagnostics_enabled() -> bool {
 
 mod whole_systems;
 
+pub(crate) fn wrap_post_update_before_compat_cleanup(app: &mut App) {
+    if enabled() && std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1") {
+        whole_systems::install_post_update_before_compat_cleanup(app);
+    }
+}
+
+pub(crate) fn wrap_render_before_compat_cleanup(app: &mut App) {
+    if enabled() && std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1") {
+        whole_systems::install_render_before_compat_cleanup(app);
+    }
+}
+
 pub struct PerformancePlugin;
 
 #[derive(Resource)]
@@ -57,10 +69,35 @@ impl Plugin for PerformancePlugin {
         }
     }
 
+}
+
+/// Installed after all gameplay and renderer plugins so their `finish` hooks
+/// have registered RenderAsset and material systems before timing wraps them.
+pub struct WholeSystemTimingPlugin;
+
+impl Plugin for WholeSystemTimingPlugin {
+    fn build(&self, app: &mut App) {
+        if enabled() && std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1") {
+            if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render.add_plugins(RenderWholeSystemTimingPlugin);
+            }
+        }
+    }
+
     fn finish(&self, app: &mut App) {
         if enabled() && std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1") {
-            whole_systems::install(app);
+            whole_systems::install_main(app);
         }
+    }
+}
+
+struct RenderWholeSystemTimingPlugin;
+
+impl Plugin for RenderWholeSystemTimingPlugin {
+    fn build(&self, _: &mut App) {}
+
+    fn finish(&self, app: &mut App) {
+        whole_systems::install_render(app);
     }
 }
 
@@ -84,9 +121,9 @@ fn report_window_policy(
 #[derive(Resource, Default)]
 struct Stages {
     previous: Option<(Instant, f64, std::thread::ThreadId)>,
-    wall: [f64; 12],
-    cpu: [f64; 12],
-    migrated: [bool; 12],
+    wall: [f64; 13],
+    cpu: [f64; 13],
+    migrated: [bool; 13],
     frames: u32,
 }
 
@@ -145,6 +182,14 @@ fn main_mark<const N: usize>(mut stages: ResMut<MainStages>) {
 /// per sixty main frames. Scope CPU clocks stay on their calling thread.
 pub fn system_scope(label: &'static str) -> Option<system_timings::Scope> {
     system_timings::begin(label)
+}
+
+/// Fine-grained RenderAsset clocks are useful only in the explicit whole-system
+/// diagnostic run; ordinary CPU diagnostics keep the cheaper stage markers.
+pub fn render_asset_scope(label: &'static str) -> Option<system_timings::Scope> {
+    static DETAILED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1"));
+    if *DETAILED { system_scope(label) } else { None }
 }
 
 mod system_timings {
@@ -218,7 +263,7 @@ fn install_main_timings(app: &mut App) {
 }
 
 fn mark<const N: usize>(mut stages: ResMut<Stages>) {
-    record(&mut stages, N, &["extract_commands", "prepare_meshes", "create_views", "specialize", "prepare_views", "queue", "sort", "resources", "bind_groups", "render_submit", "cleanup", "post_cleanup"], "render");
+    record(&mut stages, N, &["extract_commands", "prepare_assets", "prepare_meshes", "create_views", "specialize", "prepare_views", "queue", "sort", "resources", "bind_groups", "render_submit", "cleanup", "post_cleanup"], "render");
 }
 
 #[derive(Resource, Default)]
@@ -234,17 +279,18 @@ fn install_stage_timings(app: &mut App) {
     render.init_resource::<Stages>().add_systems(Render, (
         mark::<0>.before(S::ExtractCommands),
         mark::<1>.after(S::ExtractCommands).before(S::PrepareAssets).before(S::PrepareMeshes),
-        mark::<2>.after(S::PrepareMeshes).before(S::CreateViews),
-        mark::<3>.after(S::CreateViews).before(S::Specialize),
-        mark::<4>.after(S::Specialize).before(S::PrepareViews),
-        mark::<5>.after(S::PrepareViews).before(S::Queue),
-        mark::<6>.after(S::Queue).before(S::PhaseSort),
-        mark::<7>.after(S::PhaseSort).before(S::Prepare),
-        mark::<8>.after(S::PrepareResourcesFlush).before(S::PrepareBindGroups),
-        mark::<9>.after(S::Prepare).before(S::Render),
-        mark::<10>.after(S::Render).before(S::Cleanup),
-        mark::<11>.after(S::Cleanup).before(S::PostCleanup),
-        mark::<12>.after(S::PostCleanup),
+        mark::<2>.after(S::PrepareAssets).before(S::PrepareMeshes),
+        mark::<3>.after(S::PrepareMeshes).before(S::CreateViews),
+        mark::<4>.after(S::CreateViews).before(S::Specialize),
+        mark::<5>.after(S::Specialize).before(S::PrepareViews),
+        mark::<6>.after(S::PrepareViews).before(S::Queue),
+        mark::<7>.after(S::Queue).before(S::PhaseSort),
+        mark::<8>.after(S::PhaseSort).before(S::Prepare),
+        mark::<9>.after(S::PrepareResourcesFlush).before(S::PrepareBindGroups),
+        mark::<10>.after(S::Prepare).before(S::Render),
+        mark::<11>.after(S::Render).before(S::Cleanup),
+        mark::<12>.after(S::Cleanup).before(S::PostCleanup),
+        mark::<13>.after(S::PostCleanup),
     ));
     use RenderGraphSystems as G;
     render.init_resource::<GraphStages>().add_systems(RenderGraph, (

@@ -658,6 +658,7 @@ impl Plugin for HudPlugin {
         #[cfg(feature = "vertex-data-textures")]
         {
             crate::determinism::ensure_pipeline_status(app);
+            app.add_systems(PreUpdate, retained::prepare_visibility);
             app.add_systems(Last, retained::synchronize.after(bevy::asset::AssetEventSystems));
         }
         app.add_plugins((Material2dPlugin::<HudMaterial>::default(), UiMaterialPlugin::<HudComposite>::default(), UiMaterialPlugin::<HudStaticComposite>::default()))
@@ -696,6 +697,8 @@ fn setup(
     );
     img.sampler = bevy::image::ImageSampler::nearest();
     let atlas_handle = images.add(img);
+    #[cfg(feature = "vertex-data-textures")]
+    let atlas_id = atlas_handle.id();
     commands.insert_resource(crate::hud_images::HudImages::new(atlas_handle.clone(), dyn_y));
     let target = images.add(Image::new_target_texture(W as u32, H as u32, TextureFormat::Rgba16Float, None));
 
@@ -712,7 +715,7 @@ fn setup(
     )).id();
     let mesh = meshes.add(empty_mesh());
     #[cfg(feature = "vertex-data-textures")]
-    commands.entity(hud_camera).insert(retained::Retained::new(vec![mesh.id()]));
+    commands.entity(hud_camera).insert(retained::Retained::new(vec![mesh.id()], atlas_id));
     #[cfg(not(feature = "vertex-data-textures"))]
     let _ = hud_camera;
     commands.spawn((
@@ -758,7 +761,7 @@ fn setup(
         m
     });
     #[cfg(feature = "vertex-data-textures")]
-    commands.entity(static_camera).insert(retained::Retained::new(static_meshes.iter().map(Handle::id).collect()));
+    commands.entity(static_camera).insert(retained::Retained::new(static_meshes.iter().map(Handle::id).collect(), atlas_id));
     #[cfg(not(feature = "vertex-data-textures"))]
     let _ = static_camera;
     commands.spawn((full(), MaterialNode(static_composites.add(HudStaticComposite { image: static_target.clone(), scaling: sc })), ZIndex(1), ChildOf(hud_node), Name::new("hud static composite")));

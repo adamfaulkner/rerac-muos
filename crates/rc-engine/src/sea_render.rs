@@ -159,9 +159,22 @@ pub fn grid_image(frames: &GridFrames, period: u8, counter: u64, out: &mut Vec<u
     let t = counter as f32 / period as f32 - q as f32;
     let (a, b) = (&frames.frames[(q % n) as usize], &frames.frames[((q + 1) % n) as usize]);
     let s = 1.0 - t;
+    // Palette entries repeat across thousands of pixels. Weight each channel
+    // once per palette entry, preserving the original multiply-then-add order.
+    let mut weighted_a = [[0.0; 3]; 256];
+    let mut weighted_b = [[0.0; 3]; 256];
+    let count_a = a.1.len() / 4;
+    let count_b = b.1.len() / 4;
+    for (dst, src) in weighted_a.iter_mut().zip(a.1.chunks_exact(4)) {
+        for c in 0..3 { dst[c] = src[c] as f32 * s; }
+    }
+    for (dst, src) in weighted_b.iter_mut().zip(b.1.chunks_exact(4)) {
+        for c in 0..3 { dst[c] = src[c] as f32 * t; }
+    }
     for (&ia, &ib) in a.0.iter().zip(&b.0) {
-        let (ca, cb) = (&a.1[4 * ia as usize..4 * ia as usize + 4], &b.1[4 * ib as usize..4 * ib as usize + 4]);
-        for c in 0..3 { out.push((ca[c] as f32 * s + cb[c] as f32 * t) as u8); }
+        assert!((ia as usize) < count_a && (ib as usize) < count_b, "liquid palette index out of bounds");
+        let (ca, cb) = (&weighted_a[ia as usize], &weighted_b[ib as usize]);
+        for c in 0..3 { out.push((ca[c] + cb[c]) as u8); }
         out.push(0x80);
     }
 }
@@ -207,6 +220,20 @@ struct Group {
     fog: TfragFog,
     bias: f32,
     prims: PrimBuf,
+    grid: Option<(GridKey, bool)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GridKey {
+    port: usize,
+    scale: u32,
+    z: u32,
+    alpha: u8,
+    visible: Vec<usize>,
+}
+
+fn reusable_grid(key: &GridKey, previous: Option<&GridKey>, mesh_exists: bool) -> bool {
+    !key.visible.is_empty() && previous == Some(key) && mesh_exists
 }
 
 /// The ocean's pieces for one callback (module doc), `rows` = the camera's forward and left rows (game space).
@@ -282,16 +309,9 @@ pub fn grid_prims(r: &rc_formats::sea::LiquidGrid, module: &rc_formats::sea::Liq
 
 /// [`grid_prims`] appended to `b` (854 draws its seven records with one image and fog).
 pub fn grid_prims_into(b: &mut PrimBuf, r: &rc_formats::sea::LiquidGrid, module: &rc_formats::sea::LiquidGridModule, scale: f32, z: f32, alpha: u8, cam: [f32; 3]) {
-    let [bx, by] = r.blocks();
-    let n = GRID_BLOCK_CELLS as f32;
-    for j in 0..by {
-        for i in 0..bx {
-            let k = j * bx + i;
-            if r.flags.get(k).copied().unwrap_or(0) == 0 { continue; }
-            let c = [r.origin[0] + (i as f32 * n + n * 0.5) * r.cell[0], r.origin[1] + (j as f32 * n + n * 0.5) * r.cell[1], z];
-            let d2 = (c[0] - cam[0]).powi(2) + (c[1] - cam[1]).powi(2) + (c[2] - cam[2]).powi(2);
-            // The MAC sign of `d² − w`: drawn only when negative.
-            if (d2 - r.cull_dist2).partial_cmp(&0.0) != Some(std::cmp::Ordering::Less) { continue; }
+    let bx = r.blocks()[0];
+    for k in visible_grid_blocks(r, z, cam) {
+            let (i, j) = (k % bx, k / bx);
             let cols = &r.colours[k];
             b.strip((0..GRID_STRIP_LEN).map(|v| {
                 let o = module.order[v] as usize;
@@ -300,8 +320,25 @@ pub fn grid_prims_into(b: &mut PrimBuf, r: &rc_formats::sea::LiquidGrid, module:
                 let st = module.st[v];
                 (p, [st[0] * scale, st[1] * scale], (cols[v] & 0x00ff_ffff) | (alpha as u32) << 24)
             }));
+    }
+}
+
+fn visible_grid_blocks(r: &rc_formats::sea::LiquidGrid, z: f32, cam: [f32; 3]) -> Vec<usize> {
+    let [bx, by] = r.blocks();
+    let n = GRID_BLOCK_CELLS as f32;
+    let mut visible = Vec::new();
+    for j in 0..by {
+        for i in 0..bx {
+            let k = j * bx + i;
+            if r.flags.get(k).copied().unwrap_or(0) == 0 { continue; }
+            let c = [r.origin[0] + (i as f32 * n + n * 0.5) * r.cell[0], r.origin[1] + (j as f32 * n + n * 0.5) * r.cell[1], z];
+            let d2 = (c[0] - cam[0]).powi(2) + (c[1] - cam[1]).powi(2) + (c[2] - cam[2]).powi(2);
+            // The MAC sign of `d² − w`: drawn only when negative.
+            if (d2 - r.cull_dist2).partial_cmp(&0.0) != Some(std::cmp::Ordering::Less) { continue; }
+            visible.push(k);
         }
     }
+    visible
 }
 
 /// One pass of a liquid mesh set for this tick (`rc_game::water::sea::MeshSet`; the generic strip emitters level01
@@ -367,7 +404,7 @@ fn mesh_set_groups(groups: &mut Vec<Group>, set: &gs::MeshSet, counter: u64, cam
         };
         let opaque = fix >= 0x80 || (matches!(pass.tex, gs::MeshTex::Grid) && fix >= 0x61);
         let prims = mesh_prims(set, pass, counter, cam, Some(view), if opaque { 0x80 } else { fix }, scroll);
-        groups.push(Group { tex, effect: (!opaque).then_some(Blend::Mix), fog, bias: bias + j as f32 * 0.25, prims });
+        groups.push(Group { tex, effect: (!opaque).then_some(Blend::Mix), fog, bias: bias + j as f32 * 0.25, prims, grid: None });
     }
 }
 
@@ -381,8 +418,18 @@ struct SeaDraw {
     slots: Vec<Option<Slot>>,
     fx: HashMap<(usize, bool), Handle<Image>>,
     anim_images: HashMap<GridAnim, Handle<Image>>,
+    anim_ticks: HashMap<GridAnim, u64>,
+    grid_owner: Option<std::sync::Weak<rc_game::water::world::LevelWaterData>>,
+    grid_keys: Vec<Option<GridKey>>,
     drawn: Option<u64>,
     pixels: Vec<u8>,
+}
+
+/// An optional four-tick cadence retains the liquid surface but publishes
+/// its animated texture less often. The first publication is immediate, and
+/// callers still rebuild visibility and geometry each frame.
+fn animation_due(previous_tick: Option<u64>, counter: u64, half_rate: bool) -> bool {
+    !half_rate || previous_tick.is_none_or(|previous| counter < previous || counter / 4 != previous / 4)
 }
 
 pub struct SeaRenderPlugin;
@@ -432,6 +479,8 @@ fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<FxPrimMaterial>>,
+    #[cfg(feature = "vertex-data-textures")]
+    dummy_bank: Res<crate::fx_draw::FxDummyBank>,
     mut vis: Query<&mut Visibility>,
     particles: Option<Res<crate::particle_render::ParticleSim>>,
 ) {
@@ -448,16 +497,30 @@ fn draw(
     let rows = [to_game(*cam_t.forward()), to_game(*cam_t.left())];
     let fx = level.0.particles.textures.as_ref().map(|t| t.fx_textures.as_slice());
     let water = &p.svc.water;
+    let owner = water.data.as_ref().map(std::sync::Arc::downgrade);
+    if !matches!((&st.grid_owner, &owner), (Some(old), Some(new)) if std::sync::Weak::ptr_eq(old, new)) {
+        st.grid_owner = owner;
+        st.grid_keys.clear();
+    }
     let cbs = &p.svc.draw_callbacks;
     let view = crate::particle_render::bsphere_view(cam_t, particles.map_or_else(|| crate::particle_render::view_tans(None), |s| s.view_tan));
     let all_visible = crate::visibomb_view::all_visible(Some(p));
     let registered = cbs.ties.iter().map(|e| (true, e)).chain(cbs.list1.iter().map(|e| (false, e)));
     let mut groups: Vec<Group> = Vec::new();
+    let half_rate = std::env::var("RC_HALF_RATE_SEA_ANIMATION").as_deref() == Ok("1");
     // The animated images of this tick, made once each.
     let mut made: Vec<GridAnim> = Vec::new();
     let mut anim = |a: GridAnim, st: &mut SeaDraw, images: &mut Assets<Image>| -> bool {
         if made.contains(&a) { return true; }
         let Some(frames) = level.0.sea.anim_frames.get(&a) else { return false };
+        if st.anim_images.get(&a).is_some_and(|h| images.get(h).is_none()) {
+            st.anim_images.remove(&a);
+            st.anim_ticks.remove(&a);
+        }
+        if st.anim_images.contains_key(&a) && !animation_due(st.anim_ticks.get(&a).copied(), counter, half_rate) {
+            made.push(a);
+            return true;
+        }
         grid_image(frames, a.period, counter, &mut st.pixels);
         let h = st.anim_images.entry(a).or_insert_with(|| {
             let mut img = Image::new_uninit(
@@ -469,7 +532,10 @@ fn draw(
             img.sampler = repeat_sampler();
             images.add(img)
         });
-        if let Some(mut img) = images.get_mut(&*h) { img.data = Some(st.pixels.clone()); }
+        if let Some(mut img) = images.get_mut(&*h) {
+            img.data = Some(st.pixels.clone());
+            st.anim_ticks.insert(a, counter);
+        }
         made.push(a);
         true
     };
@@ -491,8 +557,14 @@ fn draw(
                 // With 0x15f458 = 1 (the Visibomb's view) the set-up keeps the level fog and FOGCOL (`0x2c1978`).
                 let grid_fog = if missile { level_fog } else { TfragFog::new(&lf) };
                 let opaque = run.fix >= 0x61;
-                let prims = grid_prims(&g.grid, &g.module, gp.scale, run.z, if opaque { 0x80 } else { run.fix }, cam);
-                groups.push(Group { tex: Tex::Anim(ga), effect: (!opaque).then_some(Blend::Mix), fog: grid_fog, bias, prims });
+                let alpha = if opaque { 0x80 } else { run.fix };
+                let key = GridKey { port, scale: gp.scale.to_bits(), z: run.z.to_bits(), alpha,
+                    visible: visible_grid_blocks(&g.grid, run.z, cam) };
+                let slot = groups.len();
+                let retained = reusable_grid(&key, st.grid_keys.get(slot).and_then(Option::as_ref),
+                    st.slots.get(slot).and_then(Option::as_ref).is_some_and(|(_, mesh, _, _)| meshes.get(mesh).is_some()));
+                let prims = if retained { PrimBuf::default() } else { grid_prims(&g.grid, &g.module, gp.scale, run.z, alpha, cam) };
+                groups.push(Group { tex: Tex::Anim(ga), effect: (!opaque).then_some(Blend::Mix), fog: grid_fog, bias, prims, grid: Some((key, retained)) });
                 // Level 9's lava meshes (317's callback `0x2ef750`): the flows before the grid, the grid-textured ones
                 // after it with its image, fog and FIX.
                 for (j, set) in g.extras.iter().enumerate() {
@@ -503,15 +575,15 @@ fn draw(
             (SeaKind::Ocean, SeaData::Ocean(t)) => {
                 if m.pvars.len() < 0x30 { continue; }
                 for (j, (fxi, additive, prims)) in ocean_groups(&m.pvars, run, t, cam, rows).into_iter().enumerate() {
-                    groups.push(Group { tex: Tex::Fx(fxi, false), effect: Some(Blend::of(additive)), fog: level_fog, bias: bias + j as f32 * 0.25, prims });
+                    groups.push(Group { tex: Tex::Fx(fxi, false), effect: Some(Blend::of(additive)), fog: level_fog, bias: bias + j as f32 * 0.25, prims, grid: None });
                 }
             }
             (SeaKind::Hoven, SeaData::Hoven(h)) => {
                 if gs::hoven_group1_drawn(&m.pvars, &p.svc.volumes, cam) {
-                    groups.push(Group { tex: Tex::Fx(HOVEN_G1_FX, false), effect: None, fog: level_fog, bias, prims: strip_prims(&h.groups[0], run.g1_scroll, None) });
+                    groups.push(Group { tex: Tex::Fx(HOVEN_G1_FX, false), effect: None, fog: level_fog, bias, prims: strip_prims(&h.groups[0], run.g1_scroll, None), grid: None });
                 }
-                groups.push(Group { tex: Tex::Fx(HOVEN_FX[0], false), effect: None, fog: level_fog, bias: bias + 1.0, prims: strip_prims(&h.groups[1], run.scroll[0], None) });
-                groups.push(Group { tex: Tex::Fx(HOVEN_FX[1], true), effect: Some(Blend::Add), fog: level_fog, bias: bias + 2.0, prims: strip_prims(&h.groups[1], run.scroll[1], Some(h.fix2)) });
+                groups.push(Group { tex: Tex::Fx(HOVEN_FX[0], false), effect: None, fog: level_fog, bias: bias + 1.0, prims: strip_prims(&h.groups[1], run.scroll[0], None), grid: None });
+                groups.push(Group { tex: Tex::Fx(HOVEN_FX[1], true), effect: Some(Blend::Add), fog: level_fog, bias: bias + 2.0, prims: strip_prims(&h.groups[1], run.scroll[1], Some(h.fix2)), grid: None });
             }
             (SeaKind::GridSet, SeaData::GridSet(g)) => {
                 // 854's callback `0x2ea048`: the shared image and fog (`0x2a4818`), the gated records, the fog restore.
@@ -524,7 +596,7 @@ fn draw(
                 }
                 let lf = LevelFog { color: g.fog_rgb, near_dist: g.fog[0], far_dist: g.fog[1], near_intensity: g.fog[2], far_intensity: g.fog[3] };
                 // (`0x2a4818` has no Visibomb-view branch: the record's fog always.)
-                groups.push(Group { tex: Tex::Anim(g.anim), effect: (!opaque).then_some(Blend::Mix), fog: TfragFog::new(&lf), bias, prims });
+                groups.push(Group { tex: Tex::Anim(g.anim), effect: (!opaque).then_some(Blend::Mix), fog: TfragFog::new(&lf), bias, prims, grid: None });
             }
             (SeaKind::Pool(pm), SeaData::Pool(d)) => {
                 // 1903 / 1919's callbacks `0x31db50` / `0x31e930` (rc_game::water::sea::pool_ref): L0 (with the shimmer's
@@ -546,7 +618,7 @@ fn draw(
                 for k in 0..2 { passes.push((Tex::Fx(tex[2], false), Blend::Add, strip_prims(&d.layers[1], pr.l1[k], None))); }
                 if full { passes.push((Tex::Fx(tex[3], false), Blend::Add, strip_prims(&d.layers[2], pr.l2, None))); }
                 for (j, (t, b, prims)) in passes.into_iter().enumerate() {
-                    groups.push(Group { tex: t, effect: Some(b), fog: level_fog, bias: bias + j as f32 * 0.25, prims });
+                    groups.push(Group { tex: t, effect: Some(b), fog: level_fog, bias: bias + j as f32 * 0.25, prims, grid: None });
                 }
             }
             (SeaKind::TwoTex(_) | SeaKind::EnvOverlay | SeaKind::Reflect(_), SeaData::Meshes(set)) => {
@@ -558,19 +630,26 @@ fn draw(
     // Show the groups in slots 0.., hide the rest.
     let n = groups.len();
     for (k, g) in groups.into_iter().enumerate() {
+        if st.grid_keys.len() <= k { st.grid_keys.resize_with(k + 1, || None); }
+        let (grid_key, retained) = match g.grid { Some((key, retained)) => (Some(key), retained), None => (None, false) };
+        if grid_key.is_none() { st.grid_keys[k] = None; }
         let img = match g.tex {
             Tex::Fx(i, a) => fx_handle(st, &mut images, fx, i, a),
             Tex::Anim(a) => st.anim_images.get(&a).cloned(),
         };
         if st.slots.len() <= k { st.slots.push(None); }
-        let (Some(img), false) = (img, g.prims.is_empty()) else {
+        let (Some(img), false) = (img, !retained && g.prims.is_empty()) else {
             hide(&mut vis, &mut st.slots[k]);
             continue;
         };
         let params = match g.effect { None => FxPrimParams::opaque(), Some(Blend::Sub) => FxPrimParams::subtract(), Some(b) => FxPrimParams::blend(b == Blend::Add) };
         let effect = g.effect.is_some();
         if let Some((e, mesh, mat, shown)) = &mut st.slots[k] {
-            g.prims.update(&mut meshes, mesh);
+            if !retained {
+                let exists = meshes.get(&*mesh).is_some();
+                g.prims.update(&mut meshes, mesh);
+                st.grid_keys[k] = if exists { grid_key } else { None };
+            }
             let need = materials.get(&*mat).is_none_or(|m| m.texture != img || m.params.misc != params.misc || m.fog != g.fog || m.order != g.bias);
             if need {
                 if let Some(mut m) = materials.get_mut(&*mat) {
@@ -591,10 +670,16 @@ fn draw(
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
         g.prims.write(&mut mesh);
         let mesh = meshes.add(mesh);
-        let mat = materials.add(FxPrimMaterial { texture: img, fog: g.fog, params, order: g.bias });
+        let mat = materials.add(FxPrimMaterial { texture: img, fog: g.fog, params, order: g.bias,
+            #[cfg(feature = "vertex-data-textures")]
+            vertex_bank: dummy_bank.0.clone(),
+            #[cfg(feature = "vertex-data-textures")]
+            retained: false,
+        });
         let mut ec = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::IDENTITY, NoFrustumCulling, Visibility::Inherited, Name::new(format!("sea draw {k}"))));
         if effect { ec.insert(DisplayEffect); }
         st.slots[k] = Some((ec.id(), mesh, mat, true));
+        st.grid_keys[k] = grid_key;
     }
     for s in st.slots.iter_mut().skip(n) { hide(&mut vis, s); }
 }
@@ -609,6 +694,54 @@ fn hide(vis: &mut Query<&mut Visibility>, s: &mut Option<Slot>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_rate_animation_updates_on_first_bucket_change_and_reset() {
+        assert!(animation_due(None, 1, true));
+        assert!(!animation_due(Some(1), 3, true));
+        assert!(animation_due(Some(1), 5, true));
+        assert!(!animation_due(Some(5), 7, true));
+        assert!(animation_due(Some(5), 1, true));
+        assert!(animation_due(Some(3), 1, true));
+        assert!(animation_due(Some(1), 1, false));
+    }
+
+    #[test]
+    fn grid_reuse_requires_the_same_visible_blocks_and_live_mesh() {
+        let grid = rc_formats::sea::LiquidGrid {
+            addr: 0, origin: [0.0; 3], cull_dist2: 2500.0, cell: [10.0, 10.0], cells: [14, 7],
+            fog: [0.0; 4], fog_rgb: [0; 3], period: 1, flags: vec![1, 1],
+            colours: vec![[0; GRID_STRIP_LEN]; 2], tex: 0, frames: 1,
+        };
+        assert_eq!(visible_grid_blocks(&grid, 0.0, [35.0, 35.0, 0.0]), vec![0]);
+        assert_eq!(visible_grid_blocks(&grid, 0.0, [70.0, 35.0, 0.0]), vec![0, 1]);
+        assert_eq!(visible_grid_blocks(&grid, 0.0, [85.0, 35.0, 0.0]), vec![1]); // strict distance boundary
+        let key = GridKey { port: 0, scale: 1.0f32.to_bits(), z: 0.0f32.to_bits(), alpha: 32, visible: vec![0] };
+        assert!(reusable_grid(&key, Some(&key), true));
+        assert!(!reusable_grid(&key, Some(&key), false));
+        assert!(!reusable_grid(&key, None, true));
+        for changed in [
+            GridKey { port: 1, ..key.clone() },
+            GridKey { scale: 2.0f32.to_bits(), ..key.clone() },
+            GridKey { z: 1.0f32.to_bits(), ..key.clone() },
+            GridKey { alpha: 64, ..key.clone() },
+            GridKey { visible: vec![0, 1], ..key.clone() },
+            GridKey { visible: Vec::new(), ..key.clone() },
+        ] {
+            assert!(!reusable_grid(&changed, Some(&key), true));
+        }
+        let empty = GridKey { visible: Vec::new(), ..key };
+        assert!(!reusable_grid(&empty, Some(&empty), true));
+    }
+
+    #[test]
+    fn grid_owner_weak_token_detects_copy_on_write() {
+        let mut data = std::sync::Arc::new(rc_game::water::world::LevelWaterData::default());
+        let old = std::sync::Arc::downgrade(&data);
+        assert!(std::sync::Weak::ptr_eq(&old, &std::sync::Arc::downgrade(&data)));
+        std::sync::Arc::make_mut(&mut data).light_xy[0] = 1.0;
+        assert!(!std::sync::Weak::ptr_eq(&old, &std::sync::Arc::downgrade(&data)));
+    }
 
     #[test]
     fn tween_is_per_byte_and_truncates() {
@@ -629,5 +762,29 @@ mod tests {
         // tick 15: frames 1 → 0 at 0.5.
         grid_image(&f, 10, 15, &mut px);
         assert_eq!(&px[..4], &[50, 100, 20, 0x80]);
+    }
+
+    #[test]
+    fn weighted_palette_matches_per_pixel_blending() {
+        let indices_a: Vec<u8> = (0..4096).map(|i| (i * 37) as u8).collect();
+        let indices_b: Vec<u8> = (0..4096).map(|i| (i * 71 + i / 256) as u8).collect();
+        let palette_a: Vec<u8> = (0..1024).map(|i| (i * 13 + i / 4) as u8).collect();
+        let palette_b: Vec<u8> = (0..1024).map(|i| (i * 29 + i / 7) as u8).collect();
+        let frames = GridFrames { frames: vec![(indices_a, palette_a), (indices_b, palette_b)] };
+        for counter in [0, 1, 7, 15, 29, 30, 47, 59, 12345] {
+            let mut actual = Vec::new();
+            grid_image(&frames, 30, counter, &mut actual);
+            let q = counter / 30;
+            let t = counter as f32 / 30.0 - q as f32;
+            let (a, b) = (&frames.frames[(q % 2) as usize], &frames.frames[((q + 1) % 2) as usize]);
+            let mut expected = Vec::new();
+            for (&ia, &ib) in a.0.iter().zip(&b.0) {
+                for c in 0..3 {
+                    expected.push((a.1[4 * ia as usize + c] as f32 * (1.0 - t) + b.1[4 * ib as usize + c] as f32 * t) as u8);
+                }
+                expected.push(0x80);
+            }
+            assert_eq!(actual, expected, "tick {counter}");
+        }
     }
 }

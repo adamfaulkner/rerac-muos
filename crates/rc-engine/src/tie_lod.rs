@@ -32,6 +32,9 @@ use rc_formats::tfrag_light::ps2;
 pub const LOD_CULLED: u32 = 3;
 /// 256.0: the colour-weight scale (`lui at, 0x4380`).
 const F256: u32 = 0x4380_0000;
+/// Two 16-bit LOD/fog records per word fit 8192 instances in 16 KiB.
+#[cfg(feature = "vertex-data-textures")]
+pub const FIXED_LOD_BANK_CAPACITY: usize = 8192;
 
 /// What `TieProc` decides for one drawn instance: the packet list (`lod`) and VU1 qw4 = (k, −, z, w).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,6 +173,12 @@ pub struct TieLodState {
     #[cfg(feature = "vertex-data-textures")]
     cached_hist: [usize; 6],
     pub buffer: Handle<ShaderBuffer>,
+    #[cfg(feature = "vertex-data-textures")]
+    pub fixed_lod_bank: Handle<ShaderBuffer>,
+    #[cfg(feature = "vertex-data-textures")]
+    fixed_lod_bank_enabled: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    fixed_lod_bytes: Vec<u8>,
     inputs: Vec<TieLodInput>,
     /// Per instance (gameplay order): the load-time occlusion word, runtime tie +0x18.
     occl: Vec<OcclBits>,
@@ -203,6 +212,14 @@ impl TieLodState {
         data.extend_from_slice(&tail);
         // MAIN_WORLD too: rewritten every frame at the same size (see tfrag_lod).
         let buffer = buffers.add(ShaderBuffer::new(&data, RenderAssetUsages::default()));
+        #[cfg(feature = "vertex-data-textures")]
+        let (fixed_lod_bank, fixed_lod_bytes) = {
+            let bytes = vec![0u8; FIXED_LOD_BANK_CAPACITY * 2];
+            let mut bank = ShaderBuffer::new(&bytes, RenderAssetUsages::default());
+            bank.buffer_description.usage = bevy::render::render_resource::BufferUsages::UNIFORM
+                | bevy::render::render_resource::BufferUsages::COPY_DST;
+            (buffers.add(bank), bytes)
+        };
         let force_lod0 = std::env::var("RC_TIE_LOD").is_ok_and(|v| v.trim() == "0");
         let cpu_cull = !std::env::var("RC_TIE_CPU_CULL").is_ok_and(|v| v.trim() == "0");
         let n = inputs.len();
@@ -211,7 +228,14 @@ impl TieLodState {
             decision_cache: crate::world_lod_cache::DecisionCache::new("tie"),
             #[cfg(feature = "vertex-data-textures")]
             cached_hist: [0; 6],
-            buffer, inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], min_lods: vec![0; n], drawn_lods: vec![LOD_CULLED; n], draw_revision: 0, batches: Vec::new(), cpu_cull, tail }
+            buffer,
+            #[cfg(feature = "vertex-data-textures")]
+            fixed_lod_bank,
+            #[cfg(feature = "vertex-data-textures")]
+            fixed_lod_bank_enabled: false,
+            #[cfg(feature = "vertex-data-textures")]
+            fixed_lod_bytes,
+            inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], min_lods: vec![0; n], drawn_lods: vec![LOD_CULLED; n], draw_revision: 0, batches: Vec::new(), cpu_cull, tail }
     }
 
     /// crate::world_lights: the ties' nibble lists and the bank bytes, into the buffer after the instance words.
@@ -245,6 +269,12 @@ impl TieLodState {
 
     #[cfg(feature = "vertex-data-textures")]
     pub fn drawn_lod(&self, instance: usize) -> u32 { self.drawn_lods[instance] }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn enable_fixed_lod_bank(&mut self) {
+        assert!(self.inputs.len() <= FIXED_LOD_BANK_CAPACITY);
+        self.fixed_lod_bank_enabled = true;
+    }
 
     #[cfg(feature = "vertex-data-textures")]
     pub fn draw_revision(&self) -> u64 { self.draw_revision }
@@ -352,6 +382,11 @@ pub fn update_tie_lods(
     }
     let counts = crate::occlusion::CullCounts { occluded: hist[0], culled: hist[1], drawn: hist[2..].iter().sum() };
     if let Some(mut o) = occl { o.ties = counts; }
+    #[cfg(feature = "vertex-data-textures")]
+    if state.fixed_lod_bank_enabled {
+        pack_fixed_lods(&mut state.fixed_lod_bytes, &words);
+        crate::asset_write::set_buffer(&mut buffers, &state.fixed_lod_bank, &state.fixed_lod_bytes);
+    }
     let mut d = u32_bytes(&words);
     d.extend_from_slice(&state.tail);
     crate::asset_write::set_buffer(&mut buffers, &state.buffer, &d);
@@ -373,6 +408,18 @@ fn report_histogram(state: &mut TieLodState, hist: [usize; 6], now: f32, last_pr
 
 fn u32_bytes(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 
+/// Fixed baked props consume only the LOD byte and the fog byte in record x.
+#[cfg(feature = "vertex-data-textures")]
+fn pack_fixed_lods(bank: &mut [u8], words: &[u32]) {
+    assert_eq!(bank.len(), FIXED_LOD_BANK_CAPACITY * 2);
+    assert_eq!(words.len() % 4, 0);
+    assert!(words.len() / 4 <= FIXED_LOD_BANK_CAPACITY);
+    for (slot, record) in bank.chunks_exact_mut(2).zip(words.chunks_exact(4)) {
+        debug_assert!(record[0] <= u16::MAX as u32, "fixed tie LOD/fog exceeds 16 bits");
+        slot.copy_from_slice(&(record[0] as u16).to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +436,7 @@ mod tests {
                 sphere: [fwd.x*d, fwd.y*d, fwd.z*d, 1.0], dist: 720.0, dists: [10.0, 20.0, 30.0] });
             let fog = LevelFog { color: [0; 3], near_dist: 0.0, far_dist: 500_000.0, near_intensity: 255.0, far_intensity: 0.0 };
             let mut state = TieLodState::new(inputs.to_vec(), vec![OcclBits::ALWAYS; 3], fog, &mut buffers);
+            state.enable_fixed_lod_bank();
             state.decision_cache.set_enabled(cached);
             let entities: Vec<_> = (0..3).map(|_| app.world_mut().spawn(Visibility::Inherited).id()).collect();
             for (i, &entity) in entities.iter().enumerate() { state.set_entities(i, vec![entity]); }
@@ -430,12 +478,35 @@ mod tests {
             assert_eq!(x.draw_revision, y.draw_revision);
             assert_eq!(cached.world().resource::<Assets<ShaderBuffer>>().get(&x.buffer).unwrap().data,
                 fresh.world().resource::<Assets<ShaderBuffer>>().get(&y.buffer).unwrap().data, "frame{frame}: all LOD/fog/light bytes");
+            let xb = cached.world().resource::<Assets<ShaderBuffer>>();
+            let yb = fresh.world().resource::<Assets<ShaderBuffer>>();
+            let bank = xb.get(&x.fixed_lod_bank).unwrap().data.as_ref().unwrap();
+            assert_eq!(Some(bank), yb.get(&y.fixed_lod_bank).unwrap().data.as_ref(), "frame{frame}: fixed LOD/fog bank");
+            let records = xb.get(&x.buffer).unwrap().data.as_ref().unwrap();
+            for ii in 0..3 {
+                assert_eq!(&bank[ii * 2..ii * 2 + 2], &records[ii * 16..ii * 16 + 2], "frame{frame}: instance {ii}");
+            }
             for (&a, &b) in a.iter().zip(&b) {
                 assert_eq!(cached.world().get::<Visibility>(a), fresh.world().get::<Visibility>(b));
             }
         }
         assert!(cached.world().resource::<TieLodState>().decision_cache.window_hits() > 0);
         println!("tie LOD cache: fresh-exact bytes, revisions and visibility across camera/projection/detail/fog/minimum-LOD/light-tail/buffer changes");
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn fixed_lod_bank_packs_kerwan_and_capacity_boundaries() {
+        let mut bank = vec![0u8; FIXED_LOD_BANK_CAPACITY * 2];
+        let records: Vec<u32> = (0..FIXED_LOD_BANK_CAPACITY)
+            .flat_map(|i| [((i as u32 & 255) << 8) | (i as u32 & 3), 0, 0, 0]).collect();
+        pack_fixed_lods(&mut bank, &records);
+        for i in [0, 1, 7, 8, 4095, 4096, 5104, 8191] {
+            let packed = u32::from_le_bytes(bank[(i / 2) * 4..(i / 2) * 4 + 4].try_into().unwrap());
+            let decoded = (packed >> ((i & 1) * 16)) & 0xffff;
+            assert_eq!(decoded, records[i * 4], "instance {i}");
+        }
+        assert_eq!(bank.len(), 16 * 1024);
     }
 
     const D: [f32; 3] = [10.0, 20.0, 30.0];

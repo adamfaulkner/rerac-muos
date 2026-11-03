@@ -146,6 +146,18 @@ pub fn moby_proc(v: [f32; 3], r: f32, inp: &ProcInput) -> Result<ProcPick, Cull>
 /// MobyProc with the view's half-angle tangents `tans` (x, y; `UpdateViewContext` writes the frustum planes vf20 /
 /// vf22 from them: a flown ship's wider view, or the 16:9 frame, culls less at the sides).
 pub fn moby_proc_view(v: [f32; 3], r: f32, inp: &ProcInput, tans: (f32, f32)) -> Result<ProcPick, Cull> {
+    moby_proc_prepared(v, r, inp, prepare_view(tans))
+}
+
+/// Values shared by every moby tested against the same camera projection.
+#[derive(Clone, Copy)]
+pub struct PreparedView { tx: f32, ty: f32, kx: f32, ky: f32 }
+
+pub fn prepare_view((tx, ty): (f32, f32)) -> PreparedView {
+    PreparedView { tx, ty, kx: (1.0 + tx * tx).sqrt(), ky: (1.0 + ty * ty).sqrt() }
+}
+
+pub fn moby_proc_prepared(v: [f32; 3], r: f32, inp: &ProcInput, view: PreparedView) -> Result<ProcPick, Cull> {
     // The cap 0x15fff0: 500, 0x90 in the Visibomb's view (crate::visibomb_view::SHORT_FAR).
     let cap = if crate::visibomb_view::SHORT_FAR.load(std::sync::atomic::Ordering::Relaxed) { crate::visibomb_view::SHORT_MOBY_CAP } else { DRAW_DISTANCE_CAP };
     let dd = inp.draw_distance.min(cap);
@@ -154,8 +166,7 @@ pub fn moby_proc_view(v: [f32; 3], r: f32, inp: &ProcInput, tans: (f32, f32)) ->
     let near = NEAR - (v[2] + r);
     if far.is_sign_negative() { return Err(Cull::DrawDistance); }
     if !near.is_sign_negative() { return Err(Cull::Near); }
-    let (tx, ty) = tans;
-    let (kx, ky) = ((1.0 + tx * tx).sqrt(), (1.0 + ty * ty).sqrt());
+    let PreparedView { tx, ty, kx, ky } = view;
     if (tx * v[2] - (v[0].abs() - r * kx)).is_sign_negative() || (ty * v[2] - (v[1].abs() - r * ky)).is_sign_negative() {
         return Err(Cull::Frustum);
     }

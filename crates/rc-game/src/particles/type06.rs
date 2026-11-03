@@ -149,8 +149,9 @@ pub fn update(sys: &mut Particles, i: usize, _rng: &mut Rng) {
         sys.owners.get(m).map_or([0.0; 3], |o| o.rot)
     });
     let accel: V4 = [p(0), p(4), p(8), p(0xc)];
-    let pv: Vec<F> = (0..0xe0 / 4).map(|k| p(4 * k)).collect();
-    let q = |o: usize| pv[o / 4];
+    // The owner is stable while this particle record is updated. Read its
+    // pvars directly instead of copying all 56 float words per particle.
+    let q = |o: usize| owner.pf(o);
     let mut unported_collision = false;
 
     let r = &mut sys.pool.recs[i];
@@ -242,6 +243,16 @@ pub fn update(sys: &mut Particles, i: usize, _rng: &mut Rng) {
 /// the load pass and draws nothing (the savestate's stream: nothing between the last bolt and the first
 /// crate). Other levels skip the test, so their emitters spawn there.
 pub fn emitter_update(sys: &mut Particles, rng: &mut Rng, owner: usize, view: Option<&BSphereView>, level: u32) {
+    emitter_update_with_density(sys, rng, owner, view, level, false, 0);
+}
+
+/// Visual quality option: consume the same random stream and advance the
+/// emitter's timers, but keep half its generated sprites. Gameplay ticks and
+/// all non-emitter particles still run at their usual rate.
+fn emitter_update_with_density(
+    sys: &mut Particles, rng: &mut Rng, owner: usize, view: Option<&BSphereView>, level: u32,
+    half_density: bool, tick: u64,
+) {
     let o: &Owner = &sys.owners[owner];
     if level == 1 {
         let s = [o.pos[0], o.pos[1], o.pos[2], EMIT_RADIUS];
@@ -266,6 +277,15 @@ pub fn emitter_update(sys: &mut Particles, rng: &mut Rng, owner: usize, view: Op
         let o = &sys.owners[owner];
         let p = |off: usize| o.pf(off);
         let flags = o.pu32(0x70);
+        if half_density && (tick ^ owner as u64 ^ k as u64) & 1 != 0 {
+            // Both velocity branches consume three random values, in addition
+            // to three offsets, size and angle. Advance the shared stream
+            // without doing PS2 float math for a sprite we will not keep.
+            for _ in 0..8 { rng.rand(); }
+            k += 1;
+            if k >= sys.owners[owner].pvars[0xc4] as i32 { break; }
+            continue;
+        }
         let mut pos: V4 = [o.pos[0].to_bits(), o.pos[1].to_bits(), o.pos[2].to_bits(), o.pos[3].to_bits()];
         let neg = |x: F| x ^ ps2v::SIGN;
         let mut off: V4 = [
@@ -307,6 +327,15 @@ pub fn emitter_update(sys: &mut Particles, rng: &mut Rng, owner: usize, view: Op
 /// the owner. The cull, the spawn position, the velocity and the particles' flag reads (type 6 update) then see
 /// the live values.
 pub fn emitter_update_live(sys: &mut Particles, rng: &mut Rng, owner: usize, view: Option<&BSphereView>, level: u32, moby: &crate::moby_runtime::Moby) {
+    emitter_update_live_with_density(sys, rng, owner, view, level, moby, false, 0);
+}
+
+/// [`emitter_update_live`] with a deterministic half-density visual option.
+/// The live owner is synchronized even on a tick that emits no sprite.
+pub fn emitter_update_live_with_density(
+    sys: &mut Particles, rng: &mut Rng, owner: usize, view: Option<&BSphereView>, level: u32,
+    moby: &crate::moby_runtime::Moby, half_density: bool, tick: u64,
+) {
     let Some(o) = sys.owners.get_mut(owner) else { return };
     o.pos = moby.position;
     o.rot = [moby.rotation[0], moby.rotation[1], moby.rotation[2]];
@@ -314,7 +343,7 @@ pub fn emitter_update_live(sys: &mut Particles, rng: &mut Rng, owner: usize, vie
         o.pvars[0x70..0x74].copy_from_slice(&moby.pvars[0x70..0x74]);
         o.pvars[0x80..0x8c].copy_from_slice(&moby.pvars[0x80..0x8c]);
     }
-    emitter_update(sys, rng, owner, view, level);
+    emitter_update_with_density(sys, rng, owner, view, level, half_density, tick);
 }
 
 #[cfg(test)]
@@ -389,6 +418,30 @@ mod tests {
         assert_eq!(rec::i16(r, 0xa), 150);
         assert_eq!(rec::u32(r, 4), 0xff26_2626, "RGBA = trunc(0.15·255) ×3, A = trunc(1·255)");
         assert_eq!(&r[0x38..0x3c], &[0x66, 0x66, 0x66, 0], "low bytes of trunc(0.15·65535) = 9830 = 0x2666");
+    }
+
+    #[test]
+    fn half_density_preserves_emitter_timing_and_game_random_stream() {
+        for flags in [0, 0x1000, 0x2000, 0x4000, 0x5000, 0x7000] {
+            let (mut full, mut half) = (system(), system());
+            let (mut a, mut b) = (Rng::new(), Rng::new());
+            a.srand(1234);
+            b.srand(1234);
+            full.owners[0].set_pu32(0x70, flags);
+            half.owners[0].set_pu32(0x70, flags);
+            let view = seeing();
+            for tick in 0..12 {
+                // The stock owner waits many ticks between bursts; force the
+                // same ready state to exercise both emission phases.
+                full.owners[0].set_pu32(0xc8, 0);
+                half.owners[0].set_pu32(0xc8, 0);
+                emitter_update_with_density(&mut full, &mut a, 0, Some(&view), 1, false, tick);
+                emitter_update_with_density(&mut half, &mut b, 0, Some(&view), 1, true, tick);
+                assert_eq!(a.state, b.state, "flags {flags:#x}: reduced visuals must preserve gameplay RNG");
+                assert_eq!(full.owners[0].pvars, half.owners[0].pvars, "flags {flags:#x}: emitter timers must advance every tick");
+            }
+            assert!(0 < half.pool.count && half.pool.count < full.pool.count);
+        }
     }
 
     #[test]

@@ -472,6 +472,22 @@ impl LevelAudio {
         music_files: &[Option<Vec<u8>>; 15],
         collision: Option<Collision>,
     ) -> rc_formats::buf::Result<Self> {
+        Self::from_parts_shared(sound_bank, core_index, core, core_data, gameplay,
+            level_header, music_files, collision.map(Arc::new))
+    }
+
+    /// The same loader when an immutable level owner already shares the mesh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_shared(
+        sound_bank: &[u8],
+        core_index: &[u8],
+        core: &rc_formats::level::LevelCore,
+        core_data: &[u8],
+        gameplay: &[u8],
+        level_header: &[u8],
+        music_files: &[Option<Vec<u8>>; 15],
+        collision: Option<Arc<Collision>>,
+    ) -> rc_formats::buf::Result<Self> {
         use rc_formats::sound_bank as sb;
         let bank = Arc::new(sb::parse_bank(sound_bank)?);
         let mut sounds = sb::parse_level_sounds(core_index, core, core_data)?;
@@ -488,7 +504,7 @@ impl LevelAudio {
             if let Some(bytes) = &music_files[k] { *m = Some(Arc::new(MusicTrack::from_vag(bytes)?)); }
         }
         let env_points = sb::parse_env_sample_points(gameplay)?;
-        Ok(LevelAudio { bank, sounds, instances, instance_pvars, music, env_points, collision: collision.map(Arc::new) })
+        Ok(LevelAudio { bank, sounds, instances, instance_pvars, music, env_points, collision })
     }
 }
 

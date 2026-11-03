@@ -395,6 +395,19 @@ bound. Do not report it as the complete remaining memory gap.
 
 ## Device storage and cleanup
 
+On 2026-10-21, the original 3,674,438,545-byte fixture transfer archive in
+owned SD2 stage `20261017T203451Z-device-data-stage-b191ebdeb4fc` was reclaimed
+after successful publication of the shared dataset. The stage manifest itself
+marked this exact run disposable after publication. Guarded cleanup
+`20261021T025008Z-data-stage-cleanup-80ef5ba93eaf` checked the original
+complete checksum receipt, exact stage manifest, preserved host archive,
+published dataset, actual mounted SD2, idle native menu and absence of owned
+processes/loops. Only `fixtures.tar.gz` was removed; four cleanup receipts were
+retrieved and SHA256-verified. Available SD2 rose from 86,867,968 to
+3,761,176,576 B. The host archive remains available for future local decoding;
+the published device dataset, all stage metadata, releases and user files stay
+intact. No fixture archive or dataset was rehashed for this cleanup.
+
 Current exact-path inventories and cleanup receipts are listed in the
 [handoff](codex-handoff.md#exact-cleanup-and-next-action). On October20, one
 published/backed-up39,962,861B archive and four completed55,398,400B runtime
@@ -508,6 +521,13 @@ Keep automated-test settings/cards/cache inside that run; never use `userdata/`
 for tests. Reuse verified immutable candidates instead of scattering duplicate
 binaries. Put temporary payloads, downloads and logs in the run's scratch/log
 directories on SD2. Stream captures directly to host evidence when possible.
+For disposable deployment delta members only, the receiver may use a unique,
+bounded `/dev/shm` tmpfs directory when it is mounted, has capacity and memory
+headroom, and swap is disabled. The manifest records its exact path; normal
+success and handled failures clean it up. An interrupted receiver can leave
+that path until it is explicitly removed or the device reboots. This is
+volatile RAM, not SD1: releases, decoded output, logs and user data remain on
+SD2. If the RAM checks fail, use the run's SD2 scratch directory.
 
 Any launcher file required outside this tree must be placed on SD2 through the
 verified PortMaster integration and listed explicitly in the manifest. Do not
@@ -586,7 +606,7 @@ under `/mnt/sdcard/rerac/lab/runs/`, with corresponding host evidence:
 | `20261017T193419Z-device-vertex-data-upload-42965bed2ea7` | Frozen integer-word probe deployment metadata; retrieved |
 | `20261017T201353Z-device-memory-c799b5c49d63` | Passing stock-kernel allocation/contained-OOM prerequisite; all 19 files (961,577 bytes), manifests, hashes and logs inventoried/retrieved; private mounts/groups and owned processes gone |
 | `20261017T202551Z-device-data-30f31de36b16` | Failed first stream, SSH 255/ReadError; complete read-only inventory now records 55 files / 5,651,935 bytes, hashes/manifest/result retained; separate partial payload, no published dataset dependency |
-| `20261017T203451Z-device-data-stage-b191ebdeb4fc` | Verified USB MTP archive stage; all 3,674,438,545 archive bytes match SHA-256, full three-file inventory (3,674,885,476 bytes) retrieved/hashed; preserve for future local decoding, not a published dataset |
+| `20261017T203451Z-device-data-stage-b191ebdeb4fc` | Verified USB MTP archive stage; all 3,674,438,545 archive bytes matched SHA-256 and the published dataset passed. The exact duplicate archive was removed in guarded cleanup `20261021T025008Z`; stage metadata and the original host archive remain for future decoding. |
 | `20261017T213033Z-device-data-ecc284e49a7d` | Passing local decode/publication of complete shared dataset; upload run now only three metadata files / 1,130,889 bytes, all retrieved/hash-checked; incoming renamed to shared dataset |
 | `20261017T213921Z-deploy-stage-42d640e260b1` | Game candidate USB archive stage, three files / 51,237,722 bytes; archive hash verified by passing local finalization 214146, metadata retrieved; exact stage disposable after review, preserve shared release |
 | `20261017T214046Z-deploy-stage-e0d6ec484cc8` | Runtime USB archive stage, three files / 560,153 bytes; archive hash verified by passing finalization 214250, metadata retrieved; exact stage disposable after review, preserve shared release |

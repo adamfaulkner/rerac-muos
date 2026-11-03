@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tarfile
 import time
 
@@ -72,6 +73,32 @@ def unpack_payload(output, files, stream, *, validator=validate_files):
         raise ValueError("Deployment archive is incomplete")
 
 
+def volatile_delta_root(wire_bytes):
+    """Use bounded, unswapped RAM for disposable delta members when available."""
+    if wire_bytes > 16 * 1024 * 1024:
+        return None, 'delta exceeds RAM staging limit'
+    root = Path('/dev/shm')
+    try:
+        mounts = Path('/proc/mounts').read_text().splitlines()
+        if root.is_symlink() or not any(len(parts) >= 3 and parts[1:3] == ['/dev/shm', 'tmpfs']
+                                        for line in mounts if (parts := line.split())):
+            return None, 'RAM staging tmpfs is unavailable'
+        mem = {}
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] in ('MemAvailable:', 'SwapTotal:'):
+                mem[fields[0][:-1]] = int(fields[1]) * 1024
+        # Allow for the decoder's 256 MiB window, mapped base and other work.
+        if mem.get('SwapTotal') != 0 or mem.get('MemAvailable', 0) < wire_bytes + 384 * 1024 * 1024:
+            return None, 'RAM staging requires no swap and sufficient memory headroom'
+        space = os.statvfs(root)
+        if space.f_bavail * space.f_frsize < wire_bytes + 8 * 1024 * 1024:
+            return None, 'RAM staging tmpfs has insufficient free space'
+        return root, None
+    except (OSError, ValueError):
+        return None, 'RAM staging capacity is unavailable'
+
+
 class HashedReader:
     def __init__(self, source, maximum):
         self.source, self.maximum = source, maximum
@@ -103,6 +130,20 @@ def verify_release(release, files, release_id, digest):
     receipt = json.loads((release / "deployment.json").read_text())
     if receipt.get("kind") != "rerac-immutable-device-release" or receipt.get("release_id") != release_id or receipt.get("files") != files or receipt.get("device_path") != str(release):
         raise ValueError("Existing release receipt differs; refusing reuse/execution")
+
+
+def reuse_release_receipt(release, files, release_id):
+    """Reuse a published release's recorded manifest without rereading payloads."""
+    validate_files(files)
+    if release.is_symlink() or not release.is_dir():
+        raise ValueError('Recorded release is missing or a symlink')
+    path = release / 'deployment.json'
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Recorded release receipt is missing or a symlink')
+    receipt = json.loads(path.read_text())
+    if (receipt.get('kind') != 'rerac-immutable-device-release' or receipt.get('release_id') != release_id
+            or receipt.get('files') != files or receipt.get('device_path') != str(release)):
+        raise ValueError('Recorded release receipt differs')
 
 
 def stage_archive(request, collect, helpers):
@@ -174,14 +215,21 @@ def deploy(request, collect, source, helpers):
     if release.is_symlink():
         raise ValueError("Deployment release is a symlink")
     if release.exists() and not verify_only:
-        verify_release(release, files, release_id, helpers["digest"])
-        return {"schema": 1, "passed": True, "reused": True, "device_path": str(release), "release_id": release_id}
+        if request.get('reuse_recorded_inputs') is True:
+            reuse_release_receipt(release, files, release_id)
+        else:
+            verify_release(release, files, release_id, helpers["digest"])
+        return {"schema": 1, "passed": True, "reused": True, "device_path": str(release), "release_id": release_id,
+                "content_reverified": request.get('reuse_recorded_inputs') is not True}
     delta_base = None
     timings = {}
     if delta is not None:
         started = time.monotonic()
         delta_base = release.parent / ('sha256-' + delta['base_release_id'])
-        verify_release(delta_base, delta['base_files'], delta['base_release_id'], helpers['digest'])
+        if request.get('reuse_recorded_inputs') is True:
+            reuse_release_receipt(delta_base, delta['base_files'], delta['base_release_id'])
+        else:
+            verify_release(delta_base, delta['base_files'], delta['base_release_id'], helpers['digest'])
         timings['verify_base_seconds'] = time.monotonic() - started
     available = os.statvfs(helpers["SD2"])
     wire_bytes = sum(row['size'] for row in delta['transport_files'].values()) if delta is not None else 0
@@ -193,21 +241,47 @@ def deploy(request, collect, source, helpers):
     run.mkdir(exist_ok=False)
     incoming = run / "incoming"
     incoming.mkdir()
+    ram_payload = None
+    staging = None
+    if delta is not None:
+        ram_root, reason = volatile_delta_root(wire_bytes)
+        if ram_root is not None:
+            planned = ram_root / ('rerac-delta-' + run.name)
+            if planned.exists() or planned.is_symlink():
+                reason = 'RAM staging path is already occupied'
+            else:
+                ram_payload = planned
+        staging = {'medium': 'tmpfs' if ram_payload else 'sd2', 'bytes': wire_bytes,
+                   'path': str(ram_payload) if ram_payload else str(run / 'delta-payload'),
+                   'fallback_reason': reason}
     helpers["json_file"](run / "manifest.json", {
         "schema": 1, "kind": "rerac-owned-device-run", "purpose": "Delta decoder qualification; no publication or game execution" if verify_only else "Immutable candidate upload; no execution or presentation",
         "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "device_path": str(run),
         "host_evidence": request["host_evidence"], "mount": mount, "release_id": release_id,
-        "owned_paths": ["manifest.json", "inventory.json", "result.json", "incoming/", *(['delta-payload/', *(hashlib.sha256(name.encode()).hexdigest()[:16] + '.decode.log' for name, op in delta['operations'].items() if op['mode'] in ('patch', 'zstd'))] if delta is not None else [])],
+        "owned_paths": ["manifest.json", "inventory.json", "result.json", "incoming/", *(['delta-payload/', 'delta-staging-fallback.json', *(hashlib.sha256(name.encode()).hexdigest()[:16] + '.decode.log' for name, op in delta['operations'].items() if op['mode'] in ('patch', 'zstd'))] if delta is not None else [])],
+        "delta_staging": staging,
         "intended_release": str(release), "files": files,
         "cleanup": "Only this run and its incomplete incoming payload are disposable; a successfully published release has its own deployment receipt and may be referenced by other runs",
     })
     helpers["json_file"](run / "inventory.json", fresh)
+    ram_created = False
+    cleanup_error = None
     try:
         started = time.monotonic()
         reader = HashedReader(source, request["archive_size"])
         if delta is not None:
-            payload = run / 'delta-payload'
-            payload.mkdir()
+            payload = ram_payload if ram_payload else run / 'delta-payload'
+            if ram_payload is not None:
+                try:
+                    payload.mkdir(mode=0o700, exist_ok=False)
+                    ram_created = True
+                except OSError:
+                    payload = run / 'delta-payload'
+                    staging.update(medium='sd2', path=str(payload), fallback_reason='RAM staging directory could not be created')
+                    helpers['json_file'](run / 'delta-staging-fallback.json', staging)
+                    payload.mkdir()
+            else:
+                payload.mkdir()
             unpack_payload(payload, delta['transport_files'], reader, validator=lambda rows: validate_files(rows) if rows else 0)
         else:
             unpack_payload(incoming, files, reader)
@@ -231,5 +305,20 @@ def deploy(request, collect, source, helpers):
         result = {"schema": 1, "passed": True, "reused": False, 'verification_only': verify_only, "device_path": str(run if verify_only else release), "release_id": release_id, "upload_run": str(run), "bytes": total, 'transport_bytes': request['archive_size'], 'delta_base': delta['base_release_id'] if delta is not None else None, 'timings': timings}
     except Exception as error:
         result = {"schema": 1, "passed": False, "device_path": str(run), "error": f"{type(error).__name__}: {error}"}
+    finally:
+        if ram_created:
+            try:
+                shutil.rmtree(ram_payload)
+                staging['cleaned'] = True
+            except OSError as error:
+                staging['cleaned'] = False
+                cleanup_error = str(error)
+                staging['cleanup_error'] = cleanup_error
+    if cleanup_error is not None:
+        result['published'] = result.get('passed', False) and not verify_only
+        result['passed'] = False
+        result['error'] = 'RAM staging cleanup failed: ' + cleanup_error
+    if staging is not None:
+        result['delta_staging'] = staging
     helpers["json_file"](run / "result.json", result)
     return result

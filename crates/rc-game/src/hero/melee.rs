@@ -734,13 +734,23 @@ pub struct MeleeTarget {
 
 /// The target list `list` (0x1abe80, `crate::targeting::target_list`) as [`MeleeTarget`]s (the mobys with a record).
 pub fn melee_targets(table: &MobyTable, list: &[MobyId]) -> Vec<MeleeTarget> {
+    collect_melee_targets(table, list, false)
+}
+
+/// Build the same target list directly from the run list, preserving its order and duplicates.
+pub(crate) fn melee_targets_from_run_list(table: &MobyTable, list: &[MobyId]) -> Vec<MeleeTarget> {
+    collect_melee_targets(table, list, true)
+}
+
+fn collect_melee_targets(table: &MobyTable, list: &[MobyId], targetable_only: bool) -> Vec<MeleeTarget> {
     list.iter()
         .filter_map(|&id| {
             let m = table.mobys.get(id)?;
-            let health = crate::targeting::record_health(m)?;
-            let pos = [m.position[0], m.position[1], m.position[2]];
             let targetable = m.mode & crate::moby_runtime::mode::TARGETABLE != 0;
+            if targetable_only && !targetable { return None; }
             let r = crate::targeting::record(m)?;
+            let health = f32::from_le_bytes(m.pvars[r..r + 4].try_into().unwrap());
+            let pos = [m.position[0], m.position[1], m.position[2]];
             let look = [0x38, 0x39, 0x3a].map(|o| m.pvars.get(r + o).copied().unwrap_or(0));
             Some(MeleeTarget { id, pos, health, targetable, is_crate: (0..=40).contains(&(m.o_class as i32 - 500)), look })
         })
@@ -835,6 +845,33 @@ mod tests {
     use crate::pad::PadInput;
     use crate::rng::Rng;
     use rc_formats::moby_anim::{AnimState, MobyAnimClass};
+
+    #[test]
+    fn direct_melee_targets_preserve_filtered_order_and_duplicates() {
+        let mut a = crate::moby_runtime::Moby::zeroed();
+        a.mode = crate::moby_runtime::mode::TARGETABLE | 0x20;
+        a.o_class = 500;
+        a.pvars = vec![0; 0x50];
+        a.pvars[0..4].copy_from_slice(&4u32.to_le_bytes());
+        a.pvars[4..8].copy_from_slice(&12.5f32.to_le_bytes());
+        a.pvars[0x3c..0x3f].copy_from_slice(&[8, 9, 10]);
+        let mut b = a.clone();
+        b.mode &= !crate::moby_runtime::mode::TARGETABLE;
+        let mut c = a.clone();
+        c.pvars.truncate(8); // invalid record, even though the pointer is present
+        let mut d = a.clone();
+        d.o_class = 42;
+        let table = MobyTable::new(vec![a, b, c, d], 0);
+        let order = [3, 1, 0, 3, 2, 999];
+        let expected = melee_targets(&table, &crate::targeting::target_list(&table, &order));
+        let actual = melee_targets_from_run_list(&table, &order);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.iter().map(|t| t.id).collect::<Vec<_>>(), [3, 0, 3]);
+        assert_eq!(actual[1].look, [8, 9, 10]);
+        assert!(actual[1].is_crate);
+        assert_eq!(actual[1].health, 12.5);
+        assert!(!melee_targets(&table, &[1])[0].targetable);
+    }
 
     /// A data-free animation whose readout the tests can follow: `set_anim` blends for `blend` ticks (the
     /// readout jumps to the target frame), then the readout advances by the playback speed per tick; a

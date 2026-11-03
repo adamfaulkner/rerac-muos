@@ -37,6 +37,7 @@ mod ecs_memory;
 mod heap_reclaim;
 mod mask_order;
 mod display;
+mod direct_present;
 mod display_blend;
 mod disc_source;
 mod fly_cam;
@@ -272,6 +273,8 @@ fn main() -> anyhow::Result<AppExit> {
     .add_systems(Update, report_fps);
     #[cfg(feature = "vertex-data-textures")]
     app.add_plugins(world_indices::WorldIndicesPlugin);
+    #[cfg(feature = "vertex-data-textures")]
+    disable_unused_picking(&mut app);
     // RC_RENDER_DIAG=1: Bevy's per-pass render timings (CPU only on Metal) and the views rendered, logged every 5 s.
     if std::env::var("RC_RENDER_DIAG").is_ok_and(|v| v.trim() == "1") {
         app.add_plugins((
@@ -293,8 +296,24 @@ fn main() -> anyhow::Result<AppExit> {
         app.insert_resource(ScreenshotRequest { path: path.into(), delay: Duration::from_secs_f32(secs), min_frames: 30 })
             .add_systems(Update, take_screenshot);
     }
+    // Last main plugin; its render sub-app plugin wraps systems after all
+    // render sub-app finish hooks have registered their systems.
+    app.add_plugins(performance::WholeSystemTimingPlugin);
     // Preserve Bevy's error status for the launcher and lab controller.
     Ok(app.run())
+}
+
+/// Gameplay, menus and the fly camera read raw keyboard, mouse and gamepad
+/// input. No ReRAC system consumes Bevy pointer hits or interactions, so the
+/// picking backends need not scan UI and sprite entities each frame.
+#[cfg(feature = "vertex-data-textures")]
+fn disable_unused_picking(app: &mut App) {
+    app.world_mut().resource_mut::<bevy::picking::PickingSettings>().is_enabled = false;
+    let mut input = app.world_mut().resource_mut::<bevy::picking::input::PointerInputSettings>();
+    input.is_mouse_enabled = false;
+    input.is_touch_enabled = false;
+    app.configure_sets(PreUpdate, bevy::picking::PickingSystems::Backend.run_if(|| false));
+    println!("picking: unused pointer processing and UI/sprite backends disabled; raw controls active");
 }
 
 fn report_startup_assets(

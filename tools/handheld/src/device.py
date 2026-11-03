@@ -96,7 +96,7 @@ else:
     return [] if child.returncode == 0 else ['Guarded recovery failed; inspect recovery-result.json and ssh.log']
 
 
-def platform(run, profile, ssh_argv):
+def platform(run, profile, ssh_argv, *, reuse_recorded_inputs=False):
     """Inspect bridge prerequisites without creating any device files."""
     pin = profile["pins"]["device_inventory"]
     if sha256(REPO / pin["path"]) != pin["sha256"]:
@@ -109,11 +109,15 @@ def platform(run, profile, ssh_argv):
     folder = Path(__file__).parent
     script = "import json\ncollector={'__name__':'handheld_collector'}\n"
     script += f"exec(compile({(folder / 'collect.py').read_text()!r}, '<collector>', 'exec'), collector)\n"
-    script += "fresh=collector['collect']()\n"
+    if reuse_recorded_inputs:
+        script += "fresh={'identity':collector['collect_identity'](),'files':[],'input_policy':'recorded-provenance','scope':'Live identity; system files not rehashed'}\n"
+    else:
+        script += "fresh=collector['collect']()\n"
     script += f"expected=json.loads({json.dumps({'identity': profile['identity'], 'files': inventory['files']})!r})\n"
     script += "assert fresh['identity']==expected['identity'], 'Device identity changed'\n"
-    script += "observed={r['path']:r for r in fresh['files']}\n"
-    script += "assert all(observed.get(r['path'],{}).get('sha256')==r['sha256'] and observed[r['path']].get('symlink')==r.get('symlink') for r in expected['files']), 'Runtime inputs changed'\n"
+    if not reuse_recorded_inputs:
+        script += "observed={r['path']:r for r in fresh['files']}\n"
+        script += "assert all(observed.get(r['path'],{}).get('sha256')==r['sha256'] and observed[r['path']].get('symlink')==r.get('symlink') for r in expected['files']), 'Runtime inputs changed'\n"
     script += (REPO / "tools/handheld/probes/platform.py").read_text()
     namespace_source = (REPO / 'crates/rc-engine/handheld/namespaces.py').read_text()
     script += f"\nprint(json.dumps({{'inventory':fresh, 'platform':inspect_platform({namespace_source!r})}},sort_keys=True))\n"

@@ -17,6 +17,7 @@ from runner import a53_command, target_environment
 
 
 TARGET = "aarch64-unknown-linux-gnu"
+WATER_DISABLE_CAPABILITY = "water-disable-safe-v1"
 
 
 def copy_licenses(stage):
@@ -125,7 +126,7 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False):
             raise ValueError(f"Unexpected symlink in candidate: {path}")
         if path.is_file():
             files[str(path.relative_to(stage))] = {"sha256": sha256(path), "size": path.stat().st_size}
-    write_json(stage / "build-info.json", {"schema": 1, "kind": "handheld-engine-candidate", "target": TARGET, "cpu": "cortex-a53", "version": version, "features": features, "optimization": optimization, "capabilities": ["global-egl-loader-v1", "normal-clock-performance-v1"], "profile_id": profile["id"], "profile_sha256": sha256(run / "profile.json"), "source_sha256": sha256(run / "source.json"), "files": files, "symbols": {"path": str(symbols), "sha256": sha256(symbols)}, "status": "Build candidate only; ABI, graphics and complete package license closure require their own gates"})
+    write_json(stage / "build-info.json", {"schema": 1, "kind": "handheld-engine-candidate", "target": TARGET, "cpu": "cortex-a53", "version": version, "features": features, "optimization": optimization, "capabilities": ["global-egl-loader-v1", "normal-clock-performance-v1", WATER_DISABLE_CAPABILITY], "profile_id": profile["id"], "profile_sha256": sha256(run / "profile.json"), "source_sha256": sha256(run / "source.json"), "files": files, "symbols": {"path": str(symbols), "sha256": sha256(symbols)}, "status": "Build candidate only; ABI, graphics and complete package license closure require their own gates"})
     runtime = json.loads((REPO / profile["pins"]["runtime_rootfs"]["path"]).read_text())
     return audit(product, runtime, run / "elf-closure")
 

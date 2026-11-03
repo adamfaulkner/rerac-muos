@@ -336,17 +336,251 @@ pub fn coll_line_m(mesh: &Collision, scene: Option<&MobyScene>, p0: [f32; 3], p1
     let fl = flags.0;
     let (a, b) = (p0.map(f32::to_bits), p1.map(f32::to_bits));
     if !in_world(a, b) { return None; }
+    if let Some(result) = line_cache::query(mesh, scene, a, b, fl, ignore) { return result; }
     let a1024 = vmuls(a, K1024);
     let b1024 = vmuls(b, K1024);
     let list = line_cell_list(a1024, b1024)?;
     let d = vsub(b1024, a1024); // vf13
     let mut best_t = ONE; // vf24.x
-    let mut best = if fl & 0x1 != 0 { None } else { line_world(mesh, fl, a1024, b1024, d, &list, &mut best_t) };
+    let mut best = if fl & 0x1 != 0 { None } else {
+        let sample = line_profile::start(mesh, a, b, fl);
+        let best = line_world(mesh, fl, a1024, b1024, d, &list, &mut best_t);
+        if let Some((start, repeated)) = sample { line_profile::finish(start, repeated); }
+        best
+    };
     if let Some(sc) = scene {
         best = mobys::line_pass(sc, fl, a1024, b1024, d, &list, ignore, &mut best_t, best);
     }
     best.map(|b| output(b, best_t, None))
 }
+
+/// Only a caller that owns the immutable level mesh may enable this cache.
+/// A strong Arc held with the entries prevents in-place mutation through
+/// Arc::get_mut; Arc::make_mut creates a different identity on the next scope.
+pub fn immutable_line_cache_scope(mesh: &std::sync::Arc<Collision>) -> line_cache::Scope {
+    line_cache::Scope::new(mesh)
+}
+
+mod line_cache {
+    use super::*;
+    use std::{cell::RefCell, collections::HashMap, marker::PhantomData, rc::Rc, sync::Arc};
+
+    const MAX_ENTRIES: usize = 512;
+    const MAX_CELLS: usize = 16;
+    // A vertical ground probe can cross the whole 256-cell world. Keep the
+    // existing cache's worst-case cell budget rather than growing it for those
+    // long rays, evicting old entries when necessary.
+    const MAX_VERTICAL_CELLS: usize = 256;
+    const MAX_TOTAL_CELLS: usize = MAX_ENTRIES * MAX_CELLS;
+    type Key = [u32; 7];
+
+    #[derive(Clone)]
+    struct Seed {
+        a: V3, b: V3, d: V3,
+        cells: Arc<[(F, [i32; 3])]>,
+        best_t: F, best: Option<Best>,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        mesh: Option<Arc<Collision>>,
+        active: bool,
+        entries: HashMap<Key, (Seed, u64)>,
+        cells: usize,
+        clock: u64,
+        ticks: u32,
+        hits: u64,
+        misses: u64,
+        long: u64,
+        evictions: u64,
+    }
+
+    thread_local! { static CACHE: RefCell<Cache> = RefCell::new(Cache::default()); }
+
+    /// Thread-local scope: raw mutable test fixtures never opt in.
+    pub struct Scope { _not_send: PhantomData<Rc<()>> }
+    impl Scope {
+        pub fn new(mesh: &Arc<Collision>) -> Self {
+            CACHE.with(|slot| {
+                let mut cache = slot.borrow_mut();
+                if !cache.mesh.as_ref().is_some_and(|old| Arc::ptr_eq(old, mesh)) {
+                    cache.entries.clear();
+                    cache.cells = 0;
+                    cache.mesh = Some(mesh.clone());
+                    cache.clock = 0;
+                    cache.ticks = 0;
+                    (cache.hits, cache.misses, cache.long, cache.evictions) = (0, 0, 0, 0);
+                }
+                debug_assert!(!cache.active, "nested immutable line cache scope");
+                cache.active = true;
+                cache.ticks += 1;
+                if cache.ticks == 120 && std::env::var("RC_CPU_DIAGNOSTICS").as_deref() == Ok("1") {
+                    println!("performance static-line cache: {} hits, {} misses, {} long rays, {} evictions, {} entries / 120 ticks",
+                        cache.hits, cache.misses, cache.long, cache.evictions, cache.entries.len());
+                    cache.ticks = 0;
+                    (cache.hits, cache.misses, cache.long, cache.evictions) = (0, 0, 0, 0);
+                }
+            });
+            Self { _not_send: PhantomData }
+        }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) { CACHE.with(|slot| slot.borrow_mut().active = false); }
+    }
+
+    fn lookup(mesh: &Collision, key: Key) -> Option<Option<Seed>> {
+        CACHE.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            if !cache.active || !cache.mesh.as_ref().is_some_and(|owner| std::ptr::eq(owner.as_ref(), mesh)) {
+                return None;
+            }
+            cache.clock = cache.clock.wrapping_add(1);
+            let clock = cache.clock;
+            if let Some((seed, used)) = cache.entries.get_mut(&key) {
+                *used = clock;
+                let seed = seed.clone();
+                cache.hits += 1;
+                Some(Some(seed))
+            } else {
+                cache.misses += 1;
+                Some(None)
+            }
+        })
+    }
+
+    fn insert(key: Key, seed: Seed) {
+        CACHE.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            let vertical = key[0] == key[3] && key[1] == key[4];
+            let limit = if vertical { MAX_VERTICAL_CELLS } else { MAX_CELLS };
+            if seed.cells.len() > limit { cache.long += 1; return; }
+            while cache.entries.len() >= MAX_ENTRIES || cache.cells + seed.cells.len() > MAX_TOTAL_CELLS {
+                if let Some((&oldest, _)) = cache.entries.iter().min_by_key(|(_, (_, used))| *used) {
+                    let removed = cache.entries.remove(&oldest).unwrap();
+                    cache.cells -= removed.0.cells.len();
+                    cache.evictions += 1;
+                } else {
+                    return;
+                }
+            }
+            let clock = cache.clock;
+            cache.cells += seed.cells.len();
+            cache.entries.insert(key, (seed, clock));
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(a: [f32; 3], b: [f32; 3], flags: QueryFlags) -> bool {
+        let a = a.map(f32::to_bits);
+        let b = b.map(f32::to_bits);
+        let key = [a[0], a[1], a[2], b[0], b[1], b[2], flags.0];
+        CACHE.with(|slot| slot.borrow().entries.contains_key(&key))
+    }
+
+    /// Outer None means no immutable owner; inner None is a real no-hit result.
+    pub(super) fn query(mesh: &Collision, scene: Option<&MobyScene>, a: V3, b: V3, fl: u32, ignore: Option<usize>) -> Option<Option<CollOutput>> {
+        let key = [a[0], a[1], a[2], b[0], b[1], b[2], fl];
+        let seed = match lookup(mesh, key)? {
+            Some(seed) => seed,
+            None => {
+                let a1024 = vmuls(a, K1024);
+                let b1024 = vmuls(b, K1024);
+                let Some(list) = line_cell_list(a1024, b1024) else { return Some(None) };
+                let d = vsub(b1024, a1024);
+                let mut best_t = ONE;
+                let best = if fl & 0x1 != 0 { None } else {
+                    let sample = line_profile::start(mesh, a, b, fl);
+                    let best = line_world(mesh, fl, a1024, b1024, d, &list, &mut best_t);
+                    if let Some((start, repeated)) = sample { line_profile::finish(start, repeated); }
+                    best
+                };
+                let seed = Seed { a: a1024, b: b1024, d, cells: list.into(), best_t, best };
+                insert(key, seed.clone());
+                seed
+            }
+        };
+        let mut best_t = seed.best_t;
+        let mut best = seed.best;
+        if let Some(sc) = scene {
+            best = mobys::line_pass(sc, fl, seed.a, seed.b, seed.d, &seed.cells, ignore, &mut best_t, best);
+        }
+        Some(best.map(|hit| output(hit, best_t, None)))
+    }
+}
+
+/// Diagnostic shadow cache: measure the static-world work exact repeated rays
+/// could avoid without changing a collision result or skipping the live moby
+/// pass. The collision mesh is mutable in tests, so this is not a result cache.
+mod line_profile {
+    use rc_formats::collision::Collision;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+    use std::time::Instant;
+
+    const MAX_KEYS: usize = 8192;
+    static ENABLED: LazyLock<bool> = LazyLock::new(||
+        std::env::var_os("RC_PERF_SECONDS").is_some()
+            && std::env::var("RC_CPU_DIAGNOSTICS").as_deref() == Ok("1"));
+
+    #[derive(Default)]
+    struct Profile {
+        seen: HashSet<(usize, [u32; 7])>,
+        ticks: u32,
+        calls: u64,
+        repeats: u64,
+        world_ns: u128,
+        repeated_world_ns: u128,
+        clears: u32,
+    }
+
+    thread_local! { static PROFILE: RefCell<Profile> = RefCell::new(Profile::default()); }
+
+    pub(super) fn start(mesh: &Collision, a: [u32; 3], b: [u32; 3], flags: u32) -> Option<(Instant, bool)> {
+        if !*ENABLED { return None; }
+        let key = (mesh as *const Collision as usize,
+            [a[0], a[1], a[2], b[0], b[1], b[2], flags]);
+        let repeated = PROFILE.with(|profile| {
+            let mut profile = profile.borrow_mut();
+            if profile.seen.len() >= MAX_KEYS {
+                profile.seen.clear();
+                profile.clears += 1;
+            }
+            !profile.seen.insert(key)
+        });
+        Some((Instant::now(), repeated))
+    }
+
+    pub(super) fn finish(start: Instant, repeated: bool) {
+        let ns = start.elapsed().as_nanos();
+        PROFILE.with(|profile| {
+            let mut profile = profile.borrow_mut();
+            profile.calls += 1;
+            profile.world_ns += ns;
+            if repeated {
+                profile.repeats += 1;
+                profile.repeated_world_ns += ns;
+            }
+        });
+    }
+
+    pub(super) fn tick() {
+        if !*ENABLED { return; }
+        PROFILE.with(|profile| {
+            let mut p = profile.borrow_mut();
+            p.ticks += 1;
+            if p.ticks != 120 { return; }
+            println!("performance line world: {:.1} calls/tick, {:.1} exact repeats/tick; {:.3} ms/tick total world walk, {:.3} ms/tick on repeated rays (before cache lookup cost); {} retained keys/{} capacity clears",
+                p.calls as f64 / 120.0, p.repeats as f64 / 120.0,
+                p.world_ns as f64 / 120.0e6, p.repeated_world_ns as f64 / 120.0e6,
+                p.seen.len(), p.clears);
+            (p.ticks, p.calls, p.repeats, p.world_ns, p.repeated_world_ns, p.clears) = (0, 0, 0, 0, 0, 0);
+        });
+    }
+}
+
+/// End one actual game tick's optional static-world line timing window.
+pub fn line_profile_tick() { line_profile::tick(); }
 
 /// The world-mesh walk of `CollLine_Fix` (0x211b58..0x211f94).
 fn line_world(mesh: &Collision, fl: u32, a1024: V3, b1024: V3, d: V3, list: &[(F, [i32; 3])], best_t: &mut F) -> Option<Best> {

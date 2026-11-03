@@ -53,7 +53,7 @@
 
 use super::physics::{from_f32x3, to_f32x3, vadd, Env};
 use super::Hero;
-use crate::moby_runtime::MobyTable;
+use crate::moby_runtime::{Moby, MobyTable};
 use crate::moby_update::triggers::{self, PlatformDelta};
 use crate::ps2v::Pf;
 
@@ -146,24 +146,84 @@ pub struct Carriers {
 }
 
 impl Carriers {
+    /// The fields populated independently of the platform/record walk.
+    pub fn empty(hero_slot: u8) -> Carriers { Carriers { hero_slot, ..Default::default() } }
+
     /// Every moby with a platform block (`FUN_00275290`), and Ratchet's class slot.
     pub fn collect(table: &MobyTable, hero_moby: usize) -> Carriers {
-        let list = table
-            .mobys
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let delta = triggers::platform_delta(m)?;
+        let mut list = Vec::new();
+        let mut ledge_mobys = Vec::new();
+        let mut record_flags = Vec::new();
+        for (i, m) in table.mobys.iter().enumerate() {
+            // All three carrier/record readers require mode 0x20. Share the
+            // record lookup: the ledge bit and the full flags come from the
+            // same live pvar word at this pre-hero snapshot point.
+            if m.mode & 0x20 == 0 { continue; }
+            if let Some(delta) = triggers::platform_delta(m) {
                 let rows = [0, 1, 2].map(|k| [m.rows[k][0], m.rows[k][1], m.rows[k][2]]);
-                Some((i, Carrier { position: [m.position[0], m.position[1], m.position[2]], rows, class_slot: m.class_slot, delta }))
-            })
-            .collect();
+                list.push((i, Carrier { position: [m.position[0], m.position[1], m.position[2]], rows, class_slot: m.class_slot, delta }));
+            }
+            if let Some(flags) = triggers::record_flags(m) {
+                if flags & 1 != 0 { ledge_mobys.push(i); }
+                if flags != 0 { record_flags.push((i, flags)); }
+            }
+        }
         let hero_slot = table.mobys.get(hero_moby).map_or(0, |m| m.class_slot);
-        let ledge_mobys = table.mobys.iter().enumerate().filter(|(_, m)| triggers::record_ledge_flag(m)).map(|(i, _)| i).collect();
-        let record_flags = table.mobys.iter().enumerate().filter_map(|(i, m)| Some((i, triggers::record_flags(m)?)).filter(|(_, f)| *f != 0)).collect();
         Carriers { list, hero_slot, ledge_mobys, grind: Default::default(), targets: Default::default(), melee: Vec::new(), ground: None, record_flags, board: None, wall: None }
     }
 }
+
+fn carrier_of(m: &Moby) -> Option<Carrier> {
+    if m.mode & 0x20 == 0 { return None; }
+    let delta = triggers::platform_delta(m)?;
+    let rows = [0, 1, 2].map(|k| [m.rows[k][0], m.rows[k][1], m.rows[k][2]]);
+    Some(Carrier { position: [m.position[0], m.position[1], m.position[2]], rows, class_slot: m.class_slot, delta })
+}
+
+fn flags_of(m: &Moby) -> u16 {
+    if m.mode & 0x20 == 0 { 0 } else { triggers::record_flags(m).unwrap_or(0) }
+}
+
+/// Indexed view of the post-scheduler table during a normal hero update.
+/// The hero slot uses its saved pre-update fields while the mutable slot is
+/// written; all other slots are borrowed without a per-tick scan.
+pub struct BorrowedCarriers<'a> {
+    pub extras: &'a Carriers,
+    pub before: &'a [Moby],
+    pub after: &'a [Moby],
+    pub hero_id: usize,
+    pub old_hero_carrier: Option<Carrier>,
+    pub old_hero_flags: u16,
+}
+
+impl BorrowedCarriers<'_> {
+    fn moby(&self, id: usize) -> Option<&Moby> {
+        if id < self.hero_id { self.before.get(id) }
+        else if id == self.hero_id { None }
+        else { self.after.get(id - self.hero_id - 1) }
+    }
+}
+
+impl HeroWorld for BorrowedCarriers<'_> {
+    fn carrier(&self, id: usize) -> Option<Carrier> {
+        if id == self.hero_id { self.old_hero_carrier } else { self.moby(id).and_then(carrier_of) }
+    }
+    fn hero_class_slot(&self) -> u8 { self.extras.hero_slot }
+    fn moby_ledge_flag(&self, id: usize) -> bool { self.moby_record_flags(id) & 1 != 0 }
+    fn grind_paths(&self) -> &[rc_formats::volumes::GrindPath] { &self.extras.grind }
+    fn swing_targets(&self) -> Option<&super::swingshot::Targets> { Some(&self.extras.targets) }
+    fn camera(&self) -> Option<([f32; 3], f32, f32)> { Some((self.extras.targets.camera, self.extras.targets.cam_yaw, self.extras.targets.cam_pitch)) }
+    fn melee_targets(&self) -> &[super::melee::MeleeTarget] { &self.extras.melee }
+    fn moby_pose(&self, id: usize) -> Option<(i16, [f32; 3], f32)> { self.extras.ground.filter(|g| g.0 == id).map(|g| (g.1, g.2, g.3)) }
+    fn moby_record_flags(&self, id: usize) -> u16 {
+        if id == self.hero_id { self.old_hero_flags } else { self.moby(id).map_or(0, flags_of) }
+    }
+    fn board(&self) -> Option<&super::hoverboard::BoardWorld> { self.extras.board.as_ref() }
+    fn spline(&self, i: usize) -> Option<&[[f32; 4]]> { self.extras.wall.as_ref().filter(|w| w.0 == i).map(|w| w.1.as_slice()) }
+}
+
+/// Save only the hero slot's platform fields before its update mutates it.
+pub fn borrowed_hero_slot(m: &Moby) -> (Option<Carrier>, u16) { (carrier_of(m), flags_of(m)) }
 
 impl HeroWorld for Carriers {
     fn carrier(&self, id: usize) -> Option<Carrier> { self.list.iter().find(|(i, _)| *i == id).map(|(_, c)| *c) }
@@ -401,6 +461,41 @@ mod tests {
             class_slot: 5,
             delta: PlatformDelta { rotation: rot, displacement: [d[0], d[1], d[2], 0.0], flags },
         }
+    }
+
+    #[test]
+    fn borrowed_carriers_match_snapshot_while_hero_slot_changes() {
+        fn record(slot: u8, flags: u16) -> Moby {
+            let mut m = Moby::default();
+            m.mode = 0x20;
+            m.class_slot = slot;
+            m.position = [slot as f32, 2.0, 3.0, 1.0];
+            m.pvars.resize(0x80, 0);
+            m.pvars[0..4].copy_from_slice(&0x10i32.to_le_bytes());
+            m.pvars[8..12].copy_from_slice(&0x40i32.to_le_bytes());
+            m.pvars[0x2e..0x30].copy_from_slice(&flags.to_le_bytes());
+            m.pvars[0x50..0x54].copy_from_slice(&(slot as f32).to_le_bytes());
+            m
+        }
+        let mut deleted = record(3, 9);
+        deleted.state = 0xfd; // The snapshot walk includes inactive slots.
+        let mut table = MobyTable::new(vec![record(1, 1), record(2, 5), deleted], 0);
+        let snapshot = Carriers::collect(&table, 1);
+        let (old_hero_carrier, old_hero_flags) = borrowed_hero_slot(&table.mobys[1]);
+        let (before, tail) = table.mobys.split_at_mut(1);
+        let (hero, after) = tail.split_first_mut().unwrap();
+        let view = BorrowedCarriers {
+            extras: &snapshot, before, after, hero_id: 1,
+            old_hero_carrier, old_hero_flags,
+        };
+        hero.mode = 0;
+        hero.pvars.clear();
+        for id in 0..4 {
+            assert_eq!(view.carrier(id), snapshot.carrier(id));
+            assert_eq!(view.moby_record_flags(id), snapshot.moby_record_flags(id));
+            assert_eq!(view.moby_ledge_flag(id), snapshot.moby_ledge_flag(id));
+        }
+        assert_eq!(view.hero_class_slot(), snapshot.hero_class_slot());
     }
 
     /// Ratchet standing idle on moby `ID` at `p`.

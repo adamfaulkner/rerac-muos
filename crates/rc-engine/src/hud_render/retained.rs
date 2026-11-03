@@ -27,11 +27,21 @@ impl Decision {
 #[derive(Component)]
 pub(crate) struct Retained {
     meshes: Vec<AssetId<Mesh>>,
+    atlas: AssetId<Image>,
     decision: Decision,
 }
 
 impl Retained {
-    pub(crate) fn new(meshes: Vec<AssetId<Mesh>>) -> Self { Self { meshes, decision: Decision::default() } }
+    pub(crate) fn new(meshes: Vec<AssetId<Mesh>>, atlas: AssetId<Image>) -> Self { Self { meshes, atlas, decision: Decision::default() } }
+}
+
+/// Visibility runs before the Last-stage retention decision. Even a target
+/// reused last frame must participate so a same-frame HUD update can be
+/// extracted and rendered immediately when `synchronize` reactivates it.
+pub(crate) fn prepare_visibility(mut cameras: Query<&mut Camera, With<Retained>>) {
+    for mut camera in &mut cameras {
+        if !camera.is_active { camera.is_active = true; }
+    }
 }
 
 pub(crate) fn synchronize(
@@ -40,6 +50,7 @@ pub(crate) fn synchronize(
     mut images: MessageReader<AssetEvent<Image>>,
     pipelines: Res<PipelineStatus>,
     mut changed_meshes: Local<Vec<AssetId<Mesh>>>,
+    mut changed_images: Local<Vec<AssetId<Image>>>,
     mut totals: Local<(u32, u32, u32)>,
 ) {
     changed_meshes.clear();
@@ -50,14 +61,24 @@ pub(crate) fn synchronize(
         };
         changed_meshes.push(id);
     }
-    // Conservative: streamed pictures and FX palette cuts can change a
-    // shared atlas without changing any quad. Never miss those updates.
-    let image_changed = images.read().count() != 0;
+    changed_images.clear();
+    for event in images.read() {
+        let id = match event {
+            AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id }
+                | AssetEvent::Unused { id } | AssetEvent::LoadedWithDependencies { id } => *id,
+        };
+        changed_images.push(id);
+    }
     let (known, waiting) = pipelines.get();
     let ready = known > 0 && waiting == 0;
     for (mut camera, target, mut retained) in &mut cameras {
-        let changed = image_changed || retained.meshes.iter().any(|id| changed_meshes.contains(id));
         let target = match target { RenderTarget::Image(image) => Some(image.handle.id()), _ => None };
+        // Both layers sample the shared atlas, including streamed pictures and
+        // FX palette edits. Their own target can also be replaced or resized;
+        // unrelated world/image assets cannot affect their contents.
+        let changed = retained.meshes.iter().any(|id| changed_meshes.contains(id))
+            || changed_images.contains(&retained.atlas)
+            || target.is_some_and(|id| changed_images.contains(&id));
         let render = retained.decision.render(target, ready, changed);
         if camera.is_active != render { camera.is_active = render; }
         totals.1 += u32::from(render);
@@ -79,6 +100,13 @@ mod tests {
     #[derive(Resource, Default)]
     struct Changes { meshes: Vec<AssetId<Mesh>>, image: Option<AssetId<Image>> }
 
+    #[derive(Resource, Default)]
+    struct VisibilityCameras(Vec<bool>);
+
+    fn observe_visibility(cameras: Query<&Camera, With<Retained>>, mut observed: ResMut<VisibilityCameras>) {
+        observed.0 = cameras.iter().map(|camera| camera.is_active).collect();
+    }
+
     fn emit(mut changes: ResMut<Changes>, mut meshes: MessageWriter<AssetEvent<Mesh>>, mut images: MessageWriter<AssetEvent<Image>>) {
         for id in changes.meshes.drain(..) { meshes.write(AssetEvent::Modified { id }); }
         if let Some(id) = changes.image.take() { images.write(AssetEvent::Modified { id }); }
@@ -89,29 +117,40 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_message::<AssetEvent<Mesh>>().add_message::<AssetEvent<Image>>()
-            .init_resource::<Changes>().init_resource::<Assets<Mesh>>().init_resource::<Assets<Image>>()
+            .init_resource::<Changes>().init_resource::<VisibilityCameras>().init_resource::<Assets<Mesh>>().init_resource::<Assets<Image>>()
             .init_resource::<PipelineStatus>()
+            .add_systems(PreUpdate, prepare_visibility)
+            .add_systems(PostUpdate, observe_visibility)
             .add_systems(Last, emit.in_set(bevy::asset::AssetEventSystems))
             .add_systems(Last, synchronize.after(bevy::asset::AssetEventSystems));
         app.world().resource::<PipelineStatus>().set_for_test(1, 0);
         let mut ids = Vec::new();
         let mut mesh_handles = Vec::new();
         let mut image_handles = Vec::new();
+        let atlas = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        let unrelated = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
         for _ in 0..2 {
             let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::new(
                 bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default()));
             let image = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
-            ids.push(app.world_mut().spawn((Camera::default(), RenderTarget::Image(image.clone().into()), Retained::new(vec![mesh.id()]))).id());
+            ids.push(app.world_mut().spawn((Camera::default(), RenderTarget::Image(image.clone().into()), Retained::new(vec![mesh.id()], atlas.id()))).id());
             mesh_handles.push(mesh);
             image_handles.push(image);
         }
         let active = |app: &App| ids.iter().map(|id| app.world().entity(*id).get::<Camera>().unwrap().is_active).collect::<Vec<_>>();
         app.update(); assert_eq!(active(&app), [true, true], "first contents must render");
         app.update(); assert_eq!(active(&app), [false, false], "identical sources reuse their target");
+        app.update();
+        assert!(app.world().resource::<VisibilityCameras>().0.iter().all(|active| *active), "reused cameras participate in visibility before being gated again");
         app.world_mut().resource_mut::<Changes>().meshes.push(mesh_handles[0].id());
         app.update(); assert_eq!(active(&app), [true, false], "Last asset event must affect this same extraction");
         app.update(); assert_eq!(active(&app), [false, false]);
         app.world_mut().resource_mut::<Changes>().image = Some(image_handles[0].id());
+        app.update(); assert_eq!(active(&app), [true, false], "only the changed target is redrawn");
+        app.update(); assert_eq!(active(&app), [false, false]);
+        app.world_mut().resource_mut::<Changes>().image = Some(unrelated.id());
+        app.update(); assert_eq!(active(&app), [false, false], "unrelated image changes reuse both layers");
+        app.world_mut().resource_mut::<Changes>().image = Some(atlas.id());
         app.update(); assert_eq!(active(&app), [true, true], "shared atlas/palette changes invalidate both layers");
         app.update(); assert_eq!(active(&app), [false, false]);
         let replacement = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());

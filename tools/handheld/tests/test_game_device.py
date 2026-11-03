@@ -16,6 +16,120 @@ import presentation_run
 
 
 class FullGameInputs(unittest.TestCase):
+    def test_device_game_forwards_explicit_options_to_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runtime = root / 'runtime'
+            reference = root / 'reference'
+            runtime.mkdir()
+            reference.mkdir()
+            (runtime / 'runtime').mkdir()
+            (runtime / 'runtime/client.py').write_bytes((game_device.REPO / 'crates/rc-engine/handheld/client.py').read_bytes())
+            manifest = runtime / 'build-info.json'
+            manifest.write_text('{}')
+            (reference / 'runtime-candidate.json').write_text(json.dumps({'manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest()}))
+            info = {'capabilities': [presentation.GAME_CAPABILITY, presentation.PERFORMANCE_DIAGNOSTICS_CAPABILITY]}
+            original = {'seconds': 15, 'height': 192}
+            for variable, field, option, enabled in [
+                ('RERAC_HANDHELD_DISABLE_MOBY_METAL', 'disable_moby_metal', '0', False),
+                ('RERAC_HANDHELD_DISABLE_MOBY_METAL', 'disable_moby_metal', '1', True),
+                ('RERAC_HANDHELD_DIRECT_PRESENT', 'direct_present', '0', False),
+                ('RERAC_HANDHELD_DIRECT_PRESENT', 'direct_present', '1', True),
+                ('RERAC_HANDHELD_MINIMAL_DETAIL', 'minimal_detail', '0', False),
+                ('RERAC_HANDHELD_MINIMAL_DETAIL', 'minimal_detail', '1', True),
+                ('RERAC_HANDHELD_TERRAIN_LOD1', 'terrain_lod1', '0', False),
+                ('RERAC_HANDHELD_TERRAIN_LOD1', 'terrain_lod1', '1', True),
+                ('RERAC_HANDHELD_OMIT_SHRUBS', 'omit_shrubs', '0', False),
+                ('RERAC_HANDHELD_OMIT_SHRUBS', 'omit_shrubs', '1', True),
+                ('RERAC_HANDHELD_WHOLE_SYSTEM_TIMINGS', 'whole_system_timings', '0', False),
+                ('RERAC_HANDHELD_WHOLE_SYSTEM_TIMINGS', 'whole_system_timings', '1', True),
+            ]:
+                run = root / ('run-' + field + '-' + option)
+                run.mkdir()
+                with self.subTest(field=field, option=option), patch.dict('os.environ', {
+                        'RERAC_HANDHELD_DISABLE_MOBY_METAL': '0', 'RERAC_HANDHELD_DIRECT_PRESENT': '0', 'RERAC_HANDHELD_WHOLE_SYSTEM_TIMINGS': '0', variable: option}), \
+                     patch.object(presentation, 'validate', return_value=(runtime, info)), \
+                     patch.object(presentation, 'verify_runtime', return_value=[]), \
+                     patch.object(game_device, 'dataset_reference', return_value={'dataset_id': 'fixture'}), \
+                     patch.object(presentation, 'device_workload', return_value=[]) as workload:
+                    errors = game_device.device(run, {}, root, runtime, reference, root, None,
+                        performance=original, exploratory_session='session')
+                self.assertEqual(errors, [])
+                forwarded = workload.call_args.kwargs['performance']
+                self.assertEqual(forwarded.get(field, False), enabled)
+                self.assertNotIn(field, original)
+
+    def test_old_exact_runtime_cannot_reintroduce_dataset_rechecks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runtime = root / 'runtime'
+            (runtime / 'runtime').mkdir(parents=True)
+            (runtime / 'runtime/client.py').write_text('old dataset-checking client')
+            info = {'capabilities': [presentation.GAME_CAPABILITY]}
+            with patch.object(presentation, 'validate', return_value=(runtime, info)), \
+                 patch.object(presentation, 'verify_runtime') as verify_runtime:
+                errors = game_device.device(root, {}, root, runtime, root, root, None,
+                                            performance={'seconds': 15}, exploratory_session='session')
+            self.assertTrue(any('no-dataset-recheck client' in error for error in errors))
+            verify_runtime.assert_not_called()
+
+    def test_metal_off_is_explicit_and_recorded_only_for_exploratory_performance(self):
+        original = {'seconds': 15, 'height': 192}
+        self.assertIs(game_device.metal_performance_option(original, 'session', None), original)
+        self.assertIs(game_device.metal_performance_option(original, 'session', '0'), original)
+        self.assertEqual(game_device.metal_performance_option(original, 'session', '1'),
+            {**original, 'disable_moby_metal': True})
+        self.assertNotIn('disable_moby_metal', original)
+        for performance, session, option in [(None, 'session', '1'), (original, None, '1'), (original, 'session', 'yes')]:
+            with self.subTest(performance=performance, session=session, option=option), self.assertRaises(ValueError):
+                game_device.metal_performance_option(performance, session, option)
+
+    def test_direct_present_is_explicit_and_recorded_only_for_exploratory_performance(self):
+        original = {'seconds': 15, 'height': 192}
+        self.assertIs(game_device.direct_present_option(original, 'session', None), original)
+        self.assertIs(game_device.direct_present_option(original, 'session', '0'), original)
+        self.assertEqual(game_device.direct_present_option(original, 'session', '1'), {**original, 'direct_present': True})
+        self.assertNotIn('direct_present', original)
+        for performance, session, option in [(None, 'session', '1'), (original, None, '1'), (original, 'session', 'yes')]:
+            with self.subTest(performance=performance, session=session, option=option), self.assertRaises(ValueError):
+                game_device.direct_present_option(performance, session, option)
+
+    def test_minimal_detail_is_explicit_and_exploratory(self):
+        original = {'seconds': 15, 'height': 192}
+        self.assertIs(game_device.minimal_detail_option(original, 'session', None), original)
+        self.assertIs(game_device.minimal_detail_option(original, 'session', '0'), original)
+        self.assertEqual(game_device.minimal_detail_option(original, 'session', '1'), {**original, 'minimal_detail': True})
+        for performance, session, option in [(None, 'session', '1'), (original, None, '1'), (original, 'session', 'yes')]:
+            with self.subTest(performance=performance, session=session, option=option), self.assertRaises(ValueError):
+                game_device.minimal_detail_option(performance, session, option)
+
+    def test_terrain_lod1_is_explicit_and_exploratory(self):
+        original = {'seconds': 15, 'height': 192}
+        self.assertIs(game_device.terrain_lod1_option(original, 'session', None), original)
+        self.assertIs(game_device.terrain_lod1_option(original, 'session', '0'), original)
+        self.assertEqual(game_device.terrain_lod1_option(original, 'session', '1'), {**original, 'terrain_lod1': True})
+        for performance, session, option in [(None, 'session', '1'), (original, None, '1'), (original, 'session', 'yes')]:
+            with self.subTest(performance=performance, session=session, option=option), self.assertRaises(ValueError):
+                game_device.terrain_lod1_option(performance, session, option)
+
+    def test_shrub_omission_is_explicit_and_exploratory(self):
+        original = {'seconds': 15, 'height': 192}
+        self.assertIs(game_device.omit_shrubs_option(original, 'session', None), original)
+        self.assertIs(game_device.omit_shrubs_option(original, 'session', '0'), original)
+        self.assertEqual(game_device.omit_shrubs_option(original, 'session', '1'), {**original, 'omit_shrubs': True})
+        for performance, session, option in [(None, 'session', '1'), (original, None, '1'), (original, 'session', 'yes')]:
+            with self.subTest(performance=performance, session=session, option=option), self.assertRaises(ValueError):
+                game_device.omit_shrubs_option(performance, session, option)
+
+    def test_whole_system_timings_are_explicit_and_exploratory(self):
+        original = {'seconds': 15, 'height': 192}
+        self.assertIs(game_device.whole_system_option(original, 'session', None), original)
+        self.assertIs(game_device.whole_system_option(original, 'session', '0'), original)
+        self.assertEqual(game_device.whole_system_option(original, 'session', '1'), {**original, 'whole_system_timings': True})
+        for performance, session, option in [(None, 'session', '1'), (original, None, '1'), (original, 'session', 'yes')]:
+            with self.subTest(performance=performance, session=session, option=option), self.assertRaises(ValueError):
+                game_device.whole_system_option(performance, session, option)
+
     def test_performance_cannot_pass_with_slow_game_time_or_uncorroborated_presents(self):
         with tempfile.TemporaryDirectory() as temp:
             base=Path(temp)

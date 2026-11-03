@@ -294,8 +294,9 @@ fn move_ground_in(w: &mut World, id: MobyId, k: [f32; 4], from: &mut V, to: Opti
         super::ground::ground(w, q, 0.5, 0x20).z
     };
     let refuse = |g: f32, from: &V| max_dz < (g - from[2]).abs() && ((flags ^ 1) & 1 != 0 && g < from[2] || from[2] < g);
-    let g = ground_z(w, *to);
-    if refuse(g, from) {
+    let first_to = *to;
+    let first_ground = ground_z(w, first_to);
+    if refuse(first_ground, from) {
         *to = *from;
         ok = 0;
     }
@@ -337,7 +338,12 @@ fn move_ground_in(w: &mut World, id: MobyId, k: [f32; 4], from: &mut V, to: Opti
             }
         }
     }
-    let g = ground_z(w, *to);
+    // The line and sphere probes only move `to`; when they leave it at the
+    // first probe's exact point, the second ground query would read the same
+    // world geometry. Still run the second refusal against the current `from`
+    // (which can change for the aliased settle call).
+    let same_point = (0..3).all(|axis| to[axis].to_bits() == first_to[axis].to_bits());
+    let g = if same_point { first_ground } else { ground_z(w, *to) };
     if refuse(g, from) {
         *to = *from;
         ok = 0;

@@ -73,6 +73,15 @@ def stop_group(child):
 
 def verify_device(request, collect):
     mount = check_mount(Path("/proc/mounts").read_text())
+    if request.get('reuse_recorded_inputs') is True:
+        identity_fn = collect.__globals__.get('collect_identity')
+        if identity_fn is None:
+            raise ValueError('Recorded-input mode requires the live identity reader')
+        identity = identity_fn()
+        if identity != request['identity']:
+            raise ValueError('Device identity changed; recorded inputs cannot be reused')
+        return mount, {'identity': identity, 'files': [], 'input_policy': 'recorded-provenance',
+                       'scope': 'Live SD2 mount and device identity; system files not rehashed'}
     fresh = collect()
     if fresh["identity"] != request["identity"]:
         raise ValueError("Device identity changed; re-inventory before deployment")

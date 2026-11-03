@@ -32,7 +32,7 @@
 //! **Cost.** When a view has effect items: two full-frame conversion passes (and the MSAA resolve of the effect
 //! target); none otherwise. Measured in docs/plan/particles.md "Display-space blending".
 
-use bevy::core_pipeline::core_3d::{main_transparent_pass_3d, Transparent3d};
+use bevy::core_pipeline::core_3d::{main_transparent_pass_3d, Transparent3d, CORE_3D_DEPTH_FORMAT};
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
@@ -41,7 +41,7 @@ use bevy::render::render_phase::{SortedRenderPhase, ViewSortedRenderPhases};
 use bevy::render::render_resource::binding_types::texture_2d;
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor, BlendOperation, BlendState,
-    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FragmentState, LoadOp, MultisampleState, Operations,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d, FragmentState, LoadOp, MultisampleState, Operations,
     PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, StoreOp, TextureDescriptor,
     TextureDimension, TextureFormat, TextureSampleType, TextureUsages, VertexState,
 };
@@ -162,6 +162,15 @@ impl EffectPipelines {
                     entry_point: Some(if to_display { "to_display" } else { "to_linear" }.into()),
                     targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
                 }),
+                // The first fullscreen conversion shares a pass with the
+                // depth-tested effects, but must leave scene depth untouched.
+                depth_stencil: to_display.then_some(DepthStencilState {
+                    format: CORE_3D_DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: default(),
+                    bias: default(),
+                }),
                 multisample: MultisampleState { count: samples, ..default() },
                 ..default()
             })
@@ -279,12 +288,13 @@ fn effect_pass(
         Some(ms) => (&ms.default_view, Some(&t.res.default_view)),
         None => (&t.res.default_view, None),
     };
-    // 1. The frame (resolved) as display bytes.
+    // 1–2. Convert the entire frame, then blend effects against scene depth.
+    // Resolve only after the effects, just as in the separate-pass path.
     {
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("effects: frame to display bytes"),
-            color_attachments: &[Some(RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: None, ops: Operations { load: LoadOp::Load, store: StoreOp::Store } })],
-            depth_stencil_attachment: None,
+            label: Some("effects: frame conversion and display-space blend"),
+            color_attachments: &[Some(RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: resolve.map(|v| &**v), ops: Operations { load: LoadOp::Load, store: StoreOp::Store } })],
+            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -292,17 +302,6 @@ fn effect_pass(
         pass.set_render_pipeline(to_display);
         pass.set_bind_group(0, &from_frame, &[]);
         pass.draw(0..3, 0..1);
-    }
-    // 2. The effects, blended by the hardware on those bytes, depth-tested against the scene.
-    {
-        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("effects: display-space blend"),
-            color_attachments: &[Some(RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: resolve.map(|v| &**v), ops: Operations { load: LoadOp::Load, store: StoreOp::Store } })],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
         if let Some(v) = camera.viewport.as_ref() { pass.set_camera_viewport(v); }
         if let Err(err) = phase.render(&mut pass, world, view_entity) { error!("effects: {err:?}"); }
     }

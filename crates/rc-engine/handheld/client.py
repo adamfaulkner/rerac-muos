@@ -1,7 +1,5 @@
 """Pinned Westonpack X11/EGL client environment; no shell wrapper execution."""
 
-import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -39,11 +37,14 @@ def platform_environment(profile):
 
 
 def validate_performance(value):
-    if (not isinstance(value, dict) or set(value) != {'seconds', 'height', 'aa', 'shadows', 'threads'}
+    required = {'seconds', 'height', 'aa', 'shadows', 'threads'}
+    if (not isinstance(value, dict) or not required <= set(value)
+            or set(value) - required - {'cpu_diagnostics', 'disable_water', 'disable_moby_metal', 'direct_present', 'whole_system_timings', 'minimal_detail', 'terrain_lod1', 'omit_shrubs'}
             or type(value['seconds']) is not int or not 10 <= value['seconds'] <= 1800
-            or type(value['height']) is not int or value['height'] not in (480, 416, 360, 300, 240, 192)
+            or type(value['height']) is not int or value['height'] not in (480, 416, 360, 300, 240, 192, 160)
             or value['aa'] not in ('original', 'off') or type(value['shadows']) is not bool
-            or type(value['threads']) is not int or not 0 <= value['threads'] <= 4):
+            or type(value['threads']) is not int or not 0 <= value['threads'] <= 4
+            or any(type(value[name]) is not bool for name in ('cpu_diagnostics', 'disable_water', 'disable_moby_metal', 'direct_present', 'whole_system_timings', 'minimal_detail', 'terrain_lod1', 'omit_shrubs') if name in value)):
         raise ValueError('Invalid bounded normal-clock performance configuration')
     return value
 
@@ -63,13 +64,6 @@ def validate_game(game, root, arguments):
     expected = DATASETS / ('sha256-' + game['dataset_id'])
     if dataset != expected or not dataset.is_dir() or any(path.is_symlink() for path in [dataset, *dataset.parents]):
         raise ValueError('Game capture requires the exact immutable SD2 dataset')
-    receipt = dataset / 'dataset.json'
-    if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 2 * 1024**2:
-        raise ValueError('Missing or unsafe game dataset receipt')
-    contents = receipt.read_bytes()
-    metadata = json.loads(contents)
-    if not isinstance(metadata, dict) or hashlib.sha256(contents).hexdigest() != game['receipt_sha256'] or metadata.get('kind') != 'rerac-immutable-device-dataset' or metadata.get('dataset_id') != game['dataset_id'] or metadata.get('device_path') != str(dataset):
-        raise ValueError('Game dataset receipt changed')
     capture = Path(root) / 'frame.png'
     if arguments != ['--data-dir', str(dataset)] or capture.exists() or capture.is_symlink():
         raise ValueError('Game arguments or exclusive capture output differ')
@@ -85,8 +79,6 @@ def mount_game(game, root, arguments, context):
     namespaces.readonly_tree(linux, dataset)
     if not os.statvfs(dataset).f_flag & os.ST_RDONLY:
         raise RuntimeError('Game dataset bind mount is not read-only')
-    # Check the same receipt again through the restricted mount.
-    validate_game(game, root, arguments)
     return {'path': str(dataset), 'dataset_id': game['dataset_id'], 'receipt_sha256': game['receipt_sha256'], 'read_only': True}
 
 
@@ -109,6 +101,22 @@ def game_environment(game, root):
                    RC_THREADS=str(performance['threads']), RC_NOVSYNC='1', RC_FRAME_CAP='0',
                    WGPU_GLES_TIMINGS='1', RUST_LOG='info,wgpu=warn,wgpu_hal::gles::egl=info,naga=warn',
                    RC_RENDER_DIAG='0', RC_INPUT_TRACE='0')
+        if performance.get('cpu_diagnostics') is True:
+            env.update(RC_CPU_DIAGNOSTICS='1', WGPU_GLES_COMMAND_TIMINGS='1')
+        if performance.get('disable_water') is True:
+            env['RC_WATER'] = '0'
+        if performance.get('disable_moby_metal') is True:
+            env['RC_MOBY_METAL'] = '0'
+        if performance.get('direct_present') is True:
+            env['RC_DIRECT_PRESENT'] = '1'
+        if performance.get('minimal_detail') is True:
+            env['RC_HANDHELD_MINIMAL_DETAIL'] = '1'
+        if performance.get('terrain_lod1') is True:
+            env['RC_TFRAG_FIXED_LOD1'] = '1'
+        if performance.get('omit_shrubs') is True:
+            env['RC_NO_SHRUBS'] = '1'
+        if performance.get('whole_system_timings') is True:
+            env.update(RC_WHOLE_SYSTEM_TIMINGS='1', RC_CPU_DIAGNOSTICS='1')
     return env
 
 

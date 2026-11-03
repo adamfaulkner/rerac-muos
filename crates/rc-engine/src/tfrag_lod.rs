@@ -155,6 +155,9 @@ pub struct TfragLodState {
     /// The block header (`unknown_8` = L) for `SetTfragDists`.
     block: TfragBlockHeader,
     force_lod0: bool,
+    /// Fixed baked LOD1 for fragments with a nonempty medium-detail strip list.
+    #[cfg(feature = "vertex-data-textures")]
+    fixed_lod1: Option<Vec<bool>>,
     last_hist: [usize; 8],
     /// What follows the draw modes in the buffer: one u32 per tfrag with its point-light nibble list, then the
     /// point-light bank (crate::world_lights; tfrag.wgsl reads both).
@@ -164,6 +167,13 @@ pub struct TfragLodState {
 impl TfragLodState {
     #[cfg(feature = "vertex-data-textures")]
     pub fn use_highest_detail(&mut self) { self.force_lod0 = true; }
+
+    #[cfg(feature = "vertex-data-textures")]
+    pub fn use_medium_detail(&mut self, available: Vec<bool>) {
+        assert_eq!(available.len(), self.tfrags.len());
+        self.force_lod0 = false;
+        self.fixed_lod1 = Some(available);
+    }
 
     #[cfg(feature = "vertex-data-textures")]
     pub fn draw_revision(&self) -> u64 { self.draw_revision }
@@ -229,6 +239,8 @@ impl TfragLodState {
             thresholds: level.tfrag_lod.block.lod_thresholds_raw(),
             block: level.tfrag_lod.block,
             force_lod0: std::env::var("RC_LOD").is_ok_and(|v| v.trim() == "0"),
+            #[cfg(feature = "vertex-data-textures")]
+            fixed_lod1: None,
             last_hist: [0; 8],
             tail,
         }
@@ -338,7 +350,8 @@ pub(crate) fn update_tfrag_modes(
         .iter()
         .zip(&state.draw)
         .zip(&state.occl)
-        .map(|((info, t), bits)| {
+        .enumerate()
+        .map(|(_index, ((info, t), bits))| {
             // TfragProc: `mask[hdr 0x3b] & hdr 0x3a == 0 → next`, before the sphere and box tests.
             if mask.as_ref().is_some_and(|m| !bits.visible(m)) {
                 occluded += 1;
@@ -347,6 +360,12 @@ pub(crate) fn update_tfrag_modes(
             }
             let mut m = tfrag_proc(info, t, cam_raw, rows, thresholds, tans, far);
             if state.force_lod0 && m != MODE_CULLED { m = 0x14; }
+            #[cfg(feature = "vertex-data-textures")]
+            if m != MODE_CULLED {
+                if let Some(available) = &state.fixed_lod1 {
+                    m = if available[_index] { 0xa } else { 0x14 };
+                }
+            }
             hist[match m { 0 => 0, 2 => 1, 6 => 2, 8 => 3, 0xa => 4, 0xe => 5, 0x10 => 6, _ => 7 }] += 1;
             m
         })
@@ -401,7 +420,7 @@ mod tests {
             let mut state = TfragLodState { decision_cache: crate::world_lod_cache::DecisionCache::new("terrain-fixture"),
                 cached_hist: [0;8], modes, cpu_modes: vec![MODE_CULLED;3], draw_revision: 0, tfrags,
                 draw: vec![Tfrag::default();3], occl: vec![OcclBits::ALWAYS;3], thresholds: block.lod_thresholds_raw(),
-                block, force_lod0: false, last_hist: [0;8], tail };
+                block, force_lod0: false, fixed_lod1: None, last_hist: [0;8], tail };
             state.decision_cache.set_enabled(cached);
             app.world_mut().spawn((Camera3d::default(), Transform::default(), Projection::Perspective(PerspectiveProjection::default())));
             app.insert_resource(buffers).insert_resource(state).add_systems(Update, update_tfrag_modes);

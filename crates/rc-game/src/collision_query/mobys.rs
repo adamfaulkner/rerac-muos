@@ -50,7 +50,7 @@ use crate::moby_runtime::{Moby, MobyTable};
 use crate::ps2v::*;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass, MobyFrame};
 use rc_formats::moby_collision::{MobyCollPrim, MobyCollision};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Cells per grid side (16 units each).
@@ -117,8 +117,11 @@ pub trait MobySource {
 /// with the same inputs); only joint primitives (kinds 2 / 4) read it. Zeros without class data.
 pub fn pose_joints(class: Option<&MobyAnimClass>, anim: &AnimState, snap: Option<&MobyFrame>, count: usize) -> Vec<[F; 4]> {
     let Some(class) = class.filter(|_| count > 0) else { return vec![[0; 4]; count] };
-    let chains: Vec<Vec<u8>> = (0..count.min(256)).map(|j| (0..=j as u8).collect()).collect();
-    let refs: Vec<&[u8]> = chains.iter().map(Vec::as_slice).collect();
+    // The evaluator marks the union of all chains and returns each chain's
+    // last joint. Singleton chains mark exactly the same 0..count joints as
+    // the overlapping prefixes, without constructing or rewalking them.
+    let joints: [u8; 256] = std::array::from_fn(|j| j as u8);
+    let refs: Vec<&[u8]> = joints[..count.min(256)].iter().map(std::slice::from_ref).collect();
     moby_anim::joint_translations(class, anim, snap, &refs)
 }
 
@@ -135,6 +138,39 @@ impl MobySource for TableMobys<'_> {
         let Some(m) = self.table.mobys.get(id) else { return vec![[0; 4]; count] };
         let snap = self.snapshots.get(id).and_then(Option::as_ref);
         pose_joints(self.classes.anim(m.o_class), &m.anim, snap, count)
+    }
+}
+
+/// The table at the start of the hero update, while its own slot is being
+/// written. Other slots remain borrowed; only the hero's old collision and
+/// animation fields need a copy to preserve the pre-update query view.
+pub struct SplitHeroMobys<'a> {
+    pub before: &'a [Moby],
+    pub after: &'a [Moby],
+    pub hero_id: usize,
+    pub hero: CollMoby,
+    pub hero_anim: AnimState,
+    pub classes: &'a dyn crate::moby_update::ClassData,
+    pub snapshots: &'a [Option<MobyFrame>],
+}
+
+impl MobySource for SplitHeroMobys<'_> {
+    fn moby(&self, id: usize) -> Option<CollMoby> {
+        if id < self.hero_id { self.before.get(id).map(CollMoby::of) }
+        else if id == self.hero_id { Some(self.hero) }
+        else { self.after.get(id - self.hero_id - 1).map(CollMoby::of) }
+    }
+
+    fn joints(&self, id: usize, count: usize) -> Vec<[F; 4]> {
+        let (class, anim) = if id < self.hero_id {
+            match self.before.get(id) { Some(m) => (m.o_class, &m.anim), None => return vec![[0; 4]; count] }
+        } else if id == self.hero_id {
+            (self.hero.o_class, &self.hero_anim)
+        } else {
+            match self.after.get(id - self.hero_id - 1) { Some(m) => (m.o_class, &m.anim), None => return vec![[0; 4]; count] }
+        };
+        let snap = self.snapshots.get(id).and_then(Option::as_ref);
+        pose_joints(self.classes.anim(class), anim, snap, count)
     }
 }
 
@@ -323,22 +359,142 @@ impl OwnedScene {
 /// `vmulax ACC, r0, v; vmadday ACC, r1, v; vmaddz d, r2, v`.
 fn rot(r: &[V3; 3], v: V3) -> V3 { std::array::from_fn(|l| add(add(mul(r[0][l], v[0]), mul(r[1][l], v[1])), mul(r[2][l], v[2]))) }
 
-/// Mesh vertices relative to `pos·1024` and their outcodes against `[lo, hi]` (float sign tests).
-fn mesh_verts(m: &CollMoby, blob: &MobyCollision, lo: V3, hi: V3) -> Vec<Vert> {
+type MeshTransformKey = (i16, [V3; 3], F);
+struct MeshTransform {
+    source: Box<[[i16; 4]]>,
+    positions: Box<[V3]>,
+}
+
+#[derive(Default)]
+struct MeshTransformCache {
+    entries: HashMap<MeshTransformKey, MeshTransform>,
+    order: VecDeque<MeshTransformKey>,
+    bytes: usize,
+}
+
+// Only derived, bounded scratch data is retained. Checking the live vertex
+// slice makes replacement, mutation and address reuse safe across all scenes.
+thread_local! {
+    static MESH_TRANSFORMS: std::cell::RefCell<MeshTransformCache> = std::cell::RefCell::new(MeshTransformCache::default());
+}
+const MESH_TRANSFORM_ENTRIES: usize = 64;
+const MESH_TRANSFORM_BYTES: usize = 256 * 1024;
+
+fn transformed_mesh(m: &CollMoby, blob: &MobyCollision) -> Vec<V3> {
     let rs = m.rows.map(|r| vmuls(r, m.scale));
     blob.vertices
         .iter()
-        .map(|v| {
-            let p = rot(&rs, [itof0(v[0] as i32), itof0(v[1] as i32), itof0(v[2] as i32)]);
-            let mut code = 0u32;
-            for k in 0..3 {
-                let below = neg(sub(p[k], lo[k]));
-                let above = neg(sub(hi[k], p[k]));
-                code |= (below as u32 | (above as u32) << 1) << (8 * k);
-            }
-            Vert { p, code }
-        })
+        .map(|v| rot(&rs, [itof0(v[0] as i32), itof0(v[1] as i32), itof0(v[2] as i32)]))
         .collect()
+}
+
+fn mesh_outcode(p: V3, lo: V3, hi: V3) -> Vert {
+    let mut code = 0u32;
+    for k in 0..3 {
+        let below = neg(sub(p[k], lo[k]));
+        let above = neg(sub(hi[k], p[k]));
+        code |= (below as u32 | (above as u32) << 1) << (8 * k);
+    }
+    Vert { p, code }
+}
+
+fn mesh_outcodes(positions: &[V3], lo: V3, hi: V3) -> Vec<Vert> {
+    positions.iter().copied().map(|p| mesh_outcode(p, lo, hi)).collect()
+}
+
+/// Mesh vertices relative to `pos·1024` and their query-specific outcodes.
+fn mesh_verts(m: &CollMoby, blob: &MobyCollision, lo: V3, hi: V3) -> Vec<Vert> {
+    let bytes = blob.vertices.len().saturating_mul(std::mem::size_of::<[i16; 4]>() + std::mem::size_of::<V3>());
+    if bytes > MESH_TRANSFORM_BYTES {
+        let rs = m.rows.map(|r| vmuls(r, m.scale));
+        return blob.vertices.iter().map(|v| {
+            let p = rot(&rs, [itof0(v[0] as i32), itof0(v[1] as i32), itof0(v[2] as i32)]);
+            mesh_outcode(p, lo, hi)
+        }).collect();
+    }
+    let key = (m.o_class, m.rows, m.scale);
+    MESH_TRANSFORMS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.entries.get(&key) {
+            if entry.source.as_ref() == blob.vertices.as_slice() {
+                return mesh_outcodes(&entry.positions, lo, hi);
+            }
+        }
+        if let Some(entry) = cache.entries.remove(&key) {
+            cache.bytes -= entry.source.len() * (std::mem::size_of::<[i16; 4]>() + std::mem::size_of::<V3>());
+            cache.order.retain(|old| *old != key);
+        }
+        let positions = transformed_mesh(m, blob);
+        let output = mesh_outcodes(&positions, lo, hi);
+        while cache.entries.len() >= MESH_TRANSFORM_ENTRIES || cache.bytes + bytes > MESH_TRANSFORM_BYTES {
+            let Some(old) = cache.order.pop_front() else { break };
+            if let Some(entry) = cache.entries.remove(&old) {
+                cache.bytes -= entry.source.len() * (std::mem::size_of::<[i16; 4]>() + std::mem::size_of::<V3>());
+            }
+        }
+        cache.entries.insert(key, MeshTransform { source: blob.vertices.clone().into_boxed_slice(), positions: positions.into_boxed_slice() });
+        cache.order.push_back(key);
+        cache.bytes += bytes;
+        output
+    })
+}
+
+#[cfg(test)]
+mod mesh_transform_tests {
+    use super::*;
+
+    // The uncached kernel, kept in original operation order as an oracle.
+    fn reference(m: &CollMoby, blob: &MobyCollision, lo: V3, hi: V3) -> Vec<(V3, u32)> {
+        let rs = m.rows.map(|r| vmuls(r, m.scale));
+        blob.vertices.iter().map(|v| {
+            let p = rot(&rs, [itof0(v[0] as i32), itof0(v[1] as i32), itof0(v[2] as i32)]);
+            let mut code = 0;
+            for k in 0..3 {
+                code |= (neg(sub(p[k], lo[k])) as u32 | (neg(sub(hi[k], p[k])) as u32) << 1) << (8 * k);
+            }
+            (p, code)
+        }).collect()
+    }
+
+    fn actual(m: &CollMoby, blob: &MobyCollision, lo: V3, hi: V3) -> Vec<(V3, u32)> {
+        mesh_verts(m, blob, lo, hi).into_iter().map(|v| (v.p, v.code)).collect()
+    }
+
+    #[test]
+    fn cached_mesh_tracks_live_vertices_transform_and_query_bounds() {
+        MESH_TRANSFORMS.with(|cache| *cache.borrow_mut() = MeshTransformCache::default());
+        let mut m = CollMoby { o_class: 7, scale: ONE, rows: [[ONE, 0, 0], [0, ONE, 0], [0, 0, ONE]], ..Default::default() };
+        let mut blob = MobyCollision { vertices: vec![[1, 2, 3, 0], [-9, 8, 7, 0], [0, 0, 0, 0]], ..Default::default() };
+        let bounds = [([0; 3], [ONE; 3]), ([(-10.0f32).to_bits(); 3], [(10.0f32).to_bits(); 3])];
+        for (lo, hi) in bounds { assert_eq!(actual(&m, &blob, lo, hi), reference(&m, &blob, lo, hi)); }
+        let address = blob.vertices.as_ptr();
+        blob.vertices[0][1] = -123;
+        assert_eq!(address, blob.vertices.as_ptr());
+        assert_eq!(actual(&m, &blob, bounds[0].0, bounds[0].1), reference(&m, &blob, bounds[0].0, bounds[0].1));
+        m.rows[0][1] = (-0.0f32).to_bits();
+        m.scale = 0.5f32.to_bits();
+        assert_eq!(actual(&m, &blob, bounds[1].0, bounds[1].1), reference(&m, &blob, bounds[1].0, bounds[1].1));
+    }
+
+    #[test]
+    fn mesh_transform_cache_is_bounded_and_large_meshes_fall_back() {
+        MESH_TRANSFORMS.with(|cache| *cache.borrow_mut() = MeshTransformCache::default());
+        let mut m = CollMoby { scale: ONE, rows: [[ONE, 0, 0], [0, ONE, 0], [0, 0, ONE]], ..Default::default() };
+        let blob = MobyCollision { vertices: vec![[1, 2, 3, 0]], ..Default::default() };
+        for class in 0..100 { m.o_class = class; let _ = actual(&m, &blob, [0; 3], [ONE; 3]); }
+        MESH_TRANSFORMS.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache.entries.len() <= MESH_TRANSFORM_ENTRIES && cache.bytes <= MESH_TRANSFORM_BYTES);
+        });
+        let medium = MobyCollision { vertices: vec![[1, 2, 3, 0]; 1000], ..Default::default() };
+        for class in 100..120 { m.o_class = class; let _ = actual(&m, &medium, [0; 3], [ONE; 3]); }
+        MESH_TRANSFORMS.with(|cache| {
+            let cache = cache.borrow();
+            assert!(cache.entries.len() < 20 && cache.bytes <= MESH_TRANSFORM_BYTES);
+        });
+        let large = MobyCollision { vertices: vec![[1, 2, 3, 0]; MESH_TRANSFORM_BYTES / 20 + 1], ..Default::default() };
+        assert_eq!(actual(&m, &large, [0; 3], [ONE; 3]), reference(&m, &large, [0; 3], [ONE; 3]));
+    }
 }
 
 /// The faces as `(vertices, type)`, skipping outcode-culled and flag-excluded ones.
@@ -427,8 +583,8 @@ fn vol_prim_test(c: V3, r: F, cc: V3, rad: F, best: F) -> Option<(V3, V3, F)> {
     let rr2 = mul(rr, rr);
     let d2 = dot_x(e, e);
     let s = sub(rr2, d2);
-    let dist = add(0, sqrt(d2)); // vsqrt Q; vaddq.x vf2, vf0, Q
     if neg(s) { return None; }
+    let dist = add(0, sqrt(d2)); // vsqrt Q; vaddq.x vf2, vf0, Q
     let q = add(0, div(ONE, dist)); // vdiv Q, vf0w, vf2x
     let k = min(mul(dist, ONE), rad); // vminibcw.x
     let off = vmuls(vmuls(vsub(c, cc), q), k);
@@ -601,16 +757,16 @@ pub(super) fn line_pass(sc: &MobyScene, fl: u32, a: V3, b: V3, d: V3, list: &[(F
     for (x, y) in cells {
         for &idx in sc.grid.cell(x, y) {
             let id = idx as usize;
-            if Some(id) == ignore { continue; }
+            if Some(id) == ignore || stamped.contains(&id) { continue; }
             let Some(m) = sc.mobys.moby(id) else { continue };
-            if fl & 0x9 != 0 && m.mode & 0x4000 == 0 { continue; }
+            if !m.collision || fl & 0x9 != 0 && m.mode & 0x4000 == 0 { continue; }
             let bs = m.bsphere;
             let bc = [bs[0], bs[1], bs[2]];
             let t = min(max(dot_x(vsub(bc, a), dn), 0), *best_t);
             let e = vsub(vmadds(a, d, t), bc);
             let sq = vmul(e, e);
             let v = add(add(sub(sq[0], mul(bs[3], bs[3])), mul(ONE, sq[1])), mul(ONE, sq[2]));
-            if !m.collision || v as i32 > 0 || stamped.contains(&id) { continue; }
+            if v as i32 > 0 { continue; }
             stamped.push(id);
             let Some(blob) = sc.classes.get(&m.o_class) else { continue };
             let n = joint_count(blob, fl);

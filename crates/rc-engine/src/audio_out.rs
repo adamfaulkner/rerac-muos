@@ -56,7 +56,7 @@ pub fn enabled() -> bool { !std::env::var("RC_AUDIO").is_ok_and(|v| v.trim() == 
 
 /// Loads the level's audio data (bank, defs, sound instances, music VAGs; the collision mesh for the occlusion
 /// rays). None when disabled or when the bank is missing (with a warning).
-pub fn load(root: &Path, index: u32, core_index: &[u8], core: &LevelCore, core_data: &[u8], gameplay: &[u8], collision: Option<rc_formats::collision::Collision>) -> Option<LevelAudio> {
+pub fn load(root: &Path, index: u32, core_index: &[u8], core: &LevelCore, core_data: &[u8], gameplay: &[u8], collision: Option<Arc<rc_formats::collision::Collision>>) -> Option<LevelAudio> {
     if !enabled() { return None; }
     let t0 = Instant::now();
     let read = |name: &str| crate::disc_source::level_file(root, index, name);
@@ -65,7 +65,7 @@ pub fn load(root: &Path, index: u32, core_index: &[u8], core: &LevelCore, core_d
         let header = read("level_header.bin")?;
         let table = rc_formats::sound_bank::music_table(&header)?;
         let music: [Option<Vec<u8>>; 15] = std::array::from_fn(|k| (table[k] != 0).then(|| read(&format!("music/{k:03}.bin")).ok()).flatten());
-        Ok(LevelAudio::from_parts(&bank, core_index, core, core_data, gameplay, &header, &music, collision)?)
+        Ok(LevelAudio::from_parts_shared(&bank, core_index, core, core_data, gameplay, &header, &music, collision)?)
     };
     match run() {
         Ok(a) => {

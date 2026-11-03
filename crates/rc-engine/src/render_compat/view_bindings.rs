@@ -20,11 +20,26 @@ use std::collections::HashMap;
 
 pub(super) fn install(app: &mut App) {
     app.add_systems(PostUpdate, assert_game_lighting);
+    // The invariant above rules out Bevy lights and shadow casters. Their two
+    // mesh-visibility walks still scan the scene every frame, even though the
+    // game supplies its own lighting and shadows.
+    crate::performance::wrap_post_update_before_compat_cleanup(app);
+    app.world_mut().schedule_scope(PostUpdate, |world, schedule| {
+        for remove in [
+            schedule.remove_systems_in_set(bevy::light::check_dir_light_mesh_visibility, world, ScheduleCleanupPolicy::RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::light::check_point_light_mesh_visibility, world, ScheduleCleanupPolicy::RemoveSystemsOnly),
+        ] { remove.expect("remove unused Bevy shadow visibility checks"); }
+    });
+    crate::performance::wrap_render_before_compat_cleanup(app);
     let render = app.sub_app_mut(RenderApp);
     render.world_mut().schedule_scope(Render, |world, schedule| {
         for remove in [
             schedule.remove_systems_in_set(bevy::pbr::prepare_lights, world, ScheduleCleanupPolicy::RemoveSystemsOnly),
             schedule.remove_systems_in_set(bevy::pbr::prepare_mesh_view_bind_groups, world, ScheduleCleanupPolicy::RemoveSystemsOnly),
+            // ReRAC's 3D views have ClusterConfig::None and use the empty GL
+            // mesh-view bindings below. Building per-view light-cluster buffers
+            // still costs CPU and GPU uploads even though no Bevy lights exist.
+            schedule.remove_systems_in_set(bevy::pbr::prepare_clusters_for_cpu_clustering, world, ScheduleCleanupPolicy::RemoveSystemsOnly),
         ] { remove.expect("replace unused Bevy GL lighting bindings"); }
     });
     render.init_resource::<EmptyBindings>()

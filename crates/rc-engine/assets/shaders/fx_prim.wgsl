@@ -23,10 +23,24 @@ struct FxParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: FxFog;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> params: FxParams;
 
+#ifdef RERAC_RETAINED_FX
+struct FxBankVertex {
+    position: vec4<f32>,
+    uv: vec4<f32>,
+    color: vec4<f32>,
+}
+struct FxVertexBank { vertices: array<FxBankVertex, 16>, }
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var<uniform> vertex_bank: FxVertexBank;
+#endif
+
 struct FxVertex {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+#ifdef RERAC_RETAINED_FX
+    // Local mesh index is independent of a shared vertex slab's base vertex.
+    @location(3) index: u32,
+#endif
 }
 
 struct FxVertexOutput {
@@ -48,10 +62,18 @@ struct FxVertexOutput {
 @vertex
 fn vertex(v: FxVertex) -> FxVertexOutput {
     var out: FxVertexOutput;
-    out.position = position_world_to_clip(v.position);
+#ifdef RERAC_RETAINED_FX
+    let record = vertex_bank.vertices[v.index];
+    let position = record.position.xyz;
+    out.uv = record.uv.xy;
+    out.color = record.color;
+#else
+    let position = v.position;
     out.uv = v.uv;
     out.color = v.color;
-    let depth = -position_world_to_view(v.position).z * 1024.0;
+#endif
+    out.position = position_world_to_clip(position);
+    let depth = -position_world_to_view(position).z * 1024.0;
     let f = max(min(depth * fog.params.x + fog.params.y, fog.params.w), fog.params.z);
     out.fog = trunc(f) / 255.0;
 #ifdef RERAC_GLES

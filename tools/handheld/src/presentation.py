@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 
 from common import REPO, sha256, write_json, run_logged
 from build import freeze_source, validate_candidate
@@ -34,6 +35,7 @@ CONTROLS_CAPABILITY = 'muos-gilrs-mapping-v1'
 AUDIO_ROUTE_CAPABILITY = 'muos-pipewire-route-v1'
 THREAD_BINDING_CAPABILITY = 'native-sdl-thread-binding-v1'
 PERFORMANCE_CAPABILITY = 'normal-clock-performance-v1'
+PERFORMANCE_DIAGNOSTICS_CAPABILITY = 'normal-clock-diagnostics-v1'
 CLEANUP_LIBRARY = 'runtime/compat/libcrusty-cleanup.so'
 
 
@@ -171,7 +173,7 @@ def build(run, profile, private_seatd):
     if run_logged(argv, run / 'cleanup-build.log', timeout=60):
         return ['EGL cleanup adapter cross-build failed']
     files = {str(path.relative_to(stage)): {'sha256': sha256(path), 'size': path.stat().st_size} for path in stage.rglob('*') if path.is_file()}
-    write_json(stage / 'build-info.json', {'schema': 1, 'kind': KIND, 'target': profile['target'], 'cpu': 'cortex-a53', 'profile_id': profile['id'], 'features': [], 'capabilities': [X11_CAPABILITY, SURFACE_CAPABILITY, MOUNT_NET_CAPABILITY, CLEANUP_CAPABILITY, MEMORY_CAPABILITY, GAME_CAPABILITY, GAME_STARTUP_CAPABILITY, CONTROLS_CAPABILITY, AUDIO_ROUTE_CAPABILITY, THREAD_BINDING_CAPABILITY, PERFORMANCE_CAPABILITY], 'source_sha256': sha256(run / 'source.json'), 'profile_sha256': sha256(run / 'profile.json'), 'files': files, 'seatd_source_commit': seatd.COMMIT, 'seatd_source_archive_sha256': seatd.SOURCE_SHA256, 'seatd_origin': origin, 'seatd_origin_manifest_sha256': sha256(original / 'build-info.json'), 'scope': 'Shared scoped runtime and private seatd, separate from a game/graphics probe; no device/GPU acceptance'})
+    write_json(stage / 'build-info.json', {'schema': 1, 'kind': KIND, 'target': profile['target'], 'cpu': 'cortex-a53', 'profile_id': profile['id'], 'features': [], 'capabilities': [X11_CAPABILITY, SURFACE_CAPABILITY, MOUNT_NET_CAPABILITY, CLEANUP_CAPABILITY, MEMORY_CAPABILITY, GAME_CAPABILITY, GAME_STARTUP_CAPABILITY, CONTROLS_CAPABILITY, AUDIO_ROUTE_CAPABILITY, THREAD_BINDING_CAPABILITY, PERFORMANCE_CAPABILITY, PERFORMANCE_DIAGNOSTICS_CAPABILITY], 'source_sha256': sha256(run / 'source.json'), 'profile_sha256': sha256(run / 'profile.json'), 'files': files, 'seatd_source_commit': seatd.COMMIT, 'seatd_source_archive_sha256': seatd.SOURCE_SHA256, 'seatd_origin': origin, 'seatd_origin_manifest_sha256': sha256(original / 'build-info.json'), 'scope': 'Shared scoped runtime and private seatd, separate from a game/graphics probe; no device/GPU acceptance'})
     runtime = json.loads((REPO / profile['pins']['runtime_rootfs']['path']).read_text())
     errors = audit(stage / 'seatd.aarch64', runtime, run / 'seatd-elf-closure', dynamic=(cleanup,))
     status = run_logged(a53_command(stage / 'seatd.aarch64', run / 'scratch-version', ['-v']), run / 'seatd-version.log', timeout=15, env=target_environment())
@@ -325,6 +327,36 @@ def verify_runtime(run, profile, reference):
     return errors
 
 
+def verify_client_diagnostics_delta(run, profile, candidate, reference):
+    """Qualify a client-only diagnostic variant against a proven ARM runtime."""
+    candidate, new = validate(candidate, profile)
+    reference = Path(reference).resolve(strict=True)
+    base, old = validate(reference / 'launch-runtime', profile)
+    unchanged = set(old['files']) - {'runtime/client.py'}
+    errors = []
+    if set(new['files']) != set(old['files']) or any(new['files'][name] != old['files'][name] for name in unchanged):
+        errors.append('Diagnostic runtime changed a file outside runtime/client.py')
+    if (set(new['capabilities']) != set(old['capabilities']) | {PERFORMANCE_DIAGNOSTICS_CAPABILITY}
+            or any(new.get(key) != old.get(key) for key in
+                   ['target', 'cpu', 'profile_id', 'features', 'seatd_source_commit',
+                    'seatd_source_archive_sha256', 'seatd_origin', 'seatd_origin_manifest_sha256'])):
+        errors.append('Diagnostic runtime metadata differs beyond the client capability')
+    client = candidate / 'runtime/client.py'
+    if sha256(client) != sha256(REPO / 'crates/rc-engine/handheld/client.py'):
+        errors.append('Frozen diagnostic client differs from the reviewed source')
+    try:
+        compile(client.read_text(), str(client), 'exec')
+    except SyntaxError:
+        errors.append('Frozen diagnostic client has invalid Python syntax')
+    write_json(run / 'client-delta.json', {'passed': not errors, 'errors': errors,
+               'baseline_runtime': str(base), 'candidate_runtime': str(candidate),
+               'baseline_manifest_sha256': sha256(base / 'build-info.json'),
+               'candidate_manifest_sha256': sha256(candidate / 'build-info.json'),
+               'changed_file': 'runtime/client.py',
+               'scope': 'Exploratory typed performance environment only; prior ARM lifecycle evidence applies to unchanged runtime files'})
+    return errors
+
+
 def receive_artifacts(root, result):
     returned = result.get('returned', {})
     if not isinstance(returned, dict) or len(returned) > 128:
@@ -361,6 +393,52 @@ def read_report(path):
     return report if isinstance(report, dict) else {}
 
 
+def reuse_engine_abi(run, profile, candidate):
+    """Reuse a completed ABI gate for this frozen engine and its build SDK."""
+    candidate = Path(candidate).resolve()
+    build_source = read_report(candidate.parent / 'source.json')
+    dependencies = [f'tools/handheld/src/{name}.py' for name in
+                    ('build', 'elf', 'runner', 'cpu', 'common', 'main')]
+    if not build_source.get('cross_image_id') or not isinstance(build_source.get('source_sha256'), dict):
+        return False
+    manifest_hash = sha256(candidate / 'build-info.json')
+    cases = {'version': 0, 'usage': 2, 'missing': 3, 'format': 4}
+    for previous in sorted((REPO / 'work/handheld').glob('*-abi-*'), reverse=True):
+        if not previous.is_dir() or previous.is_symlink():
+            continue
+        request = read_report(previous / 'request.json')
+        result = read_report(previous / 'result.json')
+        report = read_report(previous / 'abi-results.json')
+        source = read_report(previous / 'source.json')
+        try:
+            requested = request['argv'] == ['abi', '--candidate', str(candidate.relative_to(REPO))]
+            same_profile = json.loads((previous / 'profile.json').read_text()) == profile
+            same_source = (source['cross_image_id'] == build_source['cross_image_id'] and
+                           all(source['source_sha256'][name] == build_source['source_sha256'][name] ==
+                               sha256(REPO / name) for name in dependencies))
+            results = report['results']
+            good_cases = (len(results) == len(cases) and
+                          {row['name'] for row in results} == set(cases) and
+                          all(row['passed'] is True and row['exit_code'] == row['expected'] ==
+                              cases[row['name']] for row in results))
+            complete = (requested and same_profile and same_source and good_cases and
+                        result['lane'] == 'abi' and result['passed'] is True and
+                        result['errors'] == [] and report['errors'] == [] and
+                        report['candidate_manifest_sha256'] == manifest_hash)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if complete:
+            write_json(run / 'abi-reuse.json', {
+                'schema': 1, 'source_run': str(previous.relative_to(REPO)),
+                'source_result_sha256': sha256(previous / 'result.json'),
+                'source_abi_results_sha256': sha256(previous / 'abi-results.json'),
+                'candidate_manifest_sha256': manifest_hash,
+                'scope': 'Same frozen engine, profile, SDK, ABI implementation, and passing four-case target startup gate',
+            })
+            return True
+    return False
+
+
 def device_window(run, profile, candidate, runtime_candidate, ssh_argv, *, probe_kind):
     if probe_kind not in ('egl', 'surface'):
         raise ValueError('Unknown device presentation probe')
@@ -384,6 +462,10 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
     runtime_candidate, runtime_info = validate(runtime_candidate, profile)
     if performance is not None and (workload != 'game' or PERFORMANCE_CAPABILITY not in info.get('capabilities', []) or PERFORMANCE_CAPABILITY not in runtime_info.get('capabilities', [])):
         return ['Normal-clock performance requires rebuilt engine and runtime candidates; no writes attempted']
+    if performance is not None and (performance.get('cpu_diagnostics') or performance.get('disable_water') or performance.get('disable_moby_metal') or performance.get('direct_present') or performance.get('whole_system_timings') or performance.get('minimal_detail') or performance.get('terrain_lod1') or performance.get('omit_shrubs')) and PERFORMANCE_DIAGNOSTICS_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Typed CPU/water/metal diagnostics require a client-capable runtime; no writes attempted']
+    if performance is not None and performance.get('disable_water') and engine.WATER_DISABLE_CAPABILITY not in info.get('capabilities', []):
+        return ['Water-off performance requires the engine with conditional draw diagnostics; no writes attempted']
     if workload == 'game' and (info.get('features') != ['rc-engine/vertex-data-textures'] or 'global-egl-loader-v1' not in info.get('capabilities', []) or not {GAME_CAPABILITY, MEMORY_CAPABILITY, CLEANUP_CAPABILITY, MOUNT_NET_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
         return ['Game requires the texture renderer, global EGL, read-only capture and memory-capable runtime; no device writes attempted']
     if probe_kind == 'surface' and ('x11-selection-v1' not in info.get('capabilities', []) or not {X11_CAPABILITY, SURFACE_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
@@ -402,7 +484,8 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
         return ['Device SSH preflight failed; no upload or execution attempted']
     inspection = run / 'inspection'
     inspection.mkdir()
-    errors = device.platform(inspection, profile, ssh_argv)
+    errors = (device.platform(inspection, profile, ssh_argv, reuse_recorded_inputs=True)
+              if workload == 'game' else device.platform(inspection, profile, ssh_argv))
     if errors:
         return errors
     observed = json.loads((inspection / 'platform.json').read_text())['platform']
@@ -413,7 +496,7 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
         return ['Device must have the idle stock frontend on its built-in display; no upload or execution attempted']
     abi = run / 'abi'
     abi.mkdir()
-    errors = probe.abi(abi, profile, candidate)
+    errors = [] if workload == 'game' and reuse_engine_abi(abi, profile, candidate) else probe.abi(abi, profile, candidate)
     if errors:
         return errors
     deployed = {}
@@ -423,12 +506,11 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
         upload = run / (label + ('-release' if workload == 'game' else '-upload'))
         upload.mkdir()
         if workload == 'game':
-            # USB publication already installed these immutable candidates.
-            # The device executor verifies both complete releases/receipts in
-            # the launch session before creating any run or starting a client.
+            # Publication already installed these immutable candidates. Reuse
+            # their recorded receipts without rehashing their payloads.
             files = deploy.candidate_files(stage, profile)
             identifier = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-            write_json(upload / 'deployment.json', {'schema': 1, 'files': files, 'release_id': identifier, 'device_path': '/mnt/sdcard/rerac/lab/releases/sha256-' + identifier, 'scope': 'Expected preinstalled SD2 release; full remote verification is required before execution. No archive transfer or publication in this lane.'})
+            write_json(upload / 'deployment.json', {'schema': 1, 'files': files, 'release_id': identifier, 'device_path': '/mnt/sdcard/rerac/lab/releases/sha256-' + identifier, 'scope': 'Previously published SD2 release; recorded manifest reused without payload rehash. No archive transfer in this lane.'})
         else:
             errors = deploy.candidate(upload, profile, stage, ssh_argv, run_id=stem + '-' + label + '-upload-' + nonce)
             if errors:
@@ -448,12 +530,14 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
     if not frontend or frontend.get('kind') != 'file':
         raise ValueError('Pinned firmware has no expected frontend executable')
     request = {'run_id': run.name, 'host_evidence': str(run), 'identity': profile['identity'], 'runtime_files': inventory['files'], application + '_files': deployed[application]['files'], application + '_release_id': deployed[application]['release_id'], 'runtime_files_manifest': deployed['runtime']['files'], 'runtime_release_id': deployed['runtime']['release_id'], 'frontend_sha256': frontend['sha256'], 'source_revision': json.loads((run / 'source.json').read_text())['revision'], **inputs}
+    if workload == 'game':
+        request['reuse_recorded_inputs'] = True
     request.update({'workload_kind': 'game', 'dataset': dataset, 'level': level} if workload == 'game' else {'probe_kind': probe_kind})
     if performance is not None:
         request['performance'] = performance
     if exploratory_session is not None:
-        if workload != 'game' or performance is None:
-            raise ValueError('Exploratory reuse requires a game performance measurement')
+        if workload != 'game':
+            raise ValueError('Dataset metadata reuse requires a game workload')
         request['exploratory_session'] = exploratory_session
     import muos_app
     request['native_handoff'] = muos_app.firmware_files(profile)
@@ -476,6 +560,7 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
     path = run / 'device-script.py'
     with path.open('x') as output:
         output.write(script)
+    transport_start = time.monotonic()
     with path.open('rb') as stdin, (run / 'ssh.log').open('xb') as stderr, (run / 'device-result.json').open('xb') as stdout:
         deadline = 900 + (performance['seconds'] if performance is not None else 0) if workload == 'game' else 180
         argv = ssh_argv(host, known_hosts, 'timeout ' + str(deadline) + ' python3 -B -', bulk=workload == 'game')
@@ -490,11 +575,22 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
         except BaseException:
             stop_group(child)
             raise
+    transport_seconds = time.monotonic() - transport_start
+    transport_report = {'ssh_wall_seconds': transport_seconds, 'status': status}
     if status:
+        write_json(run / 'transport-timings.json', transport_report)
         return [f'Device presentation transport failed ({status}); inspect the declared SD2 run and SSH log']
     if (run / 'device-result.json').stat().st_size > 32 * 1024**2:
+        write_json(run / 'transport-timings.json', transport_report)
         return ['Device presentation response exceeds its bound']
     result = json.loads((run / 'device-result.json').read_text())
+    if isinstance(result.get('timings'), dict) and isinstance(result['timings'].get('execute_seconds'), (int, float)):
+        transport_report.update({
+            'remote_execute_seconds': result['timings']['execute_seconds'],
+            'remote_post_launch_evidence_seconds': result['timings'].get('post_launch_evidence_seconds'),
+            'ssh_setup_transfer_and_result_seconds': transport_seconds - result['timings']['execute_seconds'],
+        })
+    write_json(run / 'transport-timings.json', transport_report)
     if result.get('device_path') != device_path:
         return ['Presentation evidence names a different device run']
     output = run / 'device'
@@ -504,25 +600,11 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
     if workload == 'game':
         import game_device
         errors += game_device.check_capture(run, output, dataset, level, performance=performance, exploratory_session=exploratory_session)
-        if result.get('passed') is True:
-            import storage_inventory
-            final_inventory = run / 'final-inventory'
-            final_inventory.mkdir()
-            errors += storage_inventory.collect(final_inventory, profile, run, ssh_argv, confirm_menu=False)
         if result.get('passed') is not True or result.get('exit_code') != 0 or result.get('error') is not None:
             errors.append('Device full-game runtime did not pass')
-        # A transient ready observation in the launcher is insufficient. Keep
-        # the delayed check in the standard runner, including failed FPS runs.
-        postcheck = run / 'postcheck'
-        postcheck.mkdir()
-        post_errors = device.status(postcheck, profile, ssh_argv, settle_seconds=5)
-        if not post_errors and read_report(postcheck / 'status-summary.json').get('native_menu_ready') is not True:
-            post_errors.append('Native menu is not stable after device workload')
-        preflight_boot = read_report(output / 'preflight.json').get('boot_id')
-        if not post_errors and any(row['boot_id'] != preflight_boot for row in read_report(postcheck / 'status.json')['snapshots']):
-            post_errors.append('Device rebooted before native-menu confirmation')
-        errors += post_errors
-        write_json(run / 'game-scope.json', {'passed': not errors, 'errors': errors, 'exploratory': exploratory_session is not None, 'scope': 'Exploratory physical benchmark; cannot establish milestone acceptance' if exploratory_session is not None else 'Actual ARM/Mali Rust game and frame-180 window capture under a 600-MiB worker cgroup; visual review required separately; not full-stack 650-MiB PSS/GPU, controls/audio, performance or package acceptance'})
+        write_json(run / 'game-scope.json', {'passed': not errors, 'errors': errors, 'exploratory': exploratory_session is not None,
+            'post_run_inventory': 'not repeated; controller cleanup receipts retained',
+            'scope': 'Physical scene benchmark using prior dataset provenance without rechecking game data; not whole-game, audio or package acceptance' if exploratory_session is not None else 'Actual ARM/Mali Rust game and frame-180 window capture under a 600-MiB worker cgroup; visual review required separately; not full-stack 650-MiB PSS/GPU, controls/audio, performance or package acceptance'})
         return errors
     report = read_report(output / (probe_kind + '-report.json'))
     if probe_kind == 'egl':

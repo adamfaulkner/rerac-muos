@@ -7,14 +7,34 @@ import json
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from device_run import check_mount, directories, run_path
+import device_run
 import main as entry
 
 
 class DeviceStorage(unittest.TestCase):
+    def test_recorded_inputs_skip_inventory_but_check_live_identity_and_sd2(self):
+        expected = {'board': 'known'}
+        def collector():
+            raise AssertionError('recorded inputs must not collect or hash system files')
+        identity = Mock(return_value=expected)
+        request = {'identity': expected, 'reuse_recorded_inputs': True}
+        with patch.object(Path, 'read_text', return_value='/dev/mmcblk1p1 /mnt/sdcard vfat rw 0 0'), \
+             patch.dict(collector.__globals__, {'collect_identity': identity}):
+            mount, inventory = device_run.verify_device(request, collector)
+            self.assertEqual(mount['source'], '/dev/mmcblk1p1')
+            self.assertEqual(inventory['input_policy'], 'recorded-provenance')
+            self.assertEqual(inventory['files'], [])
+            identity.return_value = {'board': 'different'}
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                device_run.verify_device(request, collector)
+        with patch.object(Path, 'read_text', return_value='/dev/mmcblk0p1 /mnt/sdcard vfat rw 0 0'):
+            with self.assertRaisesRegex(ValueError, 'SD2'):
+                device_run.verify_device(request, collector)
+
     def test_only_mounted_writable_executable_sd2_is_accepted(self):
         self.assertEqual(check_mount("/dev/mmcblk1p1 /mnt/sdcard vfat rw,noatime 0 0")["source"], "/dev/mmcblk1p1")
         for mounts in ["", "/dev/mmcblk0p6 /mnt/mmc exfat rw 0 0", "/dev/mmcblk0p6 /mnt/sdcard exfat rw 0 0", "/dev/mmcblk1p1 /mnt/sdcard vfat ro 0 0", "/dev/mmcblk1p1 /mnt/sdcard vfat rw,noexec 0 0"]:

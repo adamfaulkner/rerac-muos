@@ -188,6 +188,7 @@ fn salesman_class(play: &Play) -> anyhow::Result<MobyAnimClass> {
 impl VendorRt {
     /// The placement tables (the approach beam uses them while no vendor is open).
     pub fn layout(&self) -> Option<rc_game::menus::vendor::layout::VendorLayout> { self.tables.as_ref().and_then(|t| t.layout.clone()) }
+    pub fn layout_ref(&self) -> Option<&rc_game::menus::vendor::layout::VendorLayout> { self.tables.as_ref().and_then(|t| t.layout.as_ref()) }
 
     fn load(&mut self, play: &Play, assets: Option<&MenuAssets>) {
         if self.loaded { return; }

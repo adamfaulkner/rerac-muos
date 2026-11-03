@@ -103,6 +103,16 @@ fn vertex(v: ParticleVertex) -> ParticleVertexOutput {
     }
     let s = read_sprite(i);
     let kind = (s.c.y >> 18u) & 3u;
+    // Particle texture alpha is at most 128 in GS units. For A's >=128
+    // depth-writing test, even its maximum texel cannot make a quad whose
+    // endpoint alphas are <=126 pass. Retain one unit of margin for GLES
+    // interpolation/rounding, and leave the color-only B pass unchanged.
+    let alpha0 = s.c.x >> 24u;
+    let alpha1 = select(alpha0, s.c.z >> 24u, kind >= 2u);
+    if (params.misc.x < 0.5 && params.misc.y >= 128.0 && max(alpha0, alpha1) < 127u) {
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
     var st = vec2<f32>(f32(k & 1u), f32(k >> 1u));
     var c = s.c.x;
     if (kind >= 2u) {

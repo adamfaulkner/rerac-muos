@@ -1207,6 +1207,21 @@ mod tests {
     }
 
     #[test]
+    fn singleton_joint_chains_match_overlapping_prefixes() {
+        let class = class747();
+        let joints: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for (frame_a, frame_b, t) in [(0, 0, 0.0), (0, 1, 0.5), (1, 0, 0.25)] {
+            let state = AnimState { seq_a: 0, frame_a, seq_b: 0, frame_b, t, ..AnimState::spawn(&class) };
+            for count in [1usize, 2, 4, 16, 128, 256] {
+                let prefixes: Vec<&[u8]> = (1..=count).map(|n| &joints[..n]).collect();
+                let singles: Vec<&[u8]> = joints[..count].iter().map(std::slice::from_ref).collect();
+                assert_eq!(joint_translations(&class, &state, None, &singles),
+                           joint_translations(&class, &state, None, &prefixes), "count {count}, t {t}");
+            }
+        }
+    }
+
+    #[test]
     fn class_copies_share_keys_with_independent_sequence_slots_and_lifetimes() {
         let original = class747();
         let mut copy = original.clone();

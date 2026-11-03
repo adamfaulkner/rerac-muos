@@ -147,9 +147,9 @@ pub fn update(w: &mut World, id: MobyId) {
     let cam_t = c::pi32(w, id, CAMERA_T);
     if 0 < cam_t { c::set_pi32(w, id, CAMERA_T, cam_t - 1); }
     let mut next = c::pi32(w, id, PT);
-    let mut moved = false;
-    if st(w, id) != 0 { moved = pick(w, id, &mut next); }
     let tg = target::acquire(w, id, range(w, id, alert));
+    let mut moved = false;
+    if st(w, id) != 0 { moved = pick(w, id, &mut next, tg.pos); }
     let t = tg.pos;
     let hit = w.get_hit(id, 0x21_0000, false);
     let res = damage::resolve(w, id, hit, D, 0, 4);
@@ -702,11 +702,13 @@ const EXHAUST_C1: [u32; 6] = [0x4f00_8fff, 0x4f00_8fff, 0x4f00_7fff, 0x4f00_6fff
 const EXHAUST_C2: [u32; 6] = [0x2f00_5f7f, 0x2f00_4f7f, 0x2f00_3f7f, 0x2f00_004f, 0x2f00_0000, 0x3f00_0000];
 
 fn jet_exhaust(w: &mut World, id: MobyId, old: c::V) {
+    // The particles differ in velocity, colour, size and life, but leave the
+    // same joint in this tick. Evaluating the posed joint is relatively costly.
+    let j = w.joint_point(id, 1);
     for _ in 0..3 {
         let x = w.rng.randf(1.0, -1.0) * c::DT * 0.2;
         let y = w.rng.randf(1.0, -1.0) * c::DT * 0.2;
         let z = w.rng.randf(0.8, 1.2) * c::DT * -7.0;
-        let j = w.joint_point(id, 1);
         let r = w.m(id).rows;
         let v = c::add(std::array::from_fn(|k| if k == 3 { 0.0 } else { r[0][k] * x + r[1][k] * y + r[2][k] * z }), c::sub(c::pos(w, id), old));
         let a = w.rng.randi(6);
@@ -723,9 +725,8 @@ fn jet_exhaust(w: &mut World, id: MobyId, old: c::V) {
 /// nearest (only the marked ones, w = 1, when the path has any), the one nearest Ratchet when alerted; else the one
 /// turning the most away from him (< 90°), or one at least 12 away. One-way paths: the next marked point (or the end).
 /// True when the pick is not the nearest point.
-pub fn pick(w: &mut World, id: MobyId, idx: &mut i32) -> bool {
+pub fn pick(w: &mut World, id: MobyId, idx: &mut i32, t: c::V) -> bool {
     let alert = alerted(w, id);
-    let t = target::acquire(w, id, range(w, id, alert)).pos;
     let Some(s) = spline(w, id, PATH) else { return false };
     let n = count(w, s);
     if n == 0 { return false; }

@@ -352,6 +352,28 @@ fn kerwan_1342_hints_stats_flags_and_cable() {
 }
 
 #[test]
+fn kerwan_blaster_hint_and_used_weapon_stat() {
+    let Some(mut lv) = load(3, 1342) else { eprintln!("skipped"); return };
+    lv.arm();
+    lv.at(0x3c);
+    lv.hero.group = 0;
+    lv.hero.state = 1;
+    lv.items.owned[15] = true;
+    lv.items.ammo[15] = 21;
+    for (id, moby) in lv.table.mobys.iter_mut().enumerate() {
+        if id != lv.director && moby.state != 0xff { moby.state = 0xfe; }
+    }
+    assert_eq!(lv.run(), (20000, 0x4a), "no nearby creatures permits the blaster hint");
+    lv.hero.state = 0x1e;
+    lv.away();
+    lv.run();
+    assert_eq!(lv.moves(19).count, 1, "using the weapon records the stat even outside the cuboid");
+    lv.hero.state = 1;
+    lv.at(0x3c);
+    assert_ne!(lv.run(), (20000, 0x4a), "used weapon suppresses the hint");
+}
+
+#[test]
 fn aridia_1324_reminder_and_flag() {
     let Some(mut lv) = load(2, 1324) else { eprintln!("skipped"); return };
     lv.at(0x14);

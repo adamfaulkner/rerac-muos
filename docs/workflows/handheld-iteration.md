@@ -20,6 +20,7 @@ AA, shadow and thread settings as the physical performance lane:
 podman exec -e RC_EXTRACTED=/game-data -e RC_SETTINGS_FILE=0 -e RC_SAVE_DIR=0 -e RC_CACHE=0 \
   rerac-dev cargo xtask test-handheld vertex-data-render \
   --candidate work/handheld/20261019T044826Z-vertex-data-render-c45b2fc4581e/candidate \
+  --fixture-reference work/handheld/20261020T185111Z-vertex-data-render-9a062a4543c8 \
   --level 0 --performance-seconds 15 --render-height 240 \
   --disable-aa --disable-shadows --threads 1 --repeat 3
 ```
@@ -32,10 +33,17 @@ stop repetitions; a slow control is still useful data. No native result proves
 handheld FPS. Inspect complete logs and captures, and measure the work the
 optimization claims to save, before another ARM candidate build.
 
+Native render lanes reuse `--fixture-reference` as prior provenance only. They
+do not rescan, stat-compare or hash game data. The reference above is the
+October 20 inventory and can be used for any level it covered.
+
 `--cpu-diagnostics` adds sparse CPU stage/system scopes. It is instrumented
 diagnostic data and should be compared with a matched instrumented control;
 ordinary timings omit it. The option does not enable the expensive whole-system
-trace. `--hud-demo`, deterministic capture-frame overrides and allocation
+trace. For a coverage check before an ARM diagnostic build, add
+`--whole-system-timings` to a short timed native render. The runner records the
+opt-in and rejects a trace missing the expanded Render system set. Its FPS is
+instrumented and native-only. `--hud-demo`, deterministic capture-frame overrides and allocation
 profiling cannot be combined with timed runs.
 
 Native deterministic scene and HUD captures also accept `--render-height`,
@@ -44,6 +52,9 @@ proposed quality setting before building ARM. The 192p option renders 256×192
 at 4:3 and scales to the 640×480 display; inspect text and gameplay detail rather
 than assuming the lower resolution is acceptable. These captures retain the
 deterministic clock and cannot establish FPS.
+For an image comparison of baked terrain, pass `--baked-terrain-lod 0` or `1`
+with the same frozen native candidate. The runner clears inherited `RC_*`
+variables before game launch, so a parent-shell override does not reach it.
 Add `--hud-demo --hud-text-demo` for a fixed regular-font text window containing
 letters and digits. The ordinary HUD demo alone does not exercise text reliably.
 
@@ -108,33 +119,46 @@ bypassed with working SSH rather than blocking small updates on USB repair.
 
 ## Reuse verified inputs for exploratory device runs
 
-`device-session --data-reference PUBLISHED_DATA_RUN --exploratory-session NAME`
-checks a dataset without starting graphics. On first use it hashes all bytes;
-subsequent uses check the same boot, SD2 mount, receipt, file set, sizes and
-metadata for up to two hours. A mutation, media/boot change or expiry invalidates
-the session; choose a new name and perform a fresh full verification.
-Actual cold/warm qualification on 2026-10-20 took 183.693 s / 0.984 s. This
-measures the dataset phase, not overall iteration or build speed.
+For a new-area performance sweep, seed a session from an existing fully
+verified game run and pass `--exploratory-session` to every `device-game` run.
+The runner reuses that session's prior provenance without rechecking the game
+data, its metadata or its receipt. No timer or reboot triggers verification.
+The 2026-10-20 run spent 181.669 seconds rehashing unchanged data.
+
+```sh
+podman exec rerac-dev cargo xtask test-handheld device-session \
+  --data-reference work/handheld/20261017T213033Z-device-data-ecc284e49a7d \
+  --exploratory-session kerwan-20261020 \
+  --reference work/handheld/20261020T183418Z-device-game-ee8cb886ecc6
+```
+
+`device-session` records prior provenance without starting graphics or
+rechecking the dataset. Historical cold/warm qualification on 2026-10-20 took
+183.693 s / 0.984 s.
 
 Pass the same `--exploratory-session NAME` to `device-game --performance-seconds
 ...` to reuse this entry verification. Every workload retains its own logs,
 capture, runtime/namespace and memory cleanup. Session metadata lives under
 `/mnt/sdcard/rerac/lab/sessions/NAME/verification.json`, separately from user data.
 
-**Metadata reuse is exploratory evidence.** Such measurements record
-`exploratory=true`, `measured_target_conditions` and `target_met=false`, even
-when fast enough. Ordinary acceptance runs continue hashing the full dataset
-and checking actual game speed, successful presents and all current gates.
-Confirm a promising candidate through the full physical protocol and the
-same-candidate longer run. A local or cached-input result cannot satisfy the
->30-FPS milestone.
+**Metadata reuse is exploratory input evidence.** Measurements still record
+actual game speed, successful presents and lifecycle checks, with
+`measured_target_conditions` distinct from the older full-byte `target_met`
+flag. Confirm a promising candidate with a longer same-candidate physical run
+using the same metadata path. Local native FPS alone cannot establish handheld
+performance.
 
 The physical game runner now automatically performs a delayed native-menu
 check after collection: a five-second settle followed by three observations,
 matching boot and stable menu identity under the real firmware launcher, with
-no owned processes/loops. Repetitions stop if this fails. Per-run runtime images
-still use unique inodes for safe loop-device ownership on Linux 4.9; do not
-replace that proof with a shared image without revalidating failure cleanup.
+no owned processes/loops. Repetitions stop if this fails. The runner can move a
+completed, cleanly detached owned `runtime.squashfs` into the next run instead
+of rewriting 55,398,400 bytes. An exclusive lock serializes that move; it checks
+the prior run's ownership and cleanup receipts and refuses an attached image.
+The controller then validates and leases the file inside the new run as before.
+Interrupted or otherwise unproven images are not reused. This change passed
+focused host harness tests but has not yet run on the physical device; retain
+one clean runtime image during the initial SD2 cleanup so it can be used.
 
 The runner also inventories a completed game's exact SD2 run and immutable
 releases, including the final remote `result.json` written after initial artifact

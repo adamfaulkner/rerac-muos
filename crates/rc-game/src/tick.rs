@@ -27,13 +27,62 @@
 use crate::follow_camera::{CamInput, Camera, CameraOptions, CameraView};
 use crate::hero::items::{items_update, HitSink, ItemData, ItemEnv, ItemGlobals, NoHits};
 use crate::hero::{hero_update_with_sounds, AnimCtl, Env, Hero, HeroSounds, HeroTick, NoHeroSounds};
-use crate::collision_query::OwnedScene;
-use crate::moby_runtime::{MobyId, MobyTable};
+use crate::collision_query::{MobyScene, OwnedScene};
+use crate::moby_runtime::{Moby, MobyId, MobyTable};
 use crate::moby_update::services::{HitRecord, HitTemplate};
 use crate::pad::PadState;
 use crate::ps2v::Pf;
 use crate::rng::Rng;
 use rc_formats::collision::Collision;
+use std::time::Instant;
+
+/// The hero and item searches need a fresh projection of the moby run list.
+/// Group activation and class order still come from the full scheduler rule.
+#[derive(Clone, Copy)]
+pub enum RunListProjection { HeroTargets, Targetable }
+
+impl RunListProjection {
+    pub fn includes(self, m: &Moby) -> bool {
+        use crate::moby_runtime::mode;
+        m.mode & mode::TARGETABLE != 0 || matches!(self, Self::HeroTargets)
+            && (m.o_class == crate::hero::swingshot::PULL_CLASS
+                || m.o_class == crate::hero::swingshot::SWING_CLASS)
+    }
+}
+
+#[derive(Default)]
+struct TickCpuProfile {
+    ticks: u32,
+    stages_ns: [u128; 12],
+}
+
+thread_local! {
+    static TICK_CPU_PROFILE: std::cell::RefCell<TickCpuProfile> = std::cell::RefCell::new(TickCpuProfile::default());
+}
+
+fn cpu_diagnostics() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var_os("RC_PERF_SECONDS").is_some()
+            && std::env::var("RC_CPU_DIAGNOSTICS").as_deref() == Ok("1"));
+    *ON
+}
+
+fn record_cpu_stages(marks: [Option<Instant>; 13]) {
+    if marks.iter().any(Option::is_none) { return; }
+    TICK_CPU_PROFILE.with(|profile| {
+        let mut profile = profile.borrow_mut();
+        for (i, pair) in marks.windows(2).enumerate() {
+            profile.stages_ns[i] += pair[1].unwrap().duration_since(pair[0].unwrap()).as_nanos();
+        }
+        profile.ticks += 1;
+        if profile.ticks == 120 {
+            let ms = profile.stages_ns.map(|ns| ns as f64 / 120.0e6);
+            println!("performance game tick stages: mean ms/tick over 120 ticks: pre_mobys={:.3}, mobys={:.3}, hero_before_scene={:.3}, hero_scene={:.3}, hero_carriers={:.3}, hero_prep_rest={:.3}, hero_update={:.3}, hero_finish={:.3}, particles={:.3}, camera_prep={:.3}, camera_update={:.3}, camera_finish={:.3}",
+                ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7], ms[8], ms[9], ms[10], ms[11]);
+            *profile = TickCpuProfile::default();
+        }
+    });
+}
 
 /// RCNT1 counts in one NTSC field (the main loop's catch-up threshold).
 pub const FIELD_RCNT1: u32 = 0x2580;
@@ -105,6 +154,26 @@ pub type SoundHook<'a> = dyn FnMut(&MobyTable, &Hero, &CameraView, &mut Rng, u64
 pub trait MobySystem {
     /// What the collision kernels read of `table` now (a snapshot; None: no moby collision, world only).
     fn scene(&mut self, table: &MobyTable) -> Option<OwnedScene>;
+    /// Run a read-only camera query against the table after the hero write-back.
+    /// Implementations with a live scene can borrow it for the call; the owned
+    /// fallback preserves the behavior of simpler/test moby systems.
+    fn with_camera_scene(&mut self, table: &MobyTable, use_scene: &mut dyn FnMut(Option<&MobyScene<'_>>)) {
+        let owned = self.scene(table);
+        let view = owned.as_ref().map(OwnedScene::scene);
+        use_scene(view.as_ref());
+    }
+    /// A pre-hero collision view over the unchanged table slots. The caller
+    /// holds the one mutable hero slot separately; implementations that can
+    /// borrow their grid/snapshots use this to avoid copying every moby.
+    fn supports_borrowed_hero_scene(&self) -> bool { false }
+    fn with_borrowed_hero_scene(
+        &self,
+        _before: &[Moby], _hero_id: MobyId,
+        _hero: crate::collision_query::CollMoby,
+        _hero_anim: rc_formats::moby_anim::AnimState,
+        _after: &[Moby],
+        _use_scene: &mut dyn FnMut(&MobyScene<'_>, Option<&dyn crate::hero::swim::WaterQuery>),
+    ) -> bool { false }
     /// `MobyBuildMatrix` 0x265bd8 on moby `id`: matrix, bounding sphere, grid re-registration.
     fn build_matrix(&mut self, table: &mut MobyTable, id: MobyId);
     /// `FUN_0026e968(target, tmpl)`: deliver a hit.
@@ -130,6 +199,12 @@ pub trait MobySystem {
     /// The moby loop's run list for the camera at `camera` (the `0x15ffe4` chain the hero's Swingshot target
     /// searches walk: `moby_update::scheduler::build_active_list`); None: every live moby in table order.
     fn run_list(&self, _table: &MobyTable, _camera: crate::hero::physics::V4) -> Option<Vec<MobyId>> { None }
+    /// A fresh class-ordered subset of the run list. The default keeps custom worlds correct;
+    /// the scheduler-backed world can avoid building unrelated entries.
+    fn projected_run_list(&self, table: &MobyTable, camera: crate::hero::physics::V4, projection: RunListProjection) -> Option<Vec<MobyId>> {
+        self.run_list(table, camera).map(|list| list.into_iter()
+            .filter(|&id| table.mobys.get(id).is_some_and(|m| projection.includes(m))).collect())
+    }
     /// The level's volume sections (the cuboids the Swingshot targets' records name); None: none.
     fn volumes(&self) -> Option<std::sync::Arc<rc_formats::volumes::Volumes>> { None }
     /// The moby ids of group `g` (`0x1abcc0[g]`, list order; none for `g < 0`): the Swingshot camera's group look.
@@ -247,6 +322,10 @@ impl Game {
         sound: Option<&mut SoundHook>,
         hero_sounds: &mut dyn HeroSounds,
     ) -> TickReport {
+        let cpu_profile = cpu_diagnostics();
+        crate::collision_query::line_profile_tick();
+        let mut cpu_marks = [None; 13];
+        if cpu_profile { cpu_marks[0] = Some(Instant::now()); }
         self.pad.update(pad_data, self.options.mirror);
         self.hero.cheats = self.options.cheats;
         self.cheat_toggled = None;
@@ -260,7 +339,9 @@ impl Game {
             anim: anim.view(),
             cam_pos: self.camera.current_pos(),
         };
+        if cpu_profile { cpu_marks[1] = Some(Instant::now()); }
         (hooks.mobys)(&mut self.mobys, &self.hero, &mut self.rng, &self.camera.out, coll, self.counter);
+        if cpu_profile { cpu_marks[2] = Some(Instant::now()); }
         // The classes' stores into the hero block (the flow 679's push, the lift's lockouts …) land before the hero
         // update, as in the game (moby_update::services::HeroFields).
         let hero_writes = hooks.world.as_deref_mut().and_then(|w| w.take_hero_writes());
@@ -282,16 +363,32 @@ impl Game {
         crate::cinematic::apply_camera_calls(&mut self.camera, &cine, &CamInput { hero: &self.hero, pad: &self.pad, coll, mobys: None, hero_moby });
         // Ratchet's hit message as the moby loop left it (the hit intake 0x231580 and the hurt entries read it).
         self.hero.damage.hit = hooks.world.as_deref().and_then(|w| w.hit_message(&self.mobys, self.hero.hero_moby(self.hero_moby))).map(|r| hero_hit(&self.mobys, &r));
+        let borrowed_hero = self.hero.mode == 0
+            && self.hero.bodies.restore.is_none()
+            && self.hero.bodies.cmds.is_empty()
+            && hero_writes.as_ref().is_none_or(|f| f.calls.iter().flatten().next().is_none())
+            && cine.is_empty()
+            && hooks.world.as_deref().is_some_and(|w| w.supports_borrowed_hero_scene());
         // The hero's queries see the table as the moby loop left it (a snapshot: the hero holds its own moby).
-        let scene = hooks.world.as_deref_mut().and_then(|w| w.scene(&self.mobys));
+        if cpu_profile { cpu_marks[3] = Some(Instant::now()); }
+        let scene = if borrowed_hero { None } else { hooks.world.as_deref_mut().and_then(|w| w.scene(&self.mobys)) };
+        if cpu_profile { cpu_marks[4] = Some(Instant::now()); }
         // The carriers' platform blocks as the moby loop left them (`HeroPlatformUpdate`, hero::platform).
-        let mut carriers = crate::hero::platform::Carriers::collect(&self.mobys, self.hero.hero_moby(self.hero_moby));
+        let mut carriers = if borrowed_hero {
+            crate::hero::platform::Carriers::empty(self.mobys.mobys[self.hero.hero_moby(self.hero_moby)].class_slot)
+        } else {
+            crate::hero::platform::Carriers::collect(&self.mobys, self.hero.hero_moby(self.hero_moby))
+        };
+        if cpu_profile { cpu_marks[5] = Some(Instant::now()); }
         carriers.grind = self.grind_paths.clone();
+        // Both searches observe the same post-scheduler table and camera.
+        // Preserve the class-sorted run-list order while building it once.
+        let run_list = self.run_list(hooks.world.as_deref(), RunListProjection::HeroTargets);
         // The Swingshot targets of the moby loop's run list (hero::swingshot, the weapon check's searches).
-        carriers.targets = self.swing_targets(hooks.world.as_deref());
+        carriers.targets = self.swing_targets(hooks.world.as_deref(), &run_list);
         // The target list 0x1abe80 for the melee aim search (hero::melee::aim_search) and the head's look target
         // (`HeroScanTargets`, hero::pose: every tick, with or without a hand item).
-        carriers.melee = crate::hero::melee::melee_targets(&self.mobys, &self.target_list(hooks.world.as_deref()));
+        carriers.melee = crate::hero::melee::melee_targets_from_run_list(&self.mobys, &run_list);
         // The ground moby's class and pose (the Hydrodisplacer's poses 0x38..0x3a read the pad's: hero::hydrodisplacer).
         carriers.ground = self.hero.ground_moby.and_then(|g| self.mobys.mobys.get(g).map(|m| (g, m.o_class, [m.position[0], m.position[1], m.position[2]], m.rotation[2])));
         // The Hoverboard's board, its paths, racers and pickups (hero::hoverboard).
@@ -301,21 +398,23 @@ impl Game {
         carriers.wall = (wall != 0).then(|| hooks.world.as_deref().and_then(|w| w.spline(wall)).map(|p| (wall, p))).flatten();
         // The weapon's target (0x13fda0) where the moby loop left it (SetState 0x23 aims at it).
         crate::hero::weapons::refresh_aim(&mut self.hero, &self.mobys);
+        if cpu_profile { cpu_marks[6] = Some(Instant::now()); }
         let hero_tick = {
             let mobys = scene.as_ref().map(OwnedScene::scene);
             let view = self.camera.out;
-            let env = Env {
-                coll,
-                pad: &self.pad,
-                cam_yaw: view.yaw(),
-                cam_rows: view.rows,
-                mirror: self.options.mirror,
-                death_z: self.death_z,
-                mobys: mobys.as_ref(),
-                hero_moby,
-                water: hooks.world.as_deref().and_then(|w| w.water()),
-                world: Some(&carriers),
-            };
+            {
+                let env = Env {
+                    coll,
+                    pad: &self.pad,
+                    cam_yaw: view.yaw(),
+                    cam_rows: view.rows,
+                    mirror: self.options.mirror,
+                    death_z: self.death_z,
+                    mobys: mobys.as_ref(),
+                    hero_moby,
+                    water: hooks.world.as_deref().and_then(|w| w.water()),
+                    world: Some(&carriers),
+                };
             // The classes' calls into the hero code (SetState / SetAnim: the bolt crank; SwitchCharacter / leaving a body:
             // crate::hero::bodies), with the hero's context.
             // A `SwitchCharacter`'s item slots' pass `0x231088` (crate::hero::items::slot_pass) with the item environment.
@@ -337,6 +436,7 @@ impl Game {
                 if let Some(f) = &hero_writes { f.run_calls_with(&mut self.hero, &mut crate::hero::states::Ctx { env: &env, anim: &mut *anim, rng: &mut self.rng, voice: None }, Some(&mut pass)); }
             }
             crate::cinematic::run_hero_calls(&mut self.hero, &cine, &mut crate::hero::states::Ctx { env: &env, anim: &mut *anim, rng: &mut self.rng, voice: None });
+            }
             // A switch made the body the hero moby: its commands to the table (Ratchet hidden, the body's mode bits),
             // and the hit message the intake reads is the new hero moby's.
             if !self.hero.bodies.cmds.is_empty() {
@@ -349,9 +449,46 @@ impl Game {
             // 0x141660 / 0x141408 for the hero code outside the slot loop (the Hologuise's weapon check, the disguise's way
             // out: crate::hero::hologuise); a change of the request is written back after the hero update.
             (self.hero.gadgets.hand_saved, self.hero.gadgets.hand_request) = (self.item_globals.saved, self.item_globals.request);
-            let moby = &mut self.mobys.mobys[self.hero.hero_moby(self.hero_moby)];
-            hero_update_with_sounds(&mut self.hero, moby, &env, anim, &mut self.rng, hero_sounds)
+            if borrowed_hero {
+                let id = self.hero.hero_moby(self.hero_moby);
+                let old = &self.mobys.mobys[id];
+                let old_collision = crate::collision_query::CollMoby::of(old);
+                let old_anim = old.anim;
+                let (old_carrier, old_flags) = crate::hero::platform::borrowed_hero_slot(old);
+                let (before, tail) = self.mobys.mobys.split_at_mut(id);
+                let (moby, after) = tail.split_first_mut().expect("hero moby slot");
+                let before: &[Moby] = before;
+                let after: &[Moby] = after;
+                let borrowed_carriers = crate::hero::platform::BorrowedCarriers {
+                    extras: &carriers, before, after, hero_id: id,
+                    old_hero_carrier: old_carrier, old_hero_flags: old_flags,
+                };
+                let mut result = None;
+                let supported = hooks.world.as_deref().expect("borrowed hero world").with_borrowed_hero_scene(
+                    before, id, old_collision, old_anim, after,
+                    &mut |scene, water| {
+                        let env = Env {
+                            coll, pad: &self.pad, cam_yaw: view.yaw(), cam_rows: view.rows,
+                            mirror: self.options.mirror, death_z: self.death_z,
+                            mobys: Some(scene), hero_moby, water, world: Some(&borrowed_carriers),
+                        };
+                        result = Some(hero_update_with_sounds(&mut self.hero, moby, &env, anim, &mut self.rng, hero_sounds));
+                    },
+                );
+                assert!(supported, "borrowed hero scene support changed within tick");
+                result.expect("borrowed hero update")
+            } else {
+                let env = Env {
+                    coll, pad: &self.pad, cam_yaw: view.yaw(), cam_rows: view.rows,
+                    mirror: self.options.mirror, death_z: self.death_z,
+                    mobys: mobys.as_ref(), hero_moby,
+                    water: hooks.world.as_deref().and_then(|w| w.water()), world: Some(&carriers),
+                };
+                let moby = &mut self.mobys.mobys[self.hero.hero_moby(self.hero_moby)];
+                hero_update_with_sounds(&mut self.hero, moby, &env, anim, &mut self.rng, hero_sounds)
+            }
         };
+        if cpu_profile { cpu_marks[7] = Some(Instant::now()); }
         let hm = self.hero.hero_moby(self.hero_moby);
         let hero_moby = Some(hm);
         drop(scene);
@@ -430,7 +567,13 @@ impl Game {
         if hero_tick == HeroTick::Ran && self.hero.mode == 0 {
             if let Some(data) = self.item_data.as_ref() {
                 // 0x1abe80, the targetable mobys of the moby loop's run list (crate::targeting), for the items' aim searches.
-                let targets = if self.hero.items.slot.item.is_some() { self.target_list(hooks.world.as_deref()) } else { Vec::new() };
+                // The wrench's slot update never reads ItemEnv.targets; its
+                // melee and head-look targets were built earlier in the tick.
+                // Keep the fresh search for every other held item, including
+                // aim-assisting weapons and future item implementations.
+                let targets = if self.hero.items.slot.item.is_some() && self.hero.items.slot.id != crate::hero::items::item::WRENCH {
+                    self.target_list(hooks.world.as_deref())
+                } else { Vec::new() };
                 let ienv = ItemEnv { data, pad: &self.pad, frame: self.counter as i32, hero_moby: self.hero_moby, coll: Some(coll), camera: Some((self.camera.out.pos_f32(), self.camera.out.rows_f32()[0])), camera_up: Some(self.camera.out.rows_f32()[2]), targets: &targets };
                 items_update(&mut self.hero, &mut self.item_globals, &mut self.mobys, &*anim, &mut self.rng, &ienv, hits);
                 // The item updates' writes into the pad's released mask 0x13cae8 (the Suck Cannon's put-away with L1 / L2
@@ -490,7 +633,9 @@ impl Game {
         // A hero-side `HeroTeleport`'s camera reset (the Hoverboard's respawns: hero::Hero::teleport).
         if std::mem::take(&mut self.hero.fx.camera_reset) { cine.insert(0, crate::cinematic::CinematicCall::CameraResetBehindHero); }
         if !cine.is_empty() { crate::cinematic::apply_camera_calls(&mut self.camera, &cine, &CamInput { hero: &self.hero, pad: &self.pad, coll, mobys: None, hero_moby }); }
+        if cpu_profile { cpu_marks[8] = Some(Instant::now()); }
         (hooks.particles)(&self.hero, &self.camera.out, &mut self.rng, self.counter);
+        if cpu_profile { cpu_marks[9] = Some(Instant::now()); }
         let resets = self.camera.resets;
         if self.camera_paused {
             if let Some(f) = sound { f(&self.mobys, &self.hero, &self.camera.out, &mut self.rng, self.counter); }
@@ -571,14 +716,20 @@ impl Game {
             self.camera.world.race_groups = race_groups;
         }
         // The camera's queries see the table after the hero's write-back (Ratchet re-registered).
-        let scene = hooks.world.as_deref_mut().and_then(|w| w.scene(&self.mobys));
         // The engine words the level cameras read (crate::follow_camera::flyby).
         if let Some(w) = hooks.world.as_deref() { self.camera.engine = crate::follow_camera::flyby::CamEngine { fade: w.fade(), tan: w.view_tan() }; }
-        let camera = {
-            let mobys = scene.as_ref().map(OwnedScene::scene);
-            self.camera.update(&CamInput { hero: &self.hero, pad: &self.pad, coll, mobys: mobys.as_ref(), hero_moby })
+        let mut camera = None;
+        let mut update_camera = |mobys: Option<&MobyScene<'_>>| {
+            if cpu_profile { cpu_marks[10] = Some(Instant::now()); }
+            camera = Some(self.camera.update(&CamInput { hero: &self.hero, pad: &self.pad, coll, mobys, hero_moby }));
         };
-        drop(scene);
+        if let Some(w) = hooks.world.as_deref_mut() {
+            w.with_camera_scene(&self.mobys, &mut update_camera);
+        } else {
+            update_camera(None);
+        }
+        let camera = camera.expect("camera scene callback must run exactly once");
+        if cpu_profile { cpu_marks[11] = Some(Instant::now()); }
         // Camera class 19's stores (the fade, the letterbox, the view's tangent, Ratchet's state, the fade-out rate) and
         // `fun_001eda60`: the fade-out rate 0x167358 taken off the fade until it is 0.
         let out = std::mem::take(&mut self.camera.flyby_out);
@@ -629,32 +780,36 @@ impl Game {
         // The sound step with this tick's camera (the listener 0x167240).
         if let Some(f) = sound { f(&self.mobys, &self.hero, &self.camera.out, &mut self.rng, self.counter); }
         self.counter += 1;
+        if cpu_profile { cpu_marks[12] = Some(Instant::now()); record_cpu_stages(cpu_marks); }
         TickReport { hero: hero_tick, camera, camera_reset: self.camera.resets != resets }
     }
 }
 
 impl Game {
+    fn run_list(&self, world: Option<&dyn MobySystem>, projection: RunListProjection) -> Vec<crate::moby_runtime::MobyId> {
+        world.and_then(|w| w.projected_run_list(&self.mobys, self.camera.out.pos, projection)).unwrap_or_else(|| {
+            self.mobys.mobys.iter().enumerate().take_while(|(_, m)| m.state != crate::moby_runtime::state::END)
+                .filter(|(_, m)| projection.includes(m)).map(|(i, _)| i).collect()
+        })
+    }
+
     /// `0x1abe80` as the moby loop built it: the targetable mobys of its run list for the camera it ran with (the
     /// previous tick's), in order (`crate::targeting::target_list`); without a moby system, the table's order.
     fn target_list(&self, world: Option<&dyn MobySystem>) -> Vec<crate::moby_runtime::MobyId> {
-        let order = world.and_then(|w| w.run_list(&self.mobys, self.camera.out.pos)).unwrap_or_else(|| {
-            self.mobys.mobys.iter().enumerate().take_while(|(_, m)| m.state != crate::moby_runtime::state::END).map(|(i, _)| i).collect()
-        });
-        crate::targeting::target_list(&self.mobys, &order)
+        crate::targeting::target_list(&self.mobys, &self.run_list(world, RunListProjection::Targetable))
     }
 
     /// The Swingshot targets the hero sees this tick: the target mobys of the moby loop's run list (in its order)
     /// with their records and cuboids, and the camera as the previous tick's update left it.
-    fn swing_targets(&self, world: Option<&dyn MobySystem>) -> crate::hero::swingshot::Targets {
+    fn swing_targets(&self, world: Option<&dyn MobySystem>, order: &[crate::moby_runtime::MobyId]) -> crate::hero::swingshot::Targets {
         use crate::hero::swingshot::{Targets, PULL_CLASS, SWING_CLASS};
         let view = self.camera.out;
         let (cam, yaw, pitch) = (view.pos_f32(), view.yaw().to_f32(), view.euler[1].to_f32());
-        if !self.mobys.mobys.iter().any(|m| m.o_class == PULL_CLASS || m.o_class == SWING_CLASS) { return Targets { camera: cam, cam_yaw: yaw, cam_pitch: pitch, ..Targets::default() }; }
-        let order = world.and_then(|w| w.run_list(&self.mobys, view.pos)).unwrap_or_else(|| {
-            self.mobys.mobys.iter().enumerate().take_while(|(_, m)| m.state != crate::moby_runtime::state::END).map(|(i, _)| i).collect()
-        });
+        if !order.iter().any(|&id| self.mobys.mobys.get(id).is_some_and(|m| m.o_class == PULL_CLASS || m.o_class == SWING_CLASS)) {
+            return Targets { camera: cam, cam_yaw: yaw, cam_pitch: pitch, ..Targets::default() };
+        }
         let volumes = world.and_then(|w| w.volumes());
-        Targets::collect(&self.mobys, &order, volumes.as_deref(), cam, yaw, pitch)
+        Targets::collect(&self.mobys, order, volumes.as_deref(), cam, yaw, pitch)
     }
 }
 

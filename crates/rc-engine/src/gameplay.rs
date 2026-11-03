@@ -269,6 +269,7 @@ impl Plugin for GameplayPlugin {
             .insert_resource(PlayScript(script))
             .init_resource::<PadFrame>()
             .init_resource::<TickBudget>()
+            .init_resource::<CasterOrderPublished>()
             .add_systems(
                 PreUpdate,
                 (setup, input_map::sample_system, set_budget, keys).chain().after(bevy::input::InputSystems).after(input_map::InputPhase::Clear),
@@ -281,6 +282,7 @@ impl Plugin for GameplayPlugin {
             .add_systems(
                 PostUpdate,
                 (
+                    publish_statics.before(upload).before(caster_order),
                     upload.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
                     write_visible.after(moby_render::update_moby_occlusion).after(upload),
                     caster_order.before(moby_render::update_moby_occlusion),
@@ -398,6 +400,20 @@ struct HeroWorld<'a, 'b, 'w, 'r> {
 
 impl rc_game::tick::MobySystem for HeroWorld<'_, '_, '_, '_> {
     fn scene(&mut self, table: &MobyTable) -> Option<rc_game::collision_query::OwnedScene> { self.world.scene(table) }
+    fn with_camera_scene(&mut self, table: &MobyTable, use_scene: &mut dyn FnMut(Option<&rc_game::collision_query::MobyScene<'_>>)) {
+        self.world.with_camera_scene(table, use_scene);
+    }
+    fn supports_borrowed_hero_scene(&self) -> bool { self.world.supports_borrowed_hero_scene() }
+    fn with_borrowed_hero_scene(
+        &self, before: &[Moby], hero_id: MobyId,
+        hero: rc_game::collision_query::CollMoby,
+        hero_anim: rc_formats::moby_anim::AnimState,
+        after: &[Moby],
+        use_scene: &mut dyn FnMut(&rc_game::collision_query::MobyScene<'_>, Option<&dyn rc_game::hero::swim::WaterQuery>),
+    ) -> bool {
+        self.world.with_borrowed_hero_scene(before, hero_id, hero, hero_anim, after,
+            &mut |scene, _| use_scene(scene, Some(&self.water)))
+    }
     fn build_matrix(&mut self, table: &mut MobyTable, id: MobyId) { self.world.build_matrix(table, id) }
     fn deliver_hit(&mut self, table: &mut MobyTable, target: MobyId, tmpl: &HitTemplate) { self.world.deliver_hit(table, target, tmpl) }
     fn water(&self) -> Option<&dyn rc_game::hero::swim::WaterQuery> { Some(&self.water) }
@@ -407,6 +423,9 @@ impl rc_game::tick::MobySystem for HeroWorld<'_, '_, '_, '_> {
     fn take_camera_shakes(&mut self) -> Vec<rc_game::follow_camera::ShakeRequest> { self.world.take_camera_shakes() }
     fn take_cinematic(&mut self) -> Vec<rc_game::cinematic::CinematicCall> { self.world.take_cinematic() }
     fn run_list(&self, table: &MobyTable, camera: [rc_game::ps2v::Pf; 4]) -> Option<Vec<MobyId>> { self.world.run_list(table, camera) }
+    fn projected_run_list(&self, table: &MobyTable, camera: [rc_game::ps2v::Pf; 4], projection: rc_game::tick::RunListProjection) -> Option<Vec<MobyId>> {
+        self.world.projected_run_list(table, camera, projection)
+    }
     fn volumes(&self) -> Option<std::sync::Arc<rc_formats::volumes::Volumes>> { self.world.volumes() }
     fn group(&self, g: i8) -> Vec<MobyId> { self.world.group(g) }
     fn create_moby(&mut self, table: &mut MobyTable, o_class: i16, counter: u64) -> Option<MobyId> { self.world.create_moby(table, o_class, counter) }
@@ -565,6 +584,10 @@ fn load_game_state(root: &std::path::Path, index: u32) -> anyhow::Result<(GameSt
 #[derive(Resource, Default)]
 struct TickBudget(u32);
 
+/// Whether static publication already set caster order in this frame.
+#[derive(Resource, Default)]
+struct CasterOrderPublished(bool);
+
 /// The black frames between the death fade and the respawn: the PS2's `LoadLevelCoreData(0, 1)` re-reads the level
 /// from the disc with the screen black (measured on the original: 0.70 s after the 16-frame fade; the port's reload
 /// takes a frame, so the black is held for this many frames).
@@ -613,7 +636,8 @@ pub struct Play {
     /// The level's mission state (0x15fc88, 0x14c050, the deaths 0x14ee90): kept across respawns (the death
     /// reload keeps the deaths; the death sequence bumps the killer's mission, `DamageEvent::Died`).
     pub missions: LevelMissions,
-    lit: HashMap<MobyId, ([u32; 9], [u8; 3], u32)>,
+    /// Last placement/look/light inputs published to each table-driven static instance.
+    published: Vec<Option<StaticRenderKey>>,
     /// The loader's ship: (its table id, its gameplay-instance index), drawn by the static path.
     ship: Option<(MobyId, usize)>,
     /// Class-27 emitter moby → `Particles::owners` index.
@@ -882,9 +906,13 @@ struct Externals<'a> {
 impl ExternalUpdates for Externals<'_> {
     fn update_fn(&self, o_class: i16) -> Option<u32> { external_update_fn(o_class) }
 
-    fn update(&mut self, addr: u32, id: MobyId, table: &mut MobyTable, rng: &mut Rng, _camera: [rc_game::ps2v::Pf; 4], _counter: u64, particles: Option<&mut Particles>) {
+    fn update(&mut self, addr: u32, id: MobyId, table: &mut MobyTable, rng: &mut Rng, _camera: [rc_game::ps2v::Pf; 4], counter: u64, particles: Option<&mut Particles>) {
         if addr == EMITTER_UPDATE {
-            if let (Some(p), Some(&o)) = (particles, self.emitters.get(&id)) { type06::emitter_update_live(p, rng, o, self.view, self.level, &table.mobys[id]); }
+            static HALF_DENSITY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+                std::env::var("RC_HALF_EMITTER_DENSITY").as_deref() == Ok("1"));
+            if let (Some(p), Some(&o)) = (particles, self.emitters.get(&id)) {
+                type06::emitter_update_live_with_density(p, rng, o, self.view, self.level, &table.mobys[id], *HALF_DENSITY, counter);
+            }
         }
     }
 }
@@ -989,6 +1017,135 @@ fn class_gaits(lv: &crate::level_load::LoadedLevel, want: impl Fn(i16) -> bool) 
 
 /// What the renderer draws a static moby with: rows, position, scale, mode, state and alpha (as bits).
 type StaticSig = ([u32; 16], u16, u8, u8);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticRenderKey {
+    placement: StaticSig,
+    ambient: [u8; 3],
+    light: u32,
+    occlusion: u16,
+    class: i16,
+    glow: u32,
+    shine_distance: u8,
+    draw_dist: i16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StaticRenderChanges { class: bool, placement: bool, occlusion: bool, look: bool }
+
+fn static_render_changes(old: Option<StaticRenderKey>, new: StaticRenderKey) -> StaticRenderChanges {
+    let Some(old) = old else { return StaticRenderChanges { class: true, placement: true, occlusion: true, look: true } };
+    let class = old.class != new.class;
+    StaticRenderChanges {
+        class,
+        placement: class || old.placement != new.placement || old.ambient != new.ambient || old.light != new.light,
+        occlusion: class || old.occlusion != new.occlusion,
+        look: class || old.placement.1 != new.placement.1 || old.placement.3 != new.placement.3
+            || old.glow != new.glow || old.shine_distance != new.shine_distance || old.draw_dist != new.draw_dist,
+    }
+}
+
+fn same_transform_bits(a: &Transform, b: &Transform) -> bool {
+    a.translation.to_array().map(f32::to_bits) == b.translation.to_array().map(f32::to_bits)
+        && a.rotation.to_array().map(f32::to_bits) == b.rotation.to_array().map(f32::to_bits)
+        && a.scale.to_array().map(f32::to_bits) == b.scale.to_array().map(f32::to_bits)
+}
+
+#[cfg(test)]
+mod static_render_change_tests {
+    use super::*;
+
+    #[test]
+    fn publication_updates_only_affected_inputs_and_reinitializes_class_swaps() {
+        let base = StaticRenderKey { placement: ([0; 16], 0, 0, 128), ambient: [0; 3],
+            light: 0, occlusion: 0, class: 1, glow: 0, shine_distance: 0, draw_dist: 64 };
+        let flags = |class, placement, occlusion, look| StaticRenderChanges { class, placement, occlusion, look };
+        assert_eq!(static_render_changes(None, base), flags(true, true, true, true));
+        assert_eq!(static_render_changes(Some(base), base), flags(false, false, false, false));
+        let mut changed = base; changed.placement.0[0] = 1;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, true, false, false));
+        changed = base; changed.placement.1 = 1;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, true, false, true));
+        changed = base; changed.placement.2 = 0x80;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, true, false, false));
+        changed = base; changed.placement.3 = 64;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, true, false, true));
+        changed = base; changed.ambient[0] = 1;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, true, false, false));
+        changed = base; changed.occlusion = 1;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, false, true, false));
+        changed = base; changed.glow = 1;
+        assert_eq!(static_render_changes(Some(base), changed), flags(false, false, false, true));
+        changed = base; changed.class = 2;
+        assert_eq!(static_render_changes(Some(base), changed), flags(true, true, true, true));
+    }
+
+    #[test]
+    fn unchanged_transform_check_preserves_float_bits() {
+        let original = Transform::IDENTITY;
+        assert!(same_transform_bits(&original, &original));
+        let mut changed = original;
+        changed.translation.x = -0.0;
+        assert!(!same_transform_bits(&original, &changed));
+        changed = original;
+        changed.rotation.x = 0.5;
+        assert!(!same_transform_bits(&original, &changed));
+    }
+
+    #[test]
+    fn direct_static_match_equals_constructed_key_for_changes_and_float_bits() {
+        let base = Moby::zeroed();
+        let key = static_render_key(&base);
+        let check = |m: &Moby, k: &StaticRenderKey| assert_eq!(static_render_matches(m, k), static_render_key(m) == *k);
+        check(&base, &key);
+        let mut changed = base.clone(); changed.mode = 1; check(&changed, &key);
+        changed = base.clone(); changed.state = 0x80; check(&changed, &key);
+        changed = base.clone(); changed.alpha = 1; check(&changed, &key);
+        changed = base.clone(); changed.ambient[2] = 1; check(&changed, &key);
+        changed = base.clone(); changed.light = 1; check(&changed, &key);
+        changed = base.clone(); changed.occlusion = 1; check(&changed, &key);
+        changed = base.clone(); changed.o_class = 1; check(&changed, &key);
+        changed = base.clone(); changed.glow = 1; check(&changed, &key);
+        changed = base.clone(); changed.b73 = 1; check(&changed, &key);
+        changed = base.clone(); changed.draw_dist = 1; check(&changed, &key);
+        changed = base.clone(); changed.scale = -0.0; check(&changed, &key);
+        for i in 0..3 {
+            changed = base.clone(); changed.position[i] = f32::from_bits(0x7fc0_1234); check(&changed, &key);
+            for j in 0..3 {
+                changed = base.clone(); changed.rows[i][j] = -0.0; check(&changed, &key);
+            }
+        }
+        let mut noncanonical = key; noncanonical.placement.0[15] = 1; check(&base, &noncanonical);
+        changed = base.clone(); changed.position[0] = f32::from_bits(0x7fc0_1234);
+        let nan_key = static_render_key(&changed); check(&changed, &nan_key);
+    }
+}
+
+fn static_render_key(m: &Moby) -> StaticRenderKey {
+    StaticRenderKey {
+        placement: static_sig(m),
+        ambient: [m.ambient[0], m.ambient[1], m.ambient[2]],
+        light: m.light,
+        occlusion: m.occlusion,
+        class: m.o_class,
+        glow: m.glow,
+        shine_distance: m.b73,
+        draw_dist: m.draw_dist,
+    }
+}
+
+/// Avoid materializing a full key for the common unchanged driven instance.
+/// Compare raw float words just as `static_render_key` does, including -0/NaN.
+fn static_render_matches(m: &Moby, key: &StaticRenderKey) -> bool {
+    let (words, mode, state, alpha) = &key.placement;
+    *mode == m.mode && *state == m.state && *alpha == m.alpha
+        && key.ambient == [m.ambient[0], m.ambient[1], m.ambient[2]] && key.light == m.light
+        && key.occlusion == m.occlusion && key.class == m.o_class && key.glow == m.glow
+        && key.shine_distance == m.b73 && key.draw_dist == m.draw_dist
+        && (0..3).all(|i| (0..3).all(|j| words[i * 3 + j] == m.rows[i][j].to_bits()))
+        && (0..3).all(|j| words[9 + j] == m.position[j].to_bits())
+        && words[12] == m.scale.to_bits() && words[13..] == [0; 3]
+}
 
 fn static_sig(m: &Moby) -> StaticSig {
     let mut v = [0u32; 16];
@@ -1528,6 +1685,7 @@ fn setup(
         if svc.water.sim.is_some() { "initialised on the game stream" } else { "none" }, dynamic.pal_slots
     );
     commands.insert_resource(PlayView { view: game.camera.out, tan_half_fov: play_camera::GAME_TAN_HALF_FOV, far: crate::game_camera::FAR });
+    let published = vec![None; game.mobys.mobys.len()];
     let mut play = Play {
         game,
         ratchet,
@@ -1551,7 +1709,7 @@ fn setup(
         watched,
         moby_to_instance: statics.moby_to_instance.clone(),
         missions,
-        lit: HashMap::new(),
+        published,
         ship: ship_id.zip(ship_ii),
         emitters,
         level: level_index,
@@ -1580,7 +1738,7 @@ fn setup(
         frozen_hint: false,
     };
     publish_anim(&mut play, anim.as_deref_mut());
-    drive_statics(&mut play, lv, &mut occl, anim.as_deref_mut());
+    drive_statics(&mut play, lv, &mut occl, anim.as_deref_mut(), None, false);
     commands.insert_resource(play);
 }
 
@@ -1622,7 +1780,8 @@ fn hero_level_setup(hero: &mut Hero, back: Option<&BackPacks>, level: u32) {
 
 /// MobyProc's deferral of the scheduler-driven static mobys (crate::shadow_render's casters of the last frame, or
 /// mode 0x800): their caster draws after the shadow pass ([`moby_render::CasterTwin`]).
-fn caster_order(play: Option<Res<Play>>, shadows: Option<Res<crate::shadow_render::ShadowVolumes>>, occl: Option<ResMut<MobyOcclusion>>) {
+fn caster_order(play: Option<Res<Play>>, shadows: Option<Res<crate::shadow_render::ShadowVolumes>>, occl: Option<ResMut<MobyOcclusion>>, published: Res<CasterOrderPublished>) {
+    if published.0 { return; }
     let (Some(p), Some(mut occl)) = (play, occl) else { return };
     let table = &p.game.mobys;
     for &(id, ii, _) in &p.driven {
@@ -1633,39 +1792,65 @@ fn caster_order(play: Option<Res<Play>>, shadows: Option<Res<crate::shadow_rende
 
 /// The table → the renderer for the scheduler-driven static mobys (module doc): placement, light block (for
 /// changed rows / ambient / light word), hide, anim state and snapshot.
-fn drive_statics(p: &mut Play, lv: &crate::level_load::LoadedLevel, occl: &mut MobyOcclusion, mut anim: Option<&mut MobyAnim>) {
+fn drive_statics(p: &mut Play, lv: &crate::level_load::LoadedLevel, occl: &mut MobyOcclusion, mut anim: Option<&mut MobyAnim>,
+                 shadows: Option<&crate::shadow_render::ShadowVolumes>, publish_late: bool) {
     promote_statics(p);
     let table = &p.game.mobys;
-    let lighting = lv.mobys.lighting.as_ref();
+    let lighting = lv.mobys.lighting.is_some();
     for &(id, ii, k) in &p.driven {
         let m = &table.mobys[id];
-        // +0x23 alpha 0 (the Blarg flyers' altitude fade above z 175) draws nothing; the partial fade (0 < a <
-        // 0x80) is not rendered.
-        let hidden = m.state >= 0x80 || m.mode & 0x81 != 0 || m.alpha == 0;
-        let rows = rows_bits(&m.rows);
-        let key = (std::array::from_fn(|i| rows[i / 3][i % 3]), [m.ambient[0], m.ambient[1], m.ambient[2]], m.light);
-        let lights = match lighting {
-            Some(l) if !hidden && p.lit.get(&id) != Some(&key) => {
-                p.lit.insert(id, key);
-                Some(light::moby_lights(&rows, &l.bank, m.light, key.1, 0x80))
+        if p.published[id].as_ref().is_none_or(|old| !static_render_matches(m, old)) {
+            let render_key = static_render_key(m);
+            let changes = static_render_changes(p.published[id], render_key);
+            // +0x23 alpha 0 (the Blarg flyers' altitude fade above z 175) draws nothing; the partial fade (0 < a <
+            // 0x80) is not rendered.
+            let hidden = m.state >= 0x80 || m.mode & 0x81 != 0 || m.alpha == 0;
+            // A run-time class swap (rc_game::moby_update::class_swap): the instance draws its live class.
+            if changes.class {
+                if let Some(&ci) = p.dynamic.class_ix.get(&m.o_class) {
+                    if occl.set_class(ii, ci) {
+                        if let (Some(a), Some(k)) = (anim.as_deref_mut(), k) { a.set_class(k, ci); }
+                    }
+                }
             }
-            _ => None,
-        };
-        // A run-time class swap (rc_game::moby_update::class_swap): the instance draws its live class.
-        if let Some(&ci) = p.dynamic.class_ix.get(&m.o_class) {
-            if occl.set_class(ii, ci) {
-                if let (Some(a), Some(k)) = (anim.as_deref_mut(), k) { a.set_class(k, ci); }
+            if changes.placement {
+                let light = lighting.then_some(([m.ambient[0], m.ambient[1], m.ambient[2]], m.light));
+                occl.drive_deferred(ii, pos3(m), rows3(&m.rows), m.scale, light, hidden);
             }
+            // Moby +0x36, the occlusion word MobyProc tests: the game keeps 0 for "the loader's word" (the renderer
+            // resolved it per instance) and writes 0x7f80 for a creature revived or moved elsewhere, a thrown crate, …
+            if changes.occlusion { occl.set_occlusion_word(ii, m.occlusion); }
+            if changes.look { occl.look(ii, moby_render::MobyLook { alpha: m.alpha, mode: m.mode, glow: m.glow, shine_distance: m.b73, draw_dist: Some(m.draw_dist), late: None }); }
+            p.published[id] = Some(render_key);
         }
-        occl.drive(ii, pos3(m), rows3(&m.rows), m.scale, lights.as_ref(), hidden);
-        // Moby +0x36, the occlusion word MobyProc tests: the game keeps 0 for "the loader's word" (the renderer
-        // resolved it per instance) and writes 0x7f80 for a creature revived or moved elsewhere, a thrown crate, …
-        occl.set_occlusion_word(ii, m.occlusion);
-        occl.look(ii, moby_render::MobyLook { alpha: m.alpha, mode: m.mode, glow: m.glow, shine_distance: m.b73, draw_dist: Some(m.draw_dist), late: None });
+        if publish_late {
+            occl.set_late(ii, shadows.is_some_and(|s| s.deferred.contains(&id)) || m.mode & 0x800 != 0);
+        }
+        // Animation/snapshot state and pending visibility can change even when the
+        // placement, lighting and look do not.
         if let (Some(a), Some(k)) = (anim.as_deref_mut(), k) {
             a.drive(k, m.anim, p.svc.snapshots.get(id).and_then(|s| s.as_ref()), &m.joint_mods);
         }
     }
+}
+
+/// The renderer consumes only the final state of the fixed ticks in this frame.
+/// The scheduler and hero still run every tick; publishing static moby records
+/// after catch-up avoids rebuilding the same render state two or three times.
+fn publish_statics(
+    play: Option<ResMut<Play>>,
+    level: Res<crate::Level>,
+    occl: Option<ResMut<MobyOcclusion>>,
+    mut anim: Option<ResMut<MobyAnim>>,
+    shadows: Option<Res<crate::shadow_render::ShadowVolumes>>,
+    mut caster_published: ResMut<CasterOrderPublished>,
+) {
+    caster_published.0 = false;
+    let (Some(mut p), Some(mut o)) = (play, occl) else { return };
+    if p.uploaded == Some(p.game.counter) { return; }
+    let _system_time = crate::performance::system_scope("gameplay.publish_statics");
+    drive_statics(&mut p, &level.0, &mut o, anim.as_deref_mut(), shadows.as_deref(), true);
+    caster_published.0 = true;
 }
 
 /// The main loop's catch-up rule for this rendered frame: RCNT1 counts 0x2580 per 60 Hz field.
@@ -1812,7 +1997,8 @@ fn death_reload(p: &mut Play, lv: &crate::level_load::LoadedLevel, state: Option
     p.watched = watched_statics(&p.game.mobys, &statics.moby_to_instance, &driven);
     if let (Some(id), Some(ii)) = (ship_id, ship_ii) { driven.push((id, ii, occl.as_deref().and_then(|o| o.anim_index(ii)))); }
     p.driven = driven;
-    p.lit.clear();
+    if let Some(o) = occl.as_deref_mut() { o.reset_driven_lights(); }
+    p.published = vec![None; p.game.mobys.mobys.len()];
     // The emitters (owner k of gameplay instance i) by the new instance → moby map.
     if let Some(ps) = particles.as_deref() {
         p.emitters = ps.sys.owners.iter().enumerate().filter_map(|(k, o)| Some((statics.instance_to_moby.get(o.instance).copied().flatten()?, k))).collect();
@@ -2175,6 +2361,10 @@ fn tick(
     budget.0 -= 1;
     let lv = &level.0;
     let Some(coll) = lv.collision.as_ref() else { return };
+    // The level owns this mesh through Arc and never mutates it in place.
+    // Keep the static-world line cache active only for this synchronous tick;
+    // live moby collision is still evaluated on every query.
+    let _line_cache = rc_game::collision_query::immutable_line_cache_scope(coll);
     let p = &mut *play;
     let class = &lv.mobys.anim[p.class];
     if std::mem::take(&mut p.respawn) {
@@ -2488,8 +2678,6 @@ fn tick(
             if l.bolts != lb { l.bolts = lb; }
         }
     }
-    if let Some(o) = occl.as_deref_mut() { drive_statics(p, lv, o, anim.as_deref_mut()); }
-
     if p.trace {
         let h = &p.game.hero;
         let s = &p.ratchet.state;
@@ -2622,7 +2810,9 @@ fn upload(
     moby_render::write_point_light(&mut record, moby_render::point_light_merge(&point_lights.0, sphere_centre(hm), &rows3(&hm.rows)));
     let t = Transform::from_matrix(model);
     for &e in &p.entities {
-        if let Ok(mut tr) = transforms.get_mut(e) { *tr = t; }
+        if let Ok(mut tr) = transforms.get_mut(e) {
+            if !same_transform_bits(&tr, &t) { *tr = t; }
+        }
     }
     // MobyProc's deferral (crate::shadow_render): his draws after the shadow pass only while he casts.
     let late = deferred.contains(&p.hero_id) || hm.mode & 0x800 != 0;
@@ -2720,8 +2910,12 @@ fn upload_dynamic(
             })
         });
         let ci = pick.map(|p| p.0);
+        let was_shown = d.shown[slot];
         d.visible[slot] = ci.is_some() as u8;
         d.shown[slot] = ci;
+        // An already-hidden slot has no base or metal entities to hide again.
+        // Still process the visible-to-hidden transition below.
+        if ci.is_none() && was_shown.is_none() { continue; }
         let model = moby_render::extra_model(rows3(&mo.rows), mo.scale, pos3(mo));
         let look = pick.map(|(ci, alpha, fading, shine, e)| (&m.classes[ci], moby_render::SlotLook { model, alpha, fading, mode: mo.mode, glow: mo.glow, shine, e, late: deferred.contains(&id) || mo.mode & 0x800 != 0 }));
         d.extra.show_slot(commands, lv, slot as u32, look, meshes, images, materials, buffers);

@@ -75,6 +75,15 @@ struct TieInst {
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> lods: array<vec4<u32>>;
 #endif
 
+#ifdef RERAC_FIXED_BAKED_TIE
+// Fixed baked geometry needs only TieProc's LOD and fog word. The compacted
+// index stream already selected each instance's geometry, and the 16 KiB
+// uniform bank avoids a vertex-data texture fetch for every remaining vertex.
+// Two 16-bit LOD/fog records share each word, so Kerwan's 5105 ties fit.
+struct FixedTieLodBank { words: array<vec4<u32>, 1024>, }
+@group(#{MATERIAL_BIND_GROUP}) @binding(6) var<uniform> fixed_tie_lods: FixedTieLodBank;
+#endif
+
 #ifdef RERAC_VERTEX_DATA_TEXTURES
 #import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_record_vec4u, data_vec2f, data_vec3f, data_record_vec4f, data_record_mat4f}
 #endif
@@ -176,14 +185,23 @@ struct TieVertex {
     @location(1) uv: vec2<f32>,
     // light slot | TEX1 K (s12, 1/16) << 20
     @location(2) info: u32,
+    // The compact baked path stores LOD with the instance tag and draws
+    // the retail endpoint without a distance morph.
+#ifdef RERAC_FIXED_BAKED_TIE
+#else
     // morph slot 1 | slot 2 << 6 | fat << 12 | LOD << 13
     @location(3) morph: u32,
     @location(4) delta: vec3<f32>,
+#endif
 #ifdef RERAC_VERTEX_DATA_TEXTURES
     @location(5) texture_meta: u32,
 #endif
+#ifdef RERAC_FIXED_BAKED_TIE
+    @location(6) baked: vec2<u32>,
+#else
 #ifdef RERAC_BAKED_TIE
     @location(6) baked: vec4<u32>,
+#endif
 #endif
 }
 
@@ -263,18 +281,32 @@ fn vu_fat_lane(c0: u32, c1: u32, c2: u32, w: u32, z: u32) -> u32 {
 @vertex
 fn vertex(v: TieVertex) -> TieVertexOutput {
     var out: TieVertexOutput;
+#ifdef RERAC_FIXED_BAKED_TIE
+    let tag = v.baked.y >> 2u;
+    let vlod = v.baked.y & 3u;
+#else
 #ifdef RERAC_BAKED_TIE
     let tag = v.baked.w;
 #else
     let tag = mesh_functions::get_tag(v.instance_index);
 #endif
-    let lod = read_lod(tag);
     let vlod = (v.morph >> 13u) & 3u;
+#endif
+#ifdef RERAC_FIXED_BAKED_TIE
+    let word = tag >> 1u;
+    let packed = fixed_tie_lods.words[word >> 2u][word & 3u];
+    let lod = vec4<u32>((packed >> ((tag & 1u) * 16u)) & 0xffffu, 0u, 0u, 0u);
+#else
+    let lod = read_lod(tag);
+#endif
     if ((lod.x & 3u) != vlod) {
         // Reject other LODs before fetching the instance matrix/centre.
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
+#ifdef RERAC_FIXED_BAKED_TIE
+    let world = v.position;
+#else
     let k = bitcast<f32>(lod.y);
 #ifdef RERAC_BAKED_TIE
     let world = v.position + k * v.delta;
@@ -287,8 +319,12 @@ fn vertex(v: TieVertex) -> TieVertexOutput {
     #endif
     let world = ((*inst).model * vec4<f32>(v.position + k * v.delta, 1.0)).xyz;
 #endif
+#endif
     out.position = position_world_to_clip(world);
     out.uv = v.uv;
+#ifdef RERAC_FIXED_BAKED_TIE
+    out.color = unpack4x8unorm(v.baked.x) * (255.0 / 128.0);
+#else
 #ifdef RERAC_BAKED_TIE
     var c0 = v.baked.x;
 #else
@@ -338,6 +374,7 @@ fn vertex(v: TieVertex) -> TieVertexOutput {
     out.color = baked_color / 128.0;
 #else
     out.color = unpack4x8unorm(rgba) * (255.0 / 128.0);
+#endif
 #endif
     out.depth = -position_world_to_view(world).z * 1024.0;
     out.fog = f32(lod.x >> 8u) / 255.0;

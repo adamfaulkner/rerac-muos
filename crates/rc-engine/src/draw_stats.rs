@@ -44,12 +44,16 @@ impl Plugin for DrawStatsPlugin {
                 changes::<crate::moby_render::MobyMetalMaterial>,
                 changes::<crate::fx_draw::FxPrimMaterial>,
                 changes::<crate::particle_render::ParticleMaterial>,
-                changes::<crate::water_render::WaterMaterial>,
                 changes::<crate::hud_render::HudMaterial>,
                 buffer_detail,
                 mesh_detail,
             ),
         );
+        // The water plugin deliberately omits its material registration when
+        // RC_WATER=0. Its AssetEvent reader must follow that same condition.
+        if crate::water_render::enabled() {
+            app.add_systems(Last, changes::<crate::water_render::WaterMaterial>);
+        }
     }
 }
 
