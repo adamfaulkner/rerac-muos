@@ -1,6 +1,7 @@
 """Negative ownership guards; actual loop syscalls run only in the ARM VM."""
 
 import copy
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +18,63 @@ from vm import check_loop_report
 
 
 class LoopOwnership(unittest.TestCase):
+    def test_compressed_game_image_and_lease_are_exact_sd2_owned_paths(self):
+        release = 'a' * 64
+        image = Path('/mnt/sdcard/rerac/lab/releases') / ('sha256-' + release) / 'game.squashfs'
+        output = Path('/mnt/sdcard/rerac/lab/runs/20261105T062000Z-device-game-abc/game-lease')
+        self.assertTrue(squashfs.game_lease_paths(image, output, release))
+        for wrong_image, wrong_output, wrong_release in [
+            (image, output.parent.parent / '../game-lease', release),
+            (image, output, 'b' * 64),
+            (image.parent / 'other.squashfs', output, release),
+            (Path('/mnt/mmc/rerac/game.squashfs'), output, release),
+            (image, output.parent / 'runtime', release),
+        ]:
+            with self.subTest(image=wrong_image, output=wrong_output):
+                self.assertFalse(squashfs.game_lease_paths(wrong_image, wrong_output, wrong_release))
+
+    def test_compressed_game_rejects_locked_or_already_attached_image(self):
+        for mode in ('locked', 'attached'):
+            with tempfile.TemporaryDirectory() as temp, self.subTest(mode=mode):
+                root = Path(temp)
+                image = root / 'game.squashfs'
+                image.write_bytes(b'hsqs' + bytes(20))
+                lease_dir = root / 'game-lease'
+                lease_dir.mkdir()
+                image_stat = image.stat()
+                existing = {'loop2': [image_stat.st_dev, image_stat.st_ino]} if mode == 'attached' else {}
+                with image.open('rb') as held:
+                    if mode == 'locked':
+                        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    original_open = os.open
+                    with patch.object(squashfs, 'game_lease_paths', return_value=True), \
+                            patch.object(squashfs, 'attachments', return_value=existing), \
+                            patch.object(squashfs.os, 'open', wraps=original_open) as opened, self.assertRaises(ValueError):
+                        squashfs.LoopLease(image, 'a' * 64, lease_dir, verify_content=False,
+                                           game_release_id='b' * 64).__enter__()
+                    self.assertFalse(any(str(call.args[0]).startswith('/dev/loop') for call in opened.call_args_list))
+
+    def test_recorded_image_reuse_skips_hash_but_keeps_magic_and_inode_guards(self):
+        for mode in ['valid', 'magic', 'hardlink', 'symlink']:
+            with tempfile.TemporaryDirectory() as temp, self.subTest(mode=mode):
+                root = Path(temp)
+                image = root / 'image.squashfs'
+                image.write_bytes((b'bad!' if mode == 'magic' else b'hsqs') + bytes(4092))
+                if mode == 'hardlink':
+                    (root / 'other').hardlink_to(image)
+                elif mode == 'symlink':
+                    image.rename(root / 'original')
+                    image.symlink_to(root / 'original')
+                original_open = os.open
+                def open_owned(path, *args, **kwargs):
+                    if str(path) == '/dev/loop-control':
+                        raise RuntimeError('reached loop allocation')
+                    return original_open(path, *args, **kwargs)
+                expected_error = RuntimeError if mode == 'valid' else ValueError
+                with patch.object(squashfs.hashlib, 'sha256', side_effect=AssertionError('unexpected hash')), \
+                        patch.object(squashfs.os, 'open', side_effect=open_owned), self.assertRaises(expected_error):
+                    squashfs.LoopLease(image, '0' * 64, root, verify_content=False).__enter__()
+
     def test_bad_hash_magic_and_shared_inode_fail_before_loop_access(self):
         for mode in ['hash', 'magic', 'hardlink', 'symlink']:
             with tempfile.TemporaryDirectory() as temp, self.subTest(mode=mode):

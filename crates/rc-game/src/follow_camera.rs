@@ -45,7 +45,7 @@ use crate::hero::physics::{
     dot3 as dot, fast_add_rotations as add_rot, fast_cos, fast_sin, fast_subtract_rotations as sub_rot, len3 as len,
     set_len3 as norm, to_f32x3, vadd, vscale, vsub, V0, V4,
 };
-use crate::collision_query::{coll_line_m, coll_sphere_m, coll_sphere_mobys, CollMoby, CollOutput, MobyScene, MobySource, QueryFlags};
+use crate::collision_query::{coll_line_m, coll_sphere_m, coll_sphere_mobys, touch_sphere_moby_poses, CollMoby, CollOutput, MobyScene, MobySource, QueryFlags};
 use crate::hero::Hero;
 use crate::pad::{fast_arctan, PadState};
 use crate::ps2v::Pf;
@@ -1022,8 +1022,14 @@ impl Camera {
         self.level_cams.focus = 0;
         if let Some(sc) = inp.mobys {
             let feet = to_f32x3(inp.hero.pos);
-            let near = coll_sphere_mobys(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);
-            if near.iter().any(|id| self.world.focus.contains(id)) { self.level_cams.focus = 1; }
+            if self.world.focus.is_empty() {
+                // The hits cannot change focus, but the original query's pose
+                // cache accesses affect subsequent collision queries.
+                touch_sphere_moby_poses(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);
+            } else {
+                let near = coll_sphere_mobys(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);
+                if near.iter().any(|id| self.world.focus.contains(id)) { self.level_cams.focus = 1; }
+            }
         }
         // State 0x81 with L2 / R2 held (0x13cae0 & 3): the leash off, the look from the smoothed target, the spring
         // 0.04 / 0.2 (and D+0x12..0x16 = 0: read only by the yaw-stabiliser branch below). The yaw stabiliser (gp

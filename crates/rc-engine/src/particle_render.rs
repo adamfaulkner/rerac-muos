@@ -229,6 +229,24 @@ mod angle_tests {
         assert!(!super::particle_pass_visible(10, true, false)); // then hidden again
     }
 
+    #[test]
+    fn distant_spark_reduction_keeps_critical_particles_and_stable_selection() {
+        let mut rec = [0u8; rc_game::particles::RECORD_SIZE];
+        rec[0] = 11; rec[3] = 0x48; rec[0x3a] = 1;
+        let omitted = (0..2048).filter(|&i| super::omit_distant_child_spark(i, &rec, 126, 60.0)).count();
+        assert!((1000..=1048).contains(&omitted));
+        let id = (0..2048).find(|&i| super::omit_distant_child_spark(i, &rec, 126, 60.0)).unwrap();
+        for _ in 0..10 { assert!(super::omit_distant_child_spark(id, &rec, 126, 60.0)); }
+        assert!(!super::omit_distant_child_spark(id, &rec, 127, 60.0));
+        assert!(!super::omit_distant_child_spark(id, &rec, 126, 59.99));
+        assert!(!super::omit_distant_child_spark(id, &rec, 126, f32::NAN));
+        for (offset, value) in [(0, 15), (1, 1), (1, 2), (1, 3), (3, 0x44), (0x3a, 0)] {
+            let mut protected = rec;
+            protected[offset] = value;
+            assert!(!super::omit_distant_child_spark(id, &protected, 126, 60.0));
+        }
+    }
+
 }
 /// gp−0x6a84: global particle far, 500 units in 20.12 (before the first `GameFog`).
 const GLOBAL_FAR12: i32 = rc_game::fog_zones::PARTICLE_FAR12;
@@ -315,6 +333,15 @@ fn depth_pass_rejected(kind: u32, color1: u32, color2: u32) -> bool {
     let a = color1 >> 24;
     let b = if kind >= 2 { color2 >> 24 } else { a };
     a.max(b) < 127
+}
+
+/// Optional visual reduction only: keep root sparks and all nearby, normal
+/// blend, depth-writing, non-sprite and non-type-11 particles. Pool-slot hashing
+/// keeps the decision stable for each particle's lifetime, without RNG changes.
+fn omit_distant_child_spark(index: usize, r: &rc_game::particles::Record, alpha: u32, depth: f32) -> bool {
+    r[0] == 11 && r[1] & 3 == 0 && r[3] == 0x48 && r[0x3a] > 0
+        && alpha < 127 && depth >= 60.0
+        && (index as u32).wrapping_mul(0x9e37_79b9) >> 31 != 0
 }
 
 fn particle_pass_visible(count: u32, depth_pass: bool, has_depth: bool) -> bool {
@@ -694,10 +721,13 @@ fn build_sprites(
     let angles = sprite_angles();
     static TRACK_DEPTH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(crate::performance::diagnostics_enabled);
     let track_depth = *TRACK_DEPTH;
+    static REDUCE_DISTANT_SPARKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_REDUCE_DISTANT_SPARKS").as_deref() == Ok("1"));
     let mut depth_rejected = [0u64; 2];
     let mut has_depth = [false; 2];
     for it in items.iter() {
         let r = &sim.sys.pool.recs[it.index];
+        if *REDUCE_DISTANT_SPARKS && omit_distant_child_spark(it.index, r, it.alpha, it.c.z) { continue; }
         let kind = r[1] & 3;
         if kind > 1 {
             // Kind 2 (L3): a one-pixel Gouraud line, untextured, ALPHA 0x44, the raw colours. Kind 3 (L4): the

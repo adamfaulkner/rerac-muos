@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import re
 import signal
 import stat
 import subprocess
@@ -40,9 +41,11 @@ def digest(path):
     return value.hexdigest()
 
 
-def regular(path, expected):
+def regular(path, expected, *, verify_content=True):
     path = Path(path)
-    if not path.is_absolute() or any(part.is_symlink() for part in [path, *path.parents]) or not stat.S_ISREG(path.stat().st_mode) or digest(path) != expected:
+    if (not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)
+            or not path.is_absolute() or any(part.is_symlink() for part in [path, *path.parents])
+            or not stat.S_ISREG(path.stat().st_mode) or verify_content and digest(path) != expected):
         raise ValueError('Presentation input differs or has an unsafe path: ' + str(path))
     return path
 
@@ -50,6 +53,9 @@ def regular(path, expected):
 def validate(request):
     if request.get('kind') != KIND or request.get('schema') != 1 or type(request.get('graphics')) is not bool or not isinstance(request.get('arguments'), list) or len(request['arguments']) > 64 or not all(isinstance(arg, str) and len(arg) <= 4096 and '\0' not in arg for arg in request['arguments']):
         raise ValueError('Invalid owned presentation request')
+    reuse = request.get('reuse_recorded_inputs', False)
+    if type(reuse) is not bool or reuse and request.get('game') is None:
+        raise ValueError('Recorded input reuse requires a game request')
     maximum_deadline = 300 if request.get('game') is not None else 120
     if isinstance(request.get('game'), dict) and 'performance' in request['game']:
         maximum_deadline += client.validate_performance(request['game']['performance'])['seconds']
@@ -69,13 +75,21 @@ def validate(request):
         if not request['graphics'] or request.get('shell') != 'desktop' or request.get('memory_limit_bytes') is None:
             raise ValueError('Game capture requires graphics, desktop shell and a memory ceiling')
         client.validate_game(request['game'], root, request['arguments'])
+    training = request.get('game', {}).get('performance', {}).get('pgo_training') is True if isinstance(request.get('game'), dict) else False
+    directory = request.get('pgo_directory')
+    if training:
+        expected = Path('/run') / ('rerac-pgo-' + root.name)
+        if directory != str(expected) or expected.is_symlink() or not expected.is_dir() or expected.stat().st_uid != os.getuid() or stat.S_IMODE(expected.stat().st_mode) != 0o700:
+            raise ValueError('PGO capture requires its exact owned tmpfs directory')
+    elif directory is not None:
+        raise ValueError('PGO capture directory requires typed training')
     if not isinstance(request.get('allowed_frontends'), list) or not 1 <= len(request['allowed_frontends']) <= 16 or not all(isinstance(value, str) and value for value in request['allowed_frontends']):
         raise ValueError('Explicit frontend allowances are required')
-    image = regular(request['image'], request['image_sha256'])
+    image = regular(request['image'], request['image_sha256'], verify_content=not reuse)
     if image.parent != root:
         raise ValueError('Runtime image must be the unique copy directly in the owned run')
     for key in ['executable', 'seatd', 'module']:
-        path = regular(request[key], request[key + '_sha256'])
+        path = regular(request[key], request[key + '_sha256'], verify_content=not (reuse and key == 'executable'))
         if key != 'module' and not os.access(path, os.X_OK):
             raise ValueError('Presentation input is not executable: ' + key)
     if request['graphics']:
@@ -118,6 +132,42 @@ def stop_owned(child, *, grace):
         return True
 
 
+def mount_fixed_tie_diagnostic(request, root, context):
+    """Hide only fixed-tie rasterization in this worker's private mount view."""
+    performance = (request.get('game') or {}).get('performance', {})
+    early = performance.get('suppress_tie_vertices') is True
+    bank_free = performance.get('approx_tie_fog') is True
+    position_only = performance.get('position_only_tie') is True
+    clip_depth = performance.get('clip_tie_depth') is True
+    fixed_mip = performance.get('fixed_tie_mip') is True
+    if not early and not bank_free and not position_only and not clip_depth and not fixed_mip and not performance.get('suppress_tie_raster'):
+        return None
+    namespaces.require_worker(context)
+    executable = Path(request['executable'])
+    if not re.fullmatch(r'/mnt/sdcard/rerac/lab/releases/sha256-[a-f0-9]{64}/rerac\.aarch64', str(executable)):
+        raise ValueError('Fixed-tie diagnostic requires an uncompressed SD2 game release')
+    target = executable.parent / 'assets/shaders/tie.wgsl'
+    if any(path.is_symlink() for path in [target, *target.parents]) or not target.is_file():
+        raise ValueError('Fixed-tie shader target must be an existing regular release asset')
+    with target.open('rb') as source_file:
+        original = source_file.read(128 * 1024 + 1)
+    modified = client.suppress_fixed_tie_raster(original, early=early, bank_free=bank_free, position_only=position_only, clip_depth=clip_depth, fixed_mip=fixed_mip)
+    source = Path(root) / 'ipc/fixed-tie-diagnostic.wgsl'
+    with source.open('xb') as output:
+        output.write(modified)
+    source.chmod(0o400)
+    linux = namespaces.Linux()
+    linux.mount(source, target, flags=namespaces.BIND)
+    linux.mount(None, target, flags=namespaces.BIND | namespaces.REMOUNT | namespaces.RDONLY | namespaces.NOSUID | namespaces.NODEV | namespaces.NOEXEC)
+    if not os.statvfs(target).f_flag & os.ST_RDONLY:
+        raise RuntimeError('Fixed-tie shader overlay is not read-only')
+    kind = 'fixed-tie-fixed-mip' if fixed_mip else 'fixed-tie-clip-depth' if clip_depth else 'fixed-tie-position-only' if position_only else 'fixed-tie-bank-free-fog' if bank_free else 'fixed-tie-vertex-suppression' if early else 'fixed-tie-raster-suppression'
+    return {'kind': kind, 'target': str(target),
+            'original_sha256': hashlib.sha256(original).hexdigest(),
+            'override_sha256': hashlib.sha256(modified).hexdigest(),
+            'storage': 'private-ipc-tmpfs', 'read_only': True}
+
+
 def worker(request, device, memory_directory=None):
     print('owned worker: runtime entry', file=sys.stderr, flush=True)
     root = Path(request['root'])
@@ -134,14 +184,28 @@ def worker(request, device, memory_directory=None):
         bundle = root / 'runtime'
         lease = json.loads((root / 'loop-lease.json').read_text())
         squashfs.mount_runtime(device, bundle, context, lease)
-        paths = namespaces.setup_paths(root, loader_tmp=request['graphics'])
+        pgo_fd = None
+        if request.get('pgo_directory') is not None:
+            pgo_fd = os.open(request['pgo_directory'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            paths = namespaces.setup_paths(root, loader_tmp=request['graphics'])
+            if pgo_fd is not None:
+                target = Path('/tmp/rr-pgo')
+                target.mkdir(mode=0o700)
+                linux = namespaces.Linux()
+                linux.mount('/proc/self/fd/' + str(pgo_fd), target, flags=namespaces.BIND)
+                linux.mount(None, target, flags=namespaces.BIND | namespaces.REMOUNT | namespaces.NOSUID | namespaces.NODEV | namespaces.NOEXEC)
+        finally:
+            if pgo_fd is not None:
+                os.close(pgo_fd)
         dataset = client.mount_game(request['game'], root, request['arguments'], context) if request.get('game') is not None else None
+        shader_override = mount_fixed_tie_diagnostic(request, root, context)
         weston.resources(bundle)
         shell = request.get('shell', 'kiosk')
         env = weston.environment(bundle, temporary=paths['temporary'], shell=shell)
         os.chdir(bundle)
         argv = [str(bundle / 'wp_weston'), '--backend=headless', '--renderer=noop', '--shell=' + shell + '-shell.so', '--no-config', '--idle-time=0', '--socket=wayland-rerac', '--xwayland', '--log=' + str(root / 'weston.log')]
-        record(root / 'namespace.json', {**namespaces.scope_record(context), 'paths': paths, 'runtime_read_only': bool(os.statvfs(bundle).f_flag & os.ST_RDONLY), 'dataset': dataset})
+        record(root / 'namespace.json', {**namespaces.scope_record(context), 'paths': paths, 'runtime_read_only': bool(os.statvfs(bundle).f_flag & os.ST_RDONLY), 'dataset': dataset, 'shader_override': shader_override})
         record(root / 'server-command.json', {'argv': argv, 'seatd': request['seatd'], 'shell': shell})
 
         def application(display):
@@ -149,6 +213,8 @@ def worker(request, device, memory_directory=None):
             application_env = client.environment(bundle, display, request['egl'], request['sdl'], sdl_settings=request.get('sdl_settings'), cleanup_library=cleanup_library if cleanup_library.is_file() else None, platform_profile=request.get('platform_profile')) if request['graphics'] else {**env, 'DISPLAY': display, **client.platform_environment(request.get('platform_profile'))}
             if dataset is not None:
                 application_env.update(client.game_environment(request['game'], root))
+            if request.get('pgo_directory') is not None:
+                application_env['LLVM_PROFILE_FILE'] = '/tmp/rr-pgo/game.profraw'
             arguments = [request['executable'], *request['arguments']]
             record(root / 'client-command.json', {'argv': arguments, 'display': display, 'graphics': request['graphics'], 'environment': {key: value for key, value in application_env.items() if key.startswith(('RC_', 'WGPU_', 'CRUSTY_', 'SDL_', 'XDG_', 'PIPEWIRE_')) or key in ['HOME', 'TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'DISPLAY', 'WAYLAND_DISPLAY', 'LC_ALL', 'XLOCALEDIR', 'RUST_LOG']}})
             process, status, error = None, None, None
@@ -158,6 +224,11 @@ def worker(request, device, memory_directory=None):
                     process = subprocess.Popen(arguments, env=application_env, cwd=root / 'tmp', stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                     record(root / 'client-process.json', {'pid': process.pid, 'argv': arguments})
                     status = process.wait()
+                    if request.get('pgo_directory') is not None and status == 0:
+                        profile = Path('/tmp/rr-pgo/game.profraw')
+                        if profile.is_symlink() or not profile.is_file() or profile.stat().st_size == 0:
+                            raise RuntimeError('PGO game exited without a complete profile')
+                        record(root / 'pgo-ready.json', {'profile': request['pgo_directory'] + '/game.profraw', 'size': profile.stat().st_size, 'exit_code': status})
             except BaseException as failure:
                 error = type(failure).__name__ + ': ' + str(failure)
                 raise
@@ -184,7 +255,7 @@ def supervise(request, request_path):
     for signum in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]:
         previous[signum] = signal.signal(signum, interrupted)
     try:
-        with (memory.MemoryLease(root, request['memory_limit_bytes']) if request.get('memory_limit_bytes') is not None else nullcontext()) as budget, squashfs.LoopLease(request['image'], request['image_sha256'], root) as loop:
+        with (memory.MemoryLease(root, request['memory_limit_bytes']) if request.get('memory_limit_bytes') is not None else nullcontext()) as budget, squashfs.LoopLease(request['image'], request['image_sha256'], root, verify_content=not request.get('reuse_recorded_inputs', False)) as loop:
             with foreground.ForegroundLease(request['module'], request['module_sha256'], request['executable'], root, request['allowed_frontends']):
                 registered = {}
                 for path in foreground.FILES:

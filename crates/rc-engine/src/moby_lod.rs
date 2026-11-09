@@ -95,6 +95,13 @@ pub fn coarse_opaque_fade(mut pick: ProcPick, alpha: u8, mode: u16) -> ProcPick 
     pick
 }
 
+/// A quality-scaled selection cannot use a low LOD that has no renderable
+/// geometry. Keep all other visibility, fade and lighting decisions intact.
+pub fn require_low_geometry(mut pick: ProcPick, low_available: bool) -> ProcPick {
+    if !low_available { pick.low_lod = false; }
+    pick
+}
+
 /// Why a moby is not drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cull {
@@ -185,8 +192,14 @@ pub fn set_lod_scale(s: f32) { LOD_SCALE.store(s.to_bits(), std::sync::atomic::O
 
 /// The LOD pick: low past `lod_trans << 10` (× the Detail factor) of the clamped depth.
 fn low_lod(depth: i32, lod_trans: u8) -> bool {
-    let d = depth.clamp(0, LOD_DEPTH_MAX);
     let s = f32::from_bits(LOD_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+    low_lod_scaled(depth, lod_trans, s)
+}
+
+fn low_lod_scaled(depth: i32, lod_trans: u8, s: f32) -> bool {
+    // 0xff is the no-low-LOD sentinel, not a distance to scale down.
+    if lod_trans == u8::MAX { return false; }
+    let d = depth.clamp(0, LOD_DEPTH_MAX);
     if s == 1.0 { d - ((lod_trans as i32) << 10) > 0 } else { d as f32 > ((lod_trans as i32) << 10) as f32 * s }
 }
 
@@ -270,6 +283,17 @@ pub fn default_lod_records(n: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_low_geometry_keeps_actor_visible_at_reduced_detail() {
+        for scale in [1.0, 0.5, 0.25, 0.125] {
+            assert!(!low_lod_scaled(LOD_DEPTH_MAX, u8::MAX, scale), "0xff never selects missing low geometry");
+        }
+        assert!(low_lod_scaled(100 * 1024, 64, 0.25), "available low geometry can still be selected earlier");
+        let low = ProcPick { low_lod: true, alpha: 37, fading: true, shine: 12 };
+        assert_eq!(require_low_geometry(low, false), ProcPick { low_lod: false, ..low });
+        assert_eq!(require_low_geometry(low, true), low);
+    }
 
     /// The glow word: on with mode bit 0x10 only; RGB from +0x90, its byte 3 dropped (the vertex alpha replaces it);
     /// a class with a glow colour starts on, one without off.

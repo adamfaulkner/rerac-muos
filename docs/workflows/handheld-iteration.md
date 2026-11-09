@@ -73,6 +73,41 @@ required checks or pretend filtered tests cover the full suite.
 
 ## Transfer only changed content
 
+For an already-decided cleanup, select only exact image-free, host-backed SD2
+run/release paths using existing custody receipts, then run the pinned-SSH
+wrapper inside `rerac-handheld-device`:
+
+```sh
+python3 tools/handheld/retain_device.py /mnt/sdcard/rerac/lab/runs/EXACT-RUN-ID
+```
+
+Set `RC_HANDHELD_HOST` to the enrolled address. The wrapper streams the
+existing single integrated guard, prints its host receipt directory, and never
+scans game data. A failed or interrupted command may have incomplete cleanup;
+inspect its saved receipt before deciding what to do next. Preserve the current
+runtime image, shared data, saves and active release plus at most two backups.
+
+For an opt-in compressed release, create a fresh host candidate from an
+existing frozen ARM game in the handheld container:
+
+```sh
+podman exec rerac-handheld-device python3 /workspace/rerac/tools/handheld/pack_game.py \
+  --candidate /workspace/rerac/work/handheld/EXISTING/candidate \
+  --output /workspace/rerac/work/handheld/NEW-PACKED-CANDIDATE
+```
+
+Deploy the packed directory with the normal `deploy --candidate` lane, without
+`--delta-from`, and use the same directory as the device-game candidate with a
+runtime supporting `compressed-game-image-v1`. Preserve the original frozen
+candidate and ABI evidence: the launch uses them for provenance. One physical
+Rilgar comparison successfully ran the 30.3-MB image directly from SD2 with
+no runtime-image copy, writing ~51.2 MB less than the preceding uncompressed
+release. Its peak worker cgroup was ~31 MiB higher than the uncompressed
+control and remained below the 600-MiB ceiling in that sample. Use the normal
+memory limit and do not assume other levels fit; normal launch/cleanup passed,
+but nested hard-kill recovery is not yet established. See the current handoff
+for exact releases, retained image and recovery notes.
+
 ARM build staging now preserves full symbols in the existing host debug file
 and strips unneeded non-runtime symbol tables from the executable. The existing
 ABI/ELF gates still run before publication. Frozen old candidates are untouched.

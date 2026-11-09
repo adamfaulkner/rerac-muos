@@ -99,7 +99,19 @@ class ExploratorySession(unittest.TestCase):
             self.assertEqual(game_device.check_performance(root, root, {'seconds': 10}, exploratory=True, log_name='render.log'), [])
             result = json.loads((root / 'performance-result.json').read_text())
             self.assertTrue(result['measured_target_conditions'])
-            self.assertTrue(result['target_met'])
+            self.assertFalse(result['target_met'])
+            audio_run = root / 'audio'
+            audio_run.mkdir()
+            self.assertEqual(game_device.check_performance(audio_run, root, {'seconds': 10, 'audio': True}, exploratory=True, log_name='render.log'), [])
+            self.assertTrue(json.loads((audio_run / 'performance-result.json').read_text())['target_met'])
+            sea_run = root / 'omit-sea'
+            sea_run.mkdir()
+            self.assertEqual(game_device.check_performance(sea_run, root, {'seconds': 10, 'audio': True, 'omit_sea': True}, exploratory=True, log_name='render.log'), [])
+            self.assertFalse(json.loads((sea_run / 'performance-result.json').read_text())['target_met'])
+            unlit_run = root / 'unlit'
+            unlit_run.mkdir()
+            self.assertEqual(game_device.check_performance(unlit_run, root, {'seconds': 10, 'audio': True, 'no_light': True}, exploratory=True, log_name='render.log'), [])
+            self.assertFalse(json.loads((unlit_run / 'performance-result.json').read_text())['target_met'])
             native_run = root / 'native'
             native_run.mkdir()
             self.assertEqual(game_device.check_performance(native_run, root, {'seconds': 10}, exploratory=True, physical=False, log_name='render.log'), [])

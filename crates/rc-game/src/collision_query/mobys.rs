@@ -691,6 +691,15 @@ pub(super) fn volume_pass(sc: &MobyScene, fl: u32, vol: &Volume, h: Option<F>, i
 /// with a hit template, a hit record for every listed moby with `mode & 0x4000` (done by the caller:
 /// `moby_update::services::sphere_mobys_in`). Returns the list (the kernel returns its length).
 pub fn coll_sphere_mobys(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>) -> Vec<usize> {
+    sphere_mobys_impl::<true>(sc, centre, radius, flags, ignore)
+}
+
+/// Preserve the query's pose-cache accesses when its caller cannot use hits.
+pub(crate) fn touch_sphere_moby_poses(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>) {
+    let _ = sphere_mobys_impl::<false>(sc, centre, radius, flags, ignore);
+}
+
+fn sphere_mobys_impl<const COLLECT_HITS: bool>(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>) -> Vec<usize> {
     let fl = flags.0;
     let Some(vol) = Volume::new(centre, radius, None) else { return Vec::new() };
     let c = vol.c1024;
@@ -717,6 +726,7 @@ pub fn coll_sphere_mobys(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: s
                 let Some(blob) = sc.classes.get(&m.o_class) else { continue };
                 let n = joint_count(blob, fl);
                 let joints = if n != 0 { sc.joints(id, m.key, n) } else { Vec::new() };
+                if !COLLECT_HITS { continue; }
                 let pos = vmuls(m.position, K1024);
                 let mut hit = false;
                 if !blob.vertices.is_empty() {
@@ -746,13 +756,14 @@ pub(super) fn line_pass(sc: &MobyScene, fl: u32, a: V3, b: V3, d: V3, list: &[(F
     // 0x211fd8: the DDA cells' (x>>2, y>>2), consecutive duplicates dropped, up to t == 1.0.
     let key = |c: [i32; 3]| (((c[0] & 0xff) >> 2) as u32, ((c[1] & 0xff) >> 2) as u32);
     let Some(first) = list.first() else { return best };
-    let mut cells = vec![key(first.1)];
-    for &(t, c) in &list[1..] {
-        if t == ONE { break; }
+    let mut last = key(first.1);
+    let cells = std::iter::once(last).chain(list[1..].iter().take_while(|&&(t, _)| t != ONE).filter_map(move |&(_, c)| {
         let k = key(c);
-        if *cells.last().unwrap() != k { cells.push(k); }
-    }
-    let dn = vmuls(d, div(ONE, dot_x(d, d))); // vf21 = d / |d|^2
+        if k == last { None } else { last = k; Some(k) }
+    }));
+    // No ray direction normalization is needed when all visited cells are
+    // empty or contain only mobys rejected before the bounding-sphere test.
+    let mut dn = None;
     let mut stamped: Vec<usize> = Vec::new();
     for (x, y) in cells {
         for &idx in sc.grid.cell(x, y) {
@@ -760,6 +771,7 @@ pub(super) fn line_pass(sc: &MobyScene, fl: u32, a: V3, b: V3, d: V3, list: &[(F
             if Some(id) == ignore || stamped.contains(&id) { continue; }
             let Some(m) = sc.mobys.moby(id) else { continue };
             if !m.collision || fl & 0x9 != 0 && m.mode & 0x4000 == 0 { continue; }
+            let dn = *dn.get_or_insert_with(|| vmuls(d, div(ONE, dot_x(d, d)))); // vf21 = d / |d|^2
             let bs = m.bsphere;
             let bc = [bs[0], bs[1], bs[2]];
             let t = min(max(dot_x(vsub(bc, a), dn), 0), *best_t);

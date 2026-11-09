@@ -178,6 +178,10 @@ pub struct TieLodState {
     #[cfg(feature = "vertex-data-textures")]
     fixed_lod_bank_enabled: bool,
     #[cfg(feature = "vertex-data-textures")]
+    guarded_motion: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    guarded_last_mode: Option<bool>,
+    #[cfg(feature = "vertex-data-textures")]
     fixed_lod_bytes: Vec<u8>,
     inputs: Vec<TieLodInput>,
     /// Per instance (gameplay order): the load-time occlusion word, runtime tie +0x18.
@@ -202,8 +206,24 @@ pub struct TieLodState {
 }
 
 impl TieLodState {
-    pub fn new(inputs: Vec<TieLodInput>, occl: Vec<OcclBits>, fog: LevelFog, buffers: &mut Assets<ShaderBuffer>) -> Self {
+    pub fn new(mut inputs: Vec<TieLodInput>, occl: Vec<OcclBits>, fog: LevelFog, buffers: &mut Assets<ShaderBuffer>, level: u32) -> Self {
         assert_eq!(inputs.len(), occl.len(), "one occlusion word per tie instance");
+        if let Some(cap) = tie_quality_cap(level) {
+            let selective = selective_prop_cap_enabled(level, cap,
+                std::env::var("RC_KALEBO_SELECTIVE_PROP_CAP").as_deref() == Ok("1"));
+            let mut changed = false;
+            for input in &mut inputs {
+                cap_tie_distance(input, cap);
+                if selective { changed |= cap_small_tie_distance(input, cap); }
+            }
+            if changed { println!("experimental: selectively shortened Kalebo prop distances"); }
+        }
+        #[cfg(feature = "vertex-data-textures")]
+        let guarded_motion = guarded_hold_policy(level, std::env::var("RC_TIE_GUARDED_HOLD").ok().as_deref(),
+            std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"))
+            && std::env::var("RC_CACHE_WORLD_LODS").as_deref() == Ok("1")
+            && inputs.iter().all(|i| i.sphere.iter().all(|v| v.is_finite() && v.abs() <= 1_000_000.0)
+                && i.sphere[3] >= 0.0 && i.dist.is_finite() && i.dist >= 0.0);
         let init: Vec<u32> = inputs.iter().flat_map(|_| [LOD_CULLED, 0, 0, 0]).collect();
         // After the instance words: every nibble list empty (0xffff), an empty bank (crate::world_lights).
         let mut tail = vec![0u8; inputs.len() * 16 + crate::world_lights::BANK_BYTES];
@@ -233,6 +253,10 @@ impl TieLodState {
             fixed_lod_bank,
             #[cfg(feature = "vertex-data-textures")]
             fixed_lod_bank_enabled: false,
+            #[cfg(feature = "vertex-data-textures")]
+            guarded_motion,
+            #[cfg(feature = "vertex-data-textures")]
+            guarded_last_mode: None,
             #[cfg(feature = "vertex-data-textures")]
             fixed_lod_bytes,
             inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], min_lods: vec![0; n], drawn_lods: vec![LOD_CULLED; n], draw_revision: 0, batches: Vec::new(), cpu_cull, tail }
@@ -267,6 +291,13 @@ impl TieLodState {
         self.min_lods[instance] = lod;
     }
 
+    #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+    pub fn expand_for_prop_simplifier(&mut self, instance: usize) {
+        let radius = &mut self.inputs[instance].sphere[3];
+        if radius.is_finite() && *radius >= 0.0 { *radius = (*radius + 0.501).next_up(); }
+        self.decision_cache.invalidate();
+    }
+
     #[cfg(feature = "vertex-data-textures")]
     pub fn drawn_lod(&self, instance: usize) -> u32 { self.drawn_lods[instance] }
 
@@ -274,6 +305,7 @@ impl TieLodState {
     pub fn enable_fixed_lod_bank(&mut self) {
         assert!(self.inputs.len() <= FIXED_LOD_BANK_CAPACITY);
         self.fixed_lod_bank_enabled = true;
+        self.decision_cache.invalidate();
     }
 
     #[cfg(feature = "vertex-data-textures")]
@@ -289,15 +321,86 @@ impl TieLodState {
 /// `RC_TIE_LOD_TINT=1`.
 pub fn tint_enabled() -> bool { std::env::var("RC_TIE_LOD_TINT").is_ok_and(|v| v.trim() == "1") }
 
+/// Apply the launch-fixed quality cap once to the existing per-instance draw
+/// distance. A two-ULP outward margin keeps boundary spheres visible.
+fn cap_tie_distance(input: &mut TieLodInput, cap: f32) {
+    let radius = input.sphere[3];
+    if !radius.is_finite() || radius < 0.0 || !input.dist.is_finite() || input.dist <= 0.0 { return; }
+    let limit = (cap + radius).next_up().next_up();
+    if limit.is_finite() && input.dist > limit { input.dist = limit; }
+}
+
+fn selective_prop_cap_enabled(level: u32, base: f32, enabled: bool) -> bool {
+    enabled && level == 16 && base == 200.0
+}
+
+fn guarded_hold_policy(level: u32, option: Option<&str>, preset: bool) -> bool {
+    matches!(level, 9 | 12 | 15 | 16) && match option {
+        Some(value) => value == "1",
+        None => preset && matches!(level, 15 | 16),
+    }
+}
+
+/// Experimental angular-size cap: keep large structures at the base distance.
+fn cap_small_tie_distance(input: &mut TieLodInput, base: f32) -> bool {
+    let radius = input.sphere[3];
+    if !radius.is_finite() || radius <= 0.0 || !base.is_finite() || base < 120.0 { return false; }
+    let before = input.dist.to_bits();
+    cap_tie_distance(input, (radius * 65.5).clamp(120.0, base));
+    before != input.dist.to_bits()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TieQualityCap { Disabled, Fixed(f32), PlanetPerformance }
+
+impl TieQualityCap {
+    fn parse(value: Option<&str>) -> Self {
+        if value == Some("planet-performance") { return Self::PlanetPerformance; }
+        value.and_then(|s| s.parse::<f32>().ok()).filter(|cap| cap.is_finite() && *cap > 0.0)
+            .map_or(Self::Disabled, Self::Fixed)
+    }
+
+    fn for_level(self, level: u32) -> Option<f32> {
+        match self {
+            Self::Disabled => None,
+            Self::Fixed(cap) => Some(cap),
+            Self::PlanetPerformance => match level {
+                5 => Some(100.0),
+                4 | 7 | 11 | 18 => Some(120.0),
+                12 | 13 | 16 => Some(200.0),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn tie_quality_cap(level: u32) -> Option<f32> {
+    // The requested policy is launch-fixed, but its result belongs to the
+    // current level; never cache the first planet's resolved distance.
+    static POLICY: std::sync::OnceLock<TieQualityCap> = std::sync::OnceLock::new();
+    let policy = *POLICY.get_or_init(|| TieQualityCap::parse(std::env::var("RC_TIE_MAX_DISTANCE").ok().as_deref()));
+    let cap = policy.for_level(level);
+    if let Some(cap) = cap {
+        println!("experimental: distant static props capped at {cap} units (level {level}, policy {policy:?})");
+    } else if policy == TieQualityCap::PlanetPerformance {
+        println!("experimental: distant static props uncapped (level {level}, policy PlanetPerformance)");
+    }
+    cap
+}
+
 /// One instance's record: (LOD | F << 8, k, w, z). `scale`: the Detail distance option on the class LOD distances
 /// (crate::graphics; 1 = the game's, the draw distance is never scaled).
-fn record(inp: &TieLodInput, eye: Vec3, rows: [Vec3; 3], fog: &LevelFog, force_lod0: bool, tans: (f32, f32), scale: f32) -> ([u32; 4], usize) {
+fn record(inp: &TieLodInput, eye: Vec3, rows: [Vec3; 3], fog: &LevelFog, force_lod0: bool, tans: (f32, f32), scale: f32, guarded: bool) -> ([u32; 4], usize) {
     let [x, y, z, r] = inp.sphere;
     let d = Vec3::new(x, y, z) - eye;
     let p = Vec3::new(rows[0].dot(d), rows[1].dot(d), rows[2].dot(d));
     // The cap 0x160fe0 (720, already in `inp.dist`): 144 in the Visibomb's view (crate::visibomb_view::SHORT_FAR).
     let dist = if crate::visibomb_view::SHORT_FAR.load(std::sync::atomic::Ordering::Relaxed) { inp.dist.min(crate::visibomb_view::SHORT_TIE_CAP) } else { inp.dist };
-    let Some(depth) = tie_cull(p, r, dist, tans) else { return ([LOD_CULLED, 0, 0, 0], 0) };
+    let result = if guarded && dist != 0.0 {
+        let margin = d.length() * 0.051 + 0.251;
+        tie_cull(p, r + margin, dist + margin, tans)
+    } else { tie_cull(p, r, dist, tans) };
+    let Some(depth) = result else { return ([LOD_CULLED, 0, 0, 0], 0) };
     let dists = if scale == 1.0 { inp.dists } else { inp.dists.map(|d| d * scale) };
     let pick = if force_lod0 { TieLodPick::fixed(0) } else { tie_lod(depth, dists) };
     let bin = match (pick.lod, pick.w != 0.0) { (0, false) => 1, (0, true) => 2, (1, _) => 3, _ => 4 };
@@ -326,7 +429,18 @@ pub fn update_tie_lods(
         [state.fog.near_dist, state.fog.far_dist, state.fog.near_intensity, state.fog.far_intensity], mask,
         crate::visibomb_view::SHORT_FAR.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(feature = "vertex-data-textures")]
-    if let Some(counts) = state.decision_cache.lookup(cache_inputs) {
+    let guarded = state.guarded_motion && state.fixed_lod_bank_enabled && !cache_inputs.short_far()
+        && eye.is_finite() && eye.abs().max_element() <= 1_000_000.0
+        && rows.iter().all(|row| row.is_finite())
+        && tans.0.is_finite() && tans.0 > 0.0 && tans.1.is_finite() && tans.1 > 0.0
+        && game_camera::projection_far(proj).is_finite() && scale.is_finite();
+    #[cfg(feature = "vertex-data-textures")]
+    if state.guarded_last_mode != Some(guarded) {
+        state.decision_cache.invalidate();
+        state.guarded_last_mode = Some(guarded);
+    }
+    #[cfg(feature = "vertex-data-textures")]
+    if let Some(counts) = state.decision_cache.lookup_with_guarded_tie(cache_inputs, guarded) {
         if let Some(mut o) = occl { o.ties = counts; }
         let hist = state.cached_hist;
         report_histogram(&mut state, hist, time.elapsed_secs(), &mut last_print);
@@ -342,7 +456,9 @@ pub fn update_tie_lods(
             words.extend_from_slice(&[LOD_CULLED, 0, 0, 0]);
             continue;
         }
-        let (mut rec, mut bin) = record(inp, eye, rows, &state.fog, state.force_lod0, tans, scale);
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let guarded = false;
+        let (mut rec, mut bin) = record(inp, eye, rows, &state.fog, state.force_lod0, tans, scale, guarded);
         let minimum = state.min_lods[ii];
         if rec[0] & 0xff < minimum {
             rec = [(rec[0] & !0xff) | minimum, 0, 0, F256];
@@ -424,6 +540,92 @@ fn pack_fixed_lods(bank: &mut [u8], words: &[u32]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn guarded_tie_bounds_cover_small_camera_motion() {
+        let rotation = Quat::from_rotation_y(0.035);
+        let rows = [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z];
+        let eye = Vec3::new(0.20, 0.02, 0.0);
+        let tans = (0.9, 0.7);
+        for i in 0..20_000 {
+            let fi = i as f32;
+            let centre = Vec3::new((fi * 0.73).sin() * 240.0,
+                (fi * 0.17).cos() * 180.0, (fi * 0.31).sin() * 250.0);
+            let radius = 0.5 + (i % 20) as f32;
+            let dist = 15.0 + (i % 186) as f32;
+            let d = centre - eye;
+            let new_p = Vec3::new(rows[0].dot(d), rows[1].dot(d), rows[2].dot(d));
+            if tie_cull(new_p, radius, dist, tans).is_some() {
+                let margin = centre.length() * 0.051 + 0.251;
+                assert!(tie_cull(centre, radius + margin, dist + margin, tans).is_some(), "instance {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn planet_performance_cap_resolves_each_level_and_preserves_fixed_overrides() {
+        let preset = TieQualityCap::parse(Some("planet-performance"));
+        for level in [4, 7, 11, 18] { assert_eq!(preset.for_level(level), Some(120.0)); }
+        for level in [12, 13, 16] { assert_eq!(preset.for_level(level), Some(200.0)); }
+        for level in [0, 1, 17, 255] { assert_eq!(preset.for_level(level), None); }
+        assert_eq!(preset.for_level(5), Some(100.0), "level changes must not cache a prior planet's cap");
+        for level in [5, 16, 18] { assert_eq!(TieQualityCap::parse(Some("150")).for_level(level), Some(150.0)); }
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("NaN"), Some("inf"), Some("invalid")] {
+            assert_eq!(TieQualityCap::parse(value).for_level(5), None);
+        }
+    }
+
+    #[test]
+    fn planet_guarded_hold_is_level_scoped_and_overrideable() {
+        for level in [15, 16] { assert!(guarded_hold_policy(level, None, true)); }
+        for level in [5, 9, 12] { assert!(!guarded_hold_policy(level, None, true)); }
+        assert!(!guarded_hold_policy(15, Some("0"), true));
+        assert!(guarded_hold_policy(9, Some("1"), true));
+        assert!(!guarded_hold_policy(5, Some("1"), true));
+        assert!(!guarded_hold_policy(15, None, false));
+    }
+
+    #[test]
+    fn selective_prop_cap_keeps_large_and_invalid_bounds() {
+        assert!(selective_prop_cap_enabled(16, 200.0, true));
+        assert!(!selective_prop_cap_enabled(5, 200.0, true));
+        assert!(!selective_prop_cap_enabled(16, 120.0, true));
+        assert!(!selective_prop_cap_enabled(16, 200.0, false));
+        let input = |r| TieLodInput { sphere: [0.0, 0.0, 0.0, r], dist: 720.0, dists: [0.0; 3] };
+        let mut small = input(1.0);
+        cap_tie_distance(&mut small, 200.0);
+        assert!(cap_small_tie_distance(&mut small, 200.0));
+        assert_eq!(small.dist.to_bits(), 121.0f32.next_up().next_up().to_bits());
+        let mut large = input(4.0);
+        cap_tie_distance(&mut large, 200.0);
+        let original = large.dist.to_bits();
+        assert!(!cap_small_tie_distance(&mut large, 200.0));
+        assert_eq!(large.dist.to_bits(), original);
+        for radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut exceptional = input(radius);
+            let before = exceptional.dist.to_bits();
+            assert!(!cap_small_tie_distance(&mut exceptional, 200.0));
+            assert_eq!(exceptional.dist.to_bits(), before);
+        }
+    }
+
+    #[test]
+    fn distant_quality_cap_preserves_near_extents_and_exceptional_bounds() {
+        let mut input = TieLodInput { sphere: [0.0, 0.0, 0.0, 10.0], dist: 720.0, dists: [0.0; 3] };
+        cap_tie_distance(&mut input, 200.0);
+        let visible = |depth| tie_cull(Vec3::new(0.0, 0.0, depth), 10.0, input.dist, (1.0, 1.0)).is_some();
+        assert!(visible(205.0));
+        assert!(visible(210.0));
+        assert!(!visible(211.0));
+        for radius in [f32::NAN, f32::INFINITY, -1.0] {
+            let mut invalid = TieLodInput { sphere: [0.0, 0.0, 0.0, radius], dist: 720.0, dists: [0.0; 3] };
+            cap_tie_distance(&mut invalid, 200.0);
+            assert_eq!(invalid.dist, 720.0);
+        }
+        let mut short = TieLodInput { sphere: [0.0, 0.0, 0.0, 10.0], dist: 100.0, dists: [0.0; 3] };
+        cap_tie_distance(&mut short, 200.0);
+        assert_eq!(short.dist, 100.0, "never extend original draw distance");
+    }
+
     #[cfg(feature = "vertex-data-textures")]
     #[test]
     fn cached_tie_updates_match_fresh_buffers_visibility_and_rebinding() {
@@ -435,7 +637,7 @@ mod tests {
             let inputs = [10.0, 30.0, 700.0].map(|d| TieLodInput {
                 sphere: [fwd.x*d, fwd.y*d, fwd.z*d, 1.0], dist: 720.0, dists: [10.0, 20.0, 30.0] });
             let fog = LevelFog { color: [0; 3], near_dist: 0.0, far_dist: 500_000.0, near_intensity: 255.0, far_intensity: 0.0 };
-            let mut state = TieLodState::new(inputs.to_vec(), vec![OcclBits::ALWAYS; 3], fog, &mut buffers);
+            let mut state = TieLodState::new(inputs.to_vec(), vec![OcclBits::ALWAYS; 3], fog, &mut buffers, 0);
             state.enable_fixed_lod_bank();
             state.decision_cache.set_enabled(cached);
             let entities: Vec<_> = (0..3).map(|_| app.world_mut().spawn(Visibility::Inherited).id()).collect();

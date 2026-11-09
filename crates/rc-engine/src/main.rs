@@ -36,6 +36,8 @@ mod ecs_memory;
 #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
 mod heap_reclaim;
 mod mask_order;
+#[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+mod prop_simplify;
 mod display;
 mod direct_present;
 mod display_blend;
@@ -66,6 +68,7 @@ mod moby_anim;
 mod moby_attach;
 mod moby_light;
 mod moby_lod;
+mod moby_prewarm;
 mod moby_render;
 mod moby_spawn;
 mod movie_render;
@@ -176,6 +179,40 @@ fn main() -> anyhow::Result<AppExit> {
 
     let mut app = App::new();
     let mut plugins = DefaultPlugins.build();
+    // The handheld renderer has no Bevy gizmo consumers. Keep the override
+    // so benchmarks and future debug tooling can explicitly restore them.
+    let disable_gizmos = match std::env::var("RC_DISABLE_GIZMOS") {
+        Ok(value) => value == "1",
+        Err(_) => cfg!(all(feature = "vertex-data-textures", target_arch = "aarch64", target_os = "linux")),
+    };
+    if disable_gizmos {
+        println!("experimental: Bevy debug gizmo plugins disabled");
+        plugins = plugins.disable::<bevy::gizmos::GizmoPlugin>()
+            .disable::<bevy::gizmos_render::GizmoRenderPlugin>();
+    }
+    let trim_postprocess = match std::env::var("RC_TRIM_UNUSED_POSTPROCESS") {
+        Ok(value) => value == "1",
+        Err(_) => cfg!(all(feature = "vertex-data-textures", target_arch = "aarch64", target_os = "linux")),
+    };
+    if trim_postprocess {
+        // ReRAC supplies its own post effects and original-AA pass. Retain
+        // writeback for shared-camera MSAA and runtime AA changes.
+        plugins = plugins.disable::<bevy::post_process::PostProcessPlugin>()
+            .disable::<bevy::anti_alias::AntiAliasPlugin>()
+            .add_after::<bevy::core_pipeline::CorePipelinePlugin>(
+                bevy::post_process::msaa_writeback::MsaaWritebackPlugin);
+        println!("experimental: unused Bevy postprocess disabled; MSAA writeback retained");
+    }
+    if std::env::var("RC_TRIM_UNUSED_SCENE_PLUGINS").as_deref() == Ok("1") {
+        // ReRAC loads its own levels and animation; keep PBR but skip its
+        // GLTF integration when GLTF's handler resource is not registered.
+        plugins = plugins.disable::<bevy::animation::AnimationPlugin>()
+            .disable::<bevy::gltf::GltfPlugin>()
+            .disable::<bevy::scene::ScenePlugin>()
+            .disable::<bevy::world_serialization::WorldSerializationPlugin>()
+            .set(bevy::pbr::PbrPlugin { gltf_enable_standard_materials: false, ..default() });
+        println!("experimental: unused Bevy animation and scene plugins disabled");
+    }
     // Audio-off validation must not open an output device or load ALSA plugins.
     if !audio_out::enabled() { plugins = plugins.disable::<bevy::audio::AudioPlugin>(); }
     app.add_plugins(
@@ -217,6 +254,7 @@ fn main() -> anyhow::Result<AppExit> {
     .add_plugins(occlusion::OcclusionPlugin)
     .add_plugins(tfrag_lod::TfragLodPlugin)
     .add_plugins(moby_render::MobyRenderPlugin)
+    .add_plugins(moby_prewarm::MobyPrewarmPlugin)
     .add_plugins(moby_spawn::MobySpawnPlugin)
     .add_plugins(moby_attach::MobyAttachPlugin)
     // The moby shadows: the game's shadow rules and a native shadow-volume pass (crate::shadow_render).
@@ -271,6 +309,16 @@ fn main() -> anyhow::Result<AppExit> {
     .add_systems(Startup, setup_camera)
     .add_systems(level_switch::LevelStartup, setup)
     .add_systems(Update, report_fps);
+    if disable_gizmos {
+        // LightPlugin independently registers its own gizmo group, whose
+        // maintenance system still needs the asset resource to exist.
+        use bevy::asset::AssetApp;
+        app.init_asset::<bevy::gizmos::GizmoAsset>();
+    }
+    if std::env::var("RC_TRIM_UNUSED_TEXT").as_deref() == Ok("1")
+        && std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() != Ok("1") {
+        trim_unused_text(&mut app);
+    }
     #[cfg(feature = "vertex-data-textures")]
     app.add_plugins(world_indices::WorldIndicesPlugin);
     #[cfg(feature = "vertex-data-textures")]
@@ -301,6 +349,28 @@ fn main() -> anyhow::Result<AppExit> {
     app.add_plugins(performance::WholeSystemTimingPlugin);
     // Preserve Bevy's error status for the launcher and lab controller.
     Ok(app.run())
+}
+
+// ReRAC draws its text with its own glyph renderer. This opt-in local screen
+// retains Bevy's text assets/resources and all non-text UI and input systems.
+fn trim_unused_text(app: &mut App) {
+    use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
+    app.world_mut().schedule_scope(PostUpdate, |world, schedule| {
+        let removed: usize = [
+            schedule.remove_systems_in_set(bevy::text::load_font_assets_into_font_collection, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::text::detect_text_needs_rerender, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::text::apply_text_edits, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::sprite::update_text2d_layout, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::sprite::calculate_bounds_text2d, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::measure_text_system, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::text_system, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::update_editable_text_content_size, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::update_editable_text_styles, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::update_editable_text_layout, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::scroll_editable_text, world, RemoveSystemsOnly),
+        ].into_iter().map(|r| r.expect("remove unused Bevy text system")).sum();
+        println!("experimental: removed {removed} unused Bevy text systems");
+    });
 }
 
 /// Gameplay, menus and the fly camera read raw keyboard, mouse and gamepad

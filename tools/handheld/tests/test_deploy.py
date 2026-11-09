@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import device_run
-from deploy import CANDIDATES, candidate_files
+from deploy import CANDIDATES, candidate, candidate_files
 from deploy_run import HashedReader, deploy, deploy_staged, stage_archive, unpack_payload, validate_files, reuse_release_receipt
 from common import sha256
 
@@ -50,6 +50,12 @@ def archive(entries):
 
 
 class TransferIntegrity(unittest.TestCase):
+    def test_deployment_requires_an_explicit_session_host_before_packaging(self):
+        with patch.dict('os.environ', {'RC_HANDHELD_HOST': ''}), patch('deploy.candidate_files') as files:
+            errors = candidate(Path('/unused'), {}, Path('/unused'), [])
+        self.assertIn('RC_HANDHELD_HOST', errors[0])
+        files.assert_not_called()
+
     def test_owned_candidate_archive_cannot_publish_partial_changed_or_foreign_staging(self):
         contents = b'synthetic candidate'
         files = {'rerac.aarch64': record(contents)}
@@ -95,6 +101,8 @@ class TransferIntegrity(unittest.TestCase):
 
     def test_each_candidate_kind_marks_only_its_exact_root_binary(self):
         for kind, binary in CANDIDATES.items():
+            if binary is None:
+                continue
             with tempfile.TemporaryDirectory() as temp, self.subTest(kind=kind):
                 root = Path(temp)
                 (root / binary).write_bytes(b"synthetic executable")
@@ -104,6 +112,23 @@ class TransferIntegrity(unittest.TestCase):
                 (root / "build-info.json").write_text(json.dumps({"kind": kind, "target": "aarch64-unknown-linux-gnu", "profile_id": "test", "files": files}))
                 payload = candidate_files(root, {"id": "test"})
                 self.assertEqual([name for name, row in payload.items() if row["executable"]], [binary])
+
+    def test_compressed_game_deploys_only_the_readonly_image_and_descriptor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            image = root / 'game.squashfs'
+            image.write_bytes(b'hsqs synthetic')
+            info = {'kind': 'handheld-engine-squashfs-candidate', 'target': 'aarch64-unknown-linux-gnu',
+                    'profile_id': 'test', 'files': {image.name: {'sha256': sha256(image), 'size': image.stat().st_size}},
+                    'image_entrypoint': 'rerac.aarch64', 'compression': 'gzip'}
+            (root / 'build-info.json').write_text(json.dumps(info))
+            payload = candidate_files(root, {'id': 'test'})
+            self.assertEqual(set(payload), {'build-info.json', 'game.squashfs'})
+            self.assertFalse(any(row['executable'] for row in payload.values()))
+            info['image_entrypoint'] = '../foreign'
+            (root / 'build-info.json').write_text(json.dumps(info))
+            with self.assertRaises(ValueError):
+                candidate_files(root, {'id': 'test'})
 
     def test_candidate_kind_cannot_relabel_a_different_executable(self):
         with tempfile.TemporaryDirectory() as temp:

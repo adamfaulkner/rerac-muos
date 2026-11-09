@@ -16,6 +16,34 @@ import muos_app
 
 
 class NativeAppQueue(unittest.TestCase):
+    def test_exit_json_waits_for_complete_write_without_masking_bad_reports(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'native-app-exit.json'
+            expected = {'exit_code': 0, 'error': None, 'forced': False}
+            path.write_text('{"exit_code":')
+            with patch.object(app.time, 'sleep', side_effect=lambda _: path.write_text(json.dumps(expected))) as sleep:
+                self.assertEqual(app.wait_for_complete_json(path, app.time.monotonic() + 5), expected)
+            sleep.assert_called_once()
+            path.write_text('')
+            fragments = iter(['{"exit_code":', json.dumps(expected)])
+            with patch.object(app.time, 'sleep', side_effect=lambda _: path.write_text(next(fragments))) as sleep:
+                self.assertEqual(app.wait_for_complete_json(path, app.time.monotonic() + 5), expected)
+            self.assertEqual(sleep.call_count, 2)
+            path.write_text('{')
+            with self.assertRaises(json.JSONDecodeError):
+                app.wait_for_complete_json(path, app.time.monotonic() + 5, partial_grace=0)
+            with patch.object(app.time, 'monotonic', side_effect=[0, 2.1]), \
+                    patch.object(app.time, 'sleep', side_effect=lambda _: path.unlink()):
+                with self.assertRaises(json.JSONDecodeError):
+                    app.wait_for_complete_json(path, 10)
+            path.write_text('{')
+            with patch.object(app.time, 'monotonic', side_effect=[0, 1]), patch.object(app.time, 'sleep'):
+                with self.assertRaises(json.JSONDecodeError):
+                    app.wait_for_complete_json(path, .5)
+            path.unlink()
+            with self.assertRaises(TimeoutError):
+                app.wait_for_complete_json(path, app.time.monotonic() - 1)
+
     def test_native_ownership_audit_preserves_game_failure_and_rejects_bad_handoffs(self):
         framework = {'pid': 10, 'start': '20', 'argv': ['/bin/sh', '/opt/muos/script/mux/frontend.sh']}
         reports = {
@@ -70,7 +98,7 @@ class NativeAppQueue(unittest.TestCase):
                         patch.object(app, 'queue', return_value={}), \
                         patch.object(app, 'acknowledge', return_value={}), \
                         patch.object(app, 'rollback'), patch.object(app.os, 'kill'), \
-                        patch.object(app.time, 'monotonic', side_effect=[0, 0, 16]):
+                        patch.object(app.time, 'monotonic', side_effect=[0, 0, 0, 16]):
                     status, error = app.graphics({'native_handoff': {}}, root, {'deadline': 1}, root / 'runtime', {'frontend': old}, {'json_file': record})
                 report = json.loads((root / 'native-handoff.json').read_text())
                 self.assertEqual(report['frontend_final_observation'], [waiting])

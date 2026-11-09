@@ -76,8 +76,9 @@ pub mod pv {
     pub const SOUND: usize = 0x1e;
 }
 
-fn path(w: &World, id: MobyId) -> Vec<[u32; 4]> {
-    usize::try_from(pi32(w, id, pv::PATH)).ok().and_then(|i| w.svc.splines.get(i)).cloned().unwrap_or_default()
+fn path<'a>(w: &'a World<'_>, id: MobyId) -> &'a [[u32; 4]] {
+    usize::try_from(pi32(w, id, pv::PATH)).ok()
+        .and_then(|i| w.svc.splines.get(i)).map(Vec::as_slice).unwrap_or(&[])
 }
 
 /// Level16 0x2e76b8 (module doc).
@@ -149,12 +150,16 @@ pub fn init_group(w: &mut World, id: MobyId) {
 
 /// State 1 (module doc).
 fn fly(w: &mut World, id: MobyId, sound_on: bool) {
-    let pts = path(w, id);
     let ahead = pi32(w, id, pv::AHEAD);
     let Some(ahead) = usize::try_from(ahead).ok().filter(|&a| w.table.mobys.get(a).is_some_and(|m| m.pvars.len() >= 0x20)) else { return };
     let last = pf(w, id, pv::LAST);
     let t0 = pf(w, id, pv::T);
-    let (pos, rot) = pose(&pts, false, t0, true);
+    let path_index = usize::try_from(pi32(w, id, pv::PATH)).unwrap_or(usize::MAX);
+    let (pos, rot) = {
+        let svc = &mut *w.svc;
+        let pts = svc.splines.get(path_index).map(Vec::as_slice).unwrap_or(&[]);
+        crate::path::pose_cached(pts, false, t0, true, path_index, &mut svc.kalebo_traffic_directions)
+    };
     let height = pf(w, id, pv::HEIGHT);
     {
         let m = w.mm(id);
@@ -196,7 +201,7 @@ fn fly(w: &mut World, id: MobyId, sound_on: bool) {
                 pf(w, ahead, pv::T) - d
             };
             if nt < 0.0 { nt += last; }
-            let (mut q, _) = pose(&pts, false, nt, false);
+            let (mut q, _) = pose(path(w, id), false, nt, false);
             q[2] += dz;
             q[3] = 2.0;
             let out = w.view.map(|v| v.culled(k::DRAW_DIST as f32, q)).unwrap_or(true);
@@ -231,7 +236,7 @@ fn exhaust(w: &mut World, id: MobyId, before: [f32; 4]) {
     let cam = w.camera_point();
     if dist3(pos, [cam[0], cam[1], cam[2], 0.0]) >= 75.0 { return; }
     let moved = dist3(pos, before);
-    let row0 = rc_formats::moby_light::rotation_rows([m.rotation[0], m.rotation[1], m.rotation[2]])[0].map(f32::from_bits);
+    let row0 = crate::moby_update::scheduler::rotation_rows_cached([m.rotation[0], m.rotation[1], m.rotation[2]])[0].map(f32::from_bits);
     let drift = row0.map(|x| x * (k::PUFF_DRIFT * moved));
     let l = (row0[0] * row0[0] + row0[1] * row0[1] + row0[2] * row0[2]).sqrt();
     let back = if l == 0.0 { [0.0; 4] } else { row0.map(|x| x * (-0.5 / l)) };
@@ -240,4 +245,61 @@ fn exhaust(w: &mut World, id: MobyId, before: [f32; 4]) {
     let vel = add(polar(k::PUFF_SPREAD * DT, a, b), drift);
     let life = w.ticks(0x23);
     crate::moby_update::creature::projectile::part22(w, &type22::Spawn { size: k::PUFF_SIZE * 210_000.0, pos: [at[0], at[1], at[2], pos[3]], vel, c1: k::PUFF_C1, c2: k::PUFF_C2, life });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moby_runtime::{Moby, MobyTable};
+    use crate::moby_update::{ClassTable, Services};
+    use crate::particles::BSphereView;
+    use crate::rng::Rng;
+
+    #[test]
+    fn offscreen_reposition_uses_current_path_and_preserves_rng_order() {
+        for (outside, sound_on) in [(true, false), (false, false), (true, true)] {
+            let mut vehicle = Moby { o_class: 1667, visible: 0, pvars: vec![0; 0x20], ..Default::default() };
+            p::set_i32(&mut vehicle.pvars, pv::PATH, 0);
+            p::set_i32(&mut vehicle.pvars, pv::AHEAD, 1);
+            p::set_ff(&mut vehicle.pvars, pv::LAST, 19.0);
+            p::set_ff(&mut vehicle.pvars, pv::T, 0.0);
+            p::set_ff(&mut vehicle.pvars, pv::SPEED, 0.1);
+            p::set_ff(&mut vehicle.pvars, pv::TARGET, 0.1);
+            let mut ahead = Moby { visible: 0, pvars: vec![0; 0x20], ..Default::default() };
+            p::set_ff(&mut ahead.pvars, pv::T, 10.0);
+            let mut table = MobyTable::new(vec![vehicle, ahead], 0);
+            let hero = crate::hero::Hero::new();
+            let classes = ClassTable::default();
+            let mut svc = Services::new();
+            // The first point is visible. The candidate jump between points 1
+            // and 2 is either well outside the view or directly in front.
+            let mut points = vec![[0.0f32, 0.0, 20.0, 0.0].map(f32::to_bits); 20];
+            if outside {
+                points[1] = [100.0f32, 0.0, 20.0, 0.0].map(f32::to_bits);
+                points[2] = points[1];
+            }
+            svc.splines.push(points);
+            let (initial_position, initial_rotation) = pose(&svc.splines[0], false, 0.0, true);
+            let view = BSphereView::from_camera([0.0; 3], [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5, 0.5);
+            let mut rng = Rng::new();
+            let mut expected_rng = rng;
+            let expected_height = if sound_on { 0.0 } else { expected_rng.randf(k::HEIGHT.0, k::HEIGHT.1) };
+            let expected_target = if outside && !sound_on {
+                expected_rng.randf(k::SPEED.0, k::SPEED.1) * DT
+            } else { 0.1 };
+            let mut w = World::new(&mut table, &hero, &mut rng, &classes, &mut svc, 1);
+            w.view = Some(&view);
+            fly(&mut w, 0, sound_on);
+            let m = w.m(0);
+            assert_eq!(m.position, initial_position);
+            assert_eq!(m.rotation, initial_rotation);
+            let expected_t = if outside && !sound_on { 0.1 + k::JUMP * DT } else { 0.1 };
+            assert_eq!(p::ff(&m.pvars, pv::T).to_bits(), expected_t.to_bits());
+            assert_eq!(p::ff(&m.pvars, pv::TARGET).to_bits(), expected_target.to_bits());
+            assert_eq!(p::ff(&m.pvars, pv::HEIGHT).to_bits(),
+                if outside && !sound_on { expected_height.to_bits() } else { 0.0f32.to_bits() });
+            assert_eq!(w.rng.state, expected_rng.state);
+        }
+    }
 }

@@ -159,10 +159,11 @@ pub fn level_rotations(level: u32) -> Vec<ShellRotation> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SkyMaterialKey {
     textured: bool,
+    batched: bool,
 }
 
 impl From<&SkyMaterial> for SkyMaterialKey {
-    fn from(m: &SkyMaterial) -> Self { SkyMaterialKey { textured: m.textured } }
+    fn from(m: &SkyMaterial) -> Self { SkyMaterialKey { textured: m.textured, batched: m.batched } }
 }
 
 /// One sky draw: a run of consecutive faces of one shell with one texture state.
@@ -174,6 +175,8 @@ pub struct SkyMaterial {
     #[sampler(1)]
     pub texture: Handle<Image>,
     pub textured: bool,
+    /// Faces from one shell share an atlas but retain their original order.
+    pub batched: bool,
     /// Position in the game's draw order.
     pub order: u32,
 }
@@ -202,6 +205,10 @@ impl Material for SkyMaterial {
         if textured {
             descriptor.vertex.shader_defs.push("SKY_TEXTURED".into());
             if let Some(f) = descriptor.fragment.as_mut() { f.shader_defs.push("SKY_TEXTURED".into()); }
+        }
+        if key.bind_group_data.batched {
+            descriptor.vertex.shader_defs.push("SKY_BATCHED".into());
+            if let Some(f) = descriptor.fragment.as_mut() { f.shader_defs.push("SKY_BATCHED".into()); }
         }
         Ok(())
     }
@@ -341,6 +348,7 @@ pub(crate) fn spawn_shells(
         RenderAssetUsages::RENDER_WORLD,
     ));
     let tex_images: Vec<Handle<Image>> = ls.textures.iter().map(|t| images.add(sky_image(t))).collect();
+    let atlas = if std::env::var("RC_SKY_BATCH").as_deref() == Ok("1") { sky_atlas(ls, images) } else { None };
     let (mut order, mut n_tris) = (0u32, 0usize);
     let mut star_order = None;
     let mut entities = Vec::new();
@@ -360,10 +368,20 @@ pub(crate) fn spawn_shells(
                 }
             }
         }
+        let batched = shell.textured() && atlas.is_some() && !runs.is_empty();
+        if batched {
+            // Merge in the original face order; alpha blending and shell/star
+            // order remain unchanged. UV1 carries the source texture rectangle.
+            let mut verts = Vec::new();
+            for (_, run) in runs { verts.extend(run); }
+            runs = vec![(0, verts)];
+        }
         for (tex, verts) in runs {
             n_tris += verts.len() / 3;
             let textured = shell.textured();
-            let image = if textured {
+            let image = if batched {
+                atlas.as_ref().unwrap().0.clone()
+            } else if textured {
                 match ls.textures.iter().position(|t| t.index == tex as usize) {
                     Some(i) => tex_images[i].clone(),
                     None => { warn!("sky shell {si}: texture {tex} not decoded; drawing white"); white.clone() }
@@ -374,13 +392,23 @@ pub(crate) fn spawn_shells(
             let uvs: Vec<[f32; 2]> = verts.iter().map(|v| v.st).collect();
             // Raw GS RGBA bytes; the shader applies the GS rules per shell kind.
             let colors: Vec<[f32; 4]> = verts.iter().map(|v| v.rgba.map(|c| c as f32)).collect();
-            let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+            if batched {
+                let (_, rects, fallback) = atlas.as_ref().unwrap();
+                // The original draw selects the first vertex's texture for
+                // each triangle, even if later vertex tags happen to differ.
+                let rectangles: Vec<[f32; 2]> = verts.chunks_exact(3).flat_map(|tri| {
+                    let rect = *rects.get(&(tri[0].texture as usize)).unwrap_or(fallback);
+                    [rect; 3]
+                }).collect();
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, rectangles);
+            }
             let mut e = commands.spawn((
                 Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(materials.add(SkyMaterial { texture: image, textured, order })),
+                MeshMaterial3d(materials.add(SkyMaterial { texture: image, textured, batched, order })),
                 layer.clone(),
                 NoFrustumCulling,
                 Name::new(format!("sky shell {si} tex {tex}")),
@@ -428,6 +456,65 @@ pub(crate) fn sky_image(t: &SkyTexture) -> Image {
         ..default()
     });
     img
+}
+
+/// Pack decoded sky textures with duplicated border texels. Each per-vertex
+/// rectangle uses exact 24-bit floats: 12 bits of offset and 12 of size-1.
+/// Fragment-local clamping and the borders keep filtering inside the source.
+fn sky_atlas(ls: &LevelSky, images: &mut Assets<Image>) -> Option<(Handle<Image>, std::collections::HashMap<usize, [f32; 2]>, [f32; 2])> {
+    // ES 3 guarantees at least 2048. Larger skies use the ordinary draws.
+    const LIMIT: u32 = 2048;
+    let mut total_width = 3u32; // White fallback, including its border.
+    for t in &ls.textures {
+        let tex = &t.texture;
+        if tex.width == 0 || tex.height == 0 || tex.width > LIMIT - 2 || tex.height > LIMIT - 2
+            || tex.rgba.len() != (tex.width as usize).checked_mul(tex.height as usize)?.checked_mul(4)? { return None; }
+        total_width = total_width.checked_add(tex.width + 2)?;
+    }
+    let width = total_width.min(LIMIT).next_power_of_two();
+    let (mut x, mut y, mut row_height) = (3u32, 0u32, 3u32);
+    let mut locations = Vec::with_capacity(ls.textures.len());
+    for t in &ls.textures {
+        let (w, h) = (t.texture.width + 2, t.texture.height + 2);
+        if x + w > width { y += row_height; x = 0; row_height = 0; }
+        if y + h > LIMIT { return None; }
+        locations.push((x, y));
+        x += w;
+        row_height = row_height.max(h);
+    }
+    let height = y + row_height;
+    let mut bytes = vec![0; width as usize * height as usize * 4];
+    for y in 0..3usize { for x in 0..3usize {
+        let dst = (y * width as usize + x) * 4;
+        bytes[dst..dst + 4].copy_from_slice(&[255, 255, 255, 128]);
+    } }
+    let packed = |offset: u32, size: u32| ((offset << 12) | (size - 1)) as f32;
+    let fallback = [packed(1, 1), packed(1, 1)];
+    let mut rects = std::collections::HashMap::new();
+    for (t, (x, y)) in ls.textures.iter().zip(locations) {
+        let tex = &t.texture;
+        for row in 0..tex.height as usize + 2 {
+            for col in 0..tex.width as usize + 2 {
+                let src_y = row.saturating_sub(1).min(tex.height as usize - 1);
+                let src_x = col.saturating_sub(1).min(tex.width as usize - 1);
+                let src = (src_y * tex.width as usize + src_x) * 4;
+                let dst = ((y as usize + row) * width as usize + x as usize + col) * 4;
+                bytes[dst..dst + 3].copy_from_slice(&tex.rgba[src..src + 3]);
+                let a = tex.rgba[src + 3];
+                bytes[dst + 3] = if a == 0xff { 0x80 } else { a / 2 };
+            }
+        }
+        rects.entry(t.index).or_insert([packed(x + 1, tex.width), packed(y + 1, tex.height)]);
+    }
+    let mut image = Image::new(Extent3d { width, height, depth_or_array_layers: 1 }, TextureDimension::D2,
+        bytes, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge, address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear, min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Nearest, ..default()
+    });
+    println!("sky batching: {} textures, {}x{} atlas; preserving shell and face order", rects.len(), width, height);
+    Some((images.add(image), rects, fallback))
 }
 
 /// The world pass continues the GS chain after the sky: no colour clear, depth loaded from the sky pass, and the

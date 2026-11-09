@@ -7,7 +7,7 @@ dependencies: it shells out to `cargo` and to `tools/package/package.sh`, so bui
 | Command | What it does |
 |---|---|
 | `cargo xtask help` | Lists the commands (also `cargo xtask` alone). |
-| `cargo xtask build-handheld [--vertex-data-textures]` | Explicit Cortex-A53 release graph; freeze a new candidate, matching shaders/symbols and ABI inventory. |
+| `cargo xtask build-handheld [--vertex-data-textures] [--pgo-profile PATH]` | Explicit Cortex-A53 release graph; freeze a new candidate, matching shaders/symbols and ABI inventory. The profile argument requires PGO use and fails early if unavailable or conflicting. |
 | `cargo xtask test-handheld <lane> [options]` | Handheld preflight, CPU/ABI, native render/compare, windowed GPU/software surface probes, device probes and verified SD2 deployment; see `tools/handheld/README.md`. |
 | `cargo xtask handheld-image --image PATH [--partition N]` | Inspect/hash a GPT image and optionally extract its ext rootfs inside the lab container. |
 | `cargo xtask handheld-index --root DIR --kind runtime-rootfs\|development-sysroot --origin SOURCE --version VERSION` | Fingerprint the unmodified runtime or separate SDK without following guest links. |

@@ -14,7 +14,444 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import presentation
 
 
+class RuntimeDeltaCompatibility(unittest.TestCase):
+    def test_default_planet_policy_enables_compact_quartu_lod1(self):
+        policy = presentation.PLANET_POLICY_DEFAULT
+        self.assertTrue(policy['lod1'] & (1 << 15))
+        self.assertTrue(policy['terrain_u16'] & (1 << 15))
+        self.assertEqual(policy['terrain_u16'] & ~policy['lod1'], 0)
+
+    def test_previous_client_reused_only_when_dense_palette_is_absent(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        pre_variable_auto = (current.replace(presentation.DENSE_PALETTE_VARIABLE_AUTO_FIELD, presentation.DENSE_PALETTE_VARIABLE_FIELD)
+                             .replace(presentation.DENSE_PALETTE_VARIABLE_AUTO_VALIDATION, b'', 1))
+        pre_variable = (pre_variable_auto.replace(presentation.DENSE_PALETTE_VARIABLE_FIELD, presentation.DENSE_PALETTE_AUTO_FIELD)
+                        .replace(presentation.DENSE_PALETTE_VARIABLE_VALIDATION, b'', 1)
+                        .replace(presentation.DENSE_PALETTE_VARIABLE_ENV, b'', 1))
+        pre_auto = (pre_variable.replace(presentation.DENSE_PALETTE_AUTO_FIELD, presentation.DENSE_PALETTE_FIELD)
+                    .replace(presentation.DENSE_PALETTE_AUTO_VALIDATION, b'', 1))
+        old = (pre_auto.replace(presentation.DENSE_PALETTE_FIELD, presentation.DENSE_PALETTE_PREVIOUS_FIELD)
+               .replace(presentation.DENSE_PALETTE_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            explicit_variable = pre_variable_auto.replace(presentation.DENSE_PALETTE_VARIABLE_ENV, presentation.DENSE_PALETTE_VARIABLE_EXPLICIT_ENV, 1)
+            client.write_bytes(explicit_variable)
+            self.assertTrue(presentation.compatible_game_client(client, {'dense_dynamic_palette': True, 'dense_dynamic_palette_variable': True}))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette': True, 'dense_dynamic_palette_variable': False}))
+            self.assertTrue(presentation.compatible_game_client(client, {'dense_dynamic_palette': True, 'dense_dynamic_palette_variable': False}, legacy_variable_off=True))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette_variable_auto': True, 'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette_variable_auto': True, 'tie_cap_planets': True}, legacy_variable_off=True))
+            client.write_bytes(pre_variable)
+            self.assertTrue(presentation.compatible_game_client(client, {'dense_dynamic_palette': True}))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette': True, 'dense_dynamic_palette_variable': True}))
+            client.write_bytes(old)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette': value}))
+            retired = (old.replace(presentation.RETIRED_DYNAMIC_FAR_BASE, presentation.RETIRED_DYNAMIC_FAR_FIELD)
+                       .replace(b"    if game.get('performance', {}).get('spatial_moby_palette') and game['level'] != 9:\n",
+                                presentation.RETIRED_DYNAMIC_FAR_VALIDATION + b"    if game.get('performance', {}).get('spatial_moby_palette') and game['level'] != 9:\n", 1)
+                       .replace(b"        if 'disable_gizmos' in performance:\n",
+                                presentation.RETIRED_DYNAMIC_FAR_ENV + b"        if 'disable_gizmos' in performance:\n", 1))
+            client.write_bytes(retired)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette': True}))
+            explicit = pre_auto.replace(presentation.DENSE_PALETTE_ENV, presentation.DENSE_PALETTE_EXPLICIT_ENV, 1)
+            client.write_bytes(explicit)
+            self.assertTrue(presentation.compatible_game_client(client, {'dense_dynamic_palette': True}))
+            self.assertTrue(presentation.compatible_game_client(client, {}))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette': False}))
+            self.assertFalse(presentation.compatible_game_client(client, {'dense_dynamic_palette_auto': True, 'tie_cap_planets': True}))
+            client.write_bytes(old + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_retired_dynamic_far_client_is_compatible_when_option_absent(self):
+        # Exercise the exact source transformation without requiring a local artifact.
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        old = (current.replace(presentation.RETIRED_DYNAMIC_FAR_BASE, presentation.RETIRED_DYNAMIC_FAR_FIELD)
+               .replace(b"    if game.get('performance', {}).get('spatial_moby_palette') and game['level'] != 9:\n",
+                        presentation.RETIRED_DYNAMIC_FAR_VALIDATION + b"    if game.get('performance', {}).get('spatial_moby_palette') and game['level'] != 9:\n", 1)
+               .replace(b"        if 'disable_gizmos' in performance:\n",
+                        presentation.RETIRED_DYNAMIC_FAR_ENV + b"        if 'disable_gizmos' in performance:\n", 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(old)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client, {'dynamic_far_ties': value}))
+            client.write_bytes(old + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_previous_spatial_palette_clients_require_equivalent_requests(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        explicit = current.replace(presentation.SPATIAL_PALETTE_ENV, presentation.SPATIAL_PALETTE_EXPLICIT_ENV, 1)
+        older = (current.replace(presentation.SPATIAL_PALETTE_FIELD, presentation.SPATIAL_PALETTE_PREVIOUS_FIELD)
+                 .replace(presentation.SPATIAL_PALETTE_VALIDATION, b'', 1)
+                 .replace(presentation.SPATIAL_PALETTE_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(explicit)
+            self.assertTrue(presentation.compatible_game_client(client, {'spatial_moby_palette': True, 'tie_cap_planets': True}))
+            self.assertTrue(presentation.compatible_game_client(client, {}))
+            self.assertFalse(presentation.compatible_game_client(client, {'spatial_moby_palette': False, 'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            client.write_bytes(older)
+            self.assertTrue(presentation.compatible_game_client(client, {}))
+            self.assertFalse(presentation.compatible_game_client(client, {'spatial_moby_palette': True}))
+            self.assertFalse(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+
+    def test_previous_client_is_compatible_only_without_planet_policy(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        for part in (presentation.PLANET_POLICY_VALIDATOR, presentation.PLANET_POLICY_PERFORMANCE,
+                     presentation.PLANET_POLICY_FIELD, presentation.PLANET_POLICY_ENV):
+            self.assertEqual(current.count(part), 1)
+        previous = (current.replace(presentation.PLANET_POLICY_VALIDATOR, b'', 1)
+                    .replace(presentation.PLANET_POLICY_PERFORMANCE, b'', 1)
+                    .replace(presentation.PLANET_POLICY_FIELD, presentation.PLANET_POLICY_PREVIOUS_FIELD, 1)
+                    .replace(presentation.PLANET_POLICY_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            candidate = Path(temp) / 'client.py'
+            candidate.write_bytes(previous)
+            self.assertTrue(presentation.compatible_game_client(candidate, {}))
+            self.assertTrue(presentation.compatible_game_client(candidate, {'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(candidate, {'planet_policy': presentation.PLANET_POLICY_DEFAULT}))
+            candidate.write_bytes(previous + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(candidate, {}))
+
+    def test_restricted_terrain_u16_clients_require_option_disabled(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        anchor = presentation.PACKED_TFRAG_VALIDATION
+        self.assertEqual(current.count(anchor), 1)
+        validations = (presentation.TERRAIN_U16_WIDE_LEVEL_VALIDATION,
+                       presentation.TERRAIN_U16_EXTENDED_LEVEL_VALIDATION,
+                       presentation.TERRAIN_U16_LEVEL_VALIDATION)
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            for validation in validations:
+                with self.subTest(validation=validation):
+                    previous = current.replace(anchor, validation + anchor, 1)
+                    client.write_bytes(previous)
+                    self.assertTrue(presentation.compatible_game_client(client, {'terrain_lod1': True}))
+                    self.assertTrue(presentation.compatible_game_client(client, {'terrain_u16': False}))
+                    self.assertFalse(presentation.compatible_game_client(client, {'terrain_u16': True}))
+                    client.write_bytes(previous + b'\n# unrelated change\n')
+                    self.assertFalse(presentation.compatible_game_client(client, {}))
+            client.write_bytes(current.replace(anchor, validations[0] + validations[1] + anchor, 1))
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_restricted_prop_u16_clients_require_option_disabled(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        anchor = presentation.PACKED_TFRAG_VALIDATION
+        self.assertEqual(current.count(anchor), 1)
+        validations = (presentation.VELDIN_U16_VALIDATION, presentation.KERWAN_U16_VALIDATION,
+                       presentation.GEMLIK_U16_VALIDATION, presentation.HOVEN_U16_VALIDATION,
+                       presentation.POKITARU_U16_VALIDATION, presentation.PRIOR_U16_VALIDATION)
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            for validation in validations:
+                with self.subTest(validation=validation):
+                    previous = current.replace(anchor, validation + anchor, 1)
+                    client.write_bytes(previous)
+                    self.assertTrue(presentation.compatible_game_client(client, {}))
+                    self.assertTrue(presentation.compatible_game_client(client, {'fixed_prop_u16_indices': False}))
+                    self.assertFalse(presentation.compatible_game_client(client, {'fixed_prop_u16_indices': True}))
+                    client.write_bytes(previous + b'\n# unrelated change\n')
+                    self.assertFalse(presentation.compatible_game_client(client, {}))
+            client.write_bytes(current.replace(anchor, validations[0] + validations[1] + anchor, 1))
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_pre_terrain_u16_client_requires_field_absent(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        previous = (current.replace(presentation.TERRAIN_U16_FIELDS, presentation.TERRAIN_U16_PREVIOUS_FIELDS)
+                    .replace(presentation.TERRAIN_U16_PERFORMANCE_VALIDATION, b'', 1)
+                    .replace(presentation.TERRAIN_U16_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(previous)
+            self.assertTrue(presentation.compatible_game_client(client, {'terrain_lod1': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client, {'terrain_u16': value}))
+            client.write_bytes(previous + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_actor_u16_runtime_is_compatible_only_when_option_is_absent(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        validation_anchor = presentation.PACKED_TFRAG_VALIDATION
+        env_anchor = b"        if performance.get('packed_tfrag') is True:\n"
+        self.assertEqual(current.count(presentation.ACTOR_U16_BASE_FIELDS), 2)
+        older = (current.replace(presentation.ACTOR_U16_BASE_FIELDS, presentation.ACTOR_U16_FIELD)
+                 .replace(validation_anchor, presentation.ACTOR_U16_VALIDATION + validation_anchor, 1)
+                 .replace(env_anchor, presentation.ACTOR_U16_ENV + env_anchor, 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(older)
+            self.assertTrue(presentation.compatible_game_client(client, {'prop_simplify': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client, {'actor_u16': value}))
+            client.write_bytes(older + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_diagnostics_delta_accepts_optional_simplifier_library(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate, reference, run = root / 'candidate', root / 'reference', root / 'run'
+            (candidate / 'runtime/compat').mkdir(parents=True)
+            (candidate / 'licenses').mkdir()
+            (reference / 'launch-runtime').mkdir(parents=True)
+            run.mkdir()
+            names = ['client.py', 'launch.py', 'squashfs.py']
+            for name in names:
+                (candidate / 'runtime' / name).write_text('pass\n')
+            (candidate / presentation.PROP_SIMPLIFY_LIBRARY).write_bytes(b'library')
+            (candidate / presentation.PROP_SIMPLIFY_LICENSE).write_bytes(
+                (presentation.REPO / 'vendor/meshoptimizer/LICENSE.md').read_bytes())
+            (candidate / 'build-info.json').write_text('{}')
+            (reference / 'launch-runtime' / 'build-info.json').write_text('{}')
+            old_files = {'runtime/' + name: {} for name in names}
+            new_files = {**old_files, presentation.PROP_SIMPLIFY_LIBRARY: {}, presentation.PROP_SIMPLIFY_LICENSE: {}}
+            old = {'files': old_files, 'capabilities': []}
+            new = {'files': new_files, 'capabilities': [presentation.PERFORMANCE_DIAGNOSTICS_CAPABILITY,
+                   presentation.REUSE_RELEASE_PROVENANCE_CAPABILITY, presentation.PGO_TRAINING_CAPABILITY,
+                   presentation.PROP_SIMPLIFY_CAPABILITY]}
+            with patch.object(presentation, 'validate', side_effect=[(candidate, new), (reference / 'launch-runtime', old)]), \
+                    patch.object(presentation, 'sha256', return_value='a' * 64):
+                self.assertEqual(presentation.verify_client_diagnostics_delta(run, {}, candidate, reference), [])
+
+    def test_reviewed_previous_client_only_accepts_equivalent_requests(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        branch = presentation.GRID_PRESET_OFF_BRANCH
+        self.assertEqual(current.count(branch), 1)
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(current.replace(branch, b'', 1))
+            self.assertFalse(presentation.compatible_game_client(client))
+            for performance in ({}, {'tie_cap_planets': True},
+                                {'tie_cap_planets': False, 'grid_height_uniform': False},
+                                {'tie_cap_planets': True, 'grid_height_uniform': True}):
+                self.assertTrue(presentation.compatible_game_client(client, performance))
+            self.assertFalse(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'grid_height_uniform': False}))
+            prior = current.replace(branch, b'', 1).replace(presentation.WORLD_INDEX_PRESET_OFF_BRANCH, b'', 1)
+            client.write_bytes(prior)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'grid_height_uniform': False}))
+            self.assertFalse(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'world_index_relevant_keys': False}))
+            prior = current.replace(presentation.FIXED_PROP_U16_PRESET_OFF_BRANCH, b'', 1)
+            client.write_bytes(prior)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'fixed_prop_u16_indices': False}))
+            prior = current.replace(presentation.TERRAIN_PRESET_OFF_BRANCH, b'', 1)
+            client.write_bytes(prior)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'terrain_lod1': False}))
+            prior = current.replace(presentation.FRESH_INDEX_PRESET_OFF_BRANCH, b'', 1)
+            client.write_bytes(prior)
+            self.assertTrue(presentation.compatible_game_client(client, {'tie_cap_planets': True}))
+            self.assertFalse(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'fresh_world_indices': False}))
+            client.write_bytes(current.replace(branch, b'', 1) + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+            client.write_bytes(current)
+            self.assertTrue(presentation.compatible_game_client(client,
+                {'tie_cap_planets': True, 'grid_height_uniform': False}))
+
+    def test_previous_client_requires_simplifier_to_be_disabled(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        pre_nebula = current.replace(presentation.NEBULA_SIMPLIFIER_VALIDATION, presentation.GASPAR_SIMPLIFIER_VALIDATION, 1)
+        previous = pre_nebula.replace(presentation.GASPAR_SIMPLIFIER_VALIDATION, presentation.PRIOR_SIMPLIFIER_VALIDATION, 1)
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(pre_nebula)
+            self.assertTrue(presentation.compatible_game_client(client, {'prop_simplify': True}, level=15))
+            self.assertFalse(presentation.compatible_game_client(client, {'prop_simplify': True}, level=6))
+            client.write_bytes(previous)
+            self.assertTrue(presentation.compatible_game_client(client, {}))
+            self.assertFalse(presentation.compatible_game_client(client, {'prop_simplify': True}))
+            client.write_bytes(previous + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_previous_client_requires_packed_terrain_field_to_be_absent(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        previous = (current.replace(presentation.PACKED_TFRAG_FIELD, presentation.PACKED_TFRAG_PREVIOUS_FIELDS)
+                    .replace(presentation.PACKED_TFRAG_VALIDATION, b'', 1)
+                    .replace(presentation.PACKED_TFRAG_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(previous)
+            self.assertTrue(presentation.compatible_game_client(client, {'fresh_world_indices': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client, {'packed_tfrag': value}))
+            client.write_bytes(previous + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_previous_client_requires_shared_slab_field_to_be_absent(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        previous = (current.replace(presentation.SHARED_SLAB_FIELD, presentation.SHARED_SLAB_PREVIOUS_FIELDS)
+                    .replace(presentation.SHARED_SLAB_VALIDATION, b'', 1)
+                    .replace(presentation.SHARED_SLAB_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(previous)
+            self.assertTrue(presentation.compatible_game_client(client, {'fresh_world_indices': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client, {'mesh_slab_shared': value}))
+            client.write_bytes(previous + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_previous_client_requires_split_groups_field_to_be_absent(self):
+        current = (presentation.REPO / 'crates/rc-engine/handheld/client.py').read_bytes()
+        self.assertEqual(current.count(presentation.SPLIT_GROUPS_FIELD), 2)
+        self.assertEqual(current.count(presentation.SPLIT_GROUPS_VALIDATION), 1)
+        self.assertEqual(current.count(presentation.SPLIT_GROUPS_ENV), 1)
+        previous = (current.replace(presentation.SPLIT_GROUPS_FIELD, presentation.SPLIT_GROUPS_PREVIOUS_FIELDS)
+                    .replace(presentation.SPLIT_GROUPS_VALIDATION, b'', 1)
+                    .replace(presentation.SPLIT_GROUPS_ENV, b'', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / 'client.py'
+            client.write_bytes(previous)
+            self.assertTrue(presentation.compatible_game_client(client, {}))
+            self.assertTrue(presentation.compatible_game_client(client, {'prop_simplify': True}))
+            for value in (True, False):
+                self.assertFalse(presentation.compatible_game_client(client,
+                    {'prop_simplify': True, 'prop_simplify_split_groups': value}))
+            client.write_bytes(previous + b'\n# unrelated change\n')
+            self.assertFalse(presentation.compatible_game_client(client, {}))
+
+    def test_reviewed_predecessor_passes_both_delta_checks_only_for_equivalent_request(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate, reference = root / 'candidate', root / 'reference'
+            (candidate / 'runtime').mkdir(parents=True)
+            (reference / 'launch-runtime').mkdir(parents=True)
+            names = ['client.py', 'launch.py', 'squashfs.py']
+            for name in names:
+                source = (presentation.REPO / 'crates/rc-engine/handheld' / name).read_bytes()
+                if name == 'client.py':
+                    source = source.replace(presentation.GRID_PRESET_OFF_BRANCH, b'', 1)
+                    source = source.replace(presentation.WORLD_INDEX_PRESET_OFF_BRANCH, b'', 1)
+                (candidate / 'runtime' / name).write_bytes(source)
+            (candidate / 'build-info.json').write_text('{}')
+            (reference / 'launch-runtime' / 'build-info.json').write_text('{}')
+            files = {'runtime/' + name: {} for name in names}
+            old = {'files': files, 'capabilities': []}
+            new = {'files': files, 'capabilities': [presentation.PERFORMANCE_DIAGNOSTICS_CAPABILITY,
+                   presentation.REUSE_RELEASE_PROVENANCE_CAPABILITY, presentation.PGO_TRAINING_CAPABILITY]}
+            for label, performance, expect_error in [
+                ('numeric', {'tie_cap_120': True}, False),
+                ('incompatible', {'tie_cap_planets': True, 'grid_height_uniform': False}, True),
+                ('cache-off', {'tie_cap_planets': True, 'world_index_relevant_keys': False}, True),
+            ]:
+                run = root / label
+                run.mkdir()
+                with patch.object(presentation, 'validate', side_effect=[(candidate, new), (reference / 'launch-runtime', old)]):
+                    errors = presentation.verify_client_diagnostics_delta(run, {}, candidate, reference, performance=performance)
+                self.assertEqual(bool(errors), expect_error)
+
+    def test_diagnostics_delta_supports_runtimes_with_and_without_compressed_game(self):
+        for compressed in (False, True):
+            with tempfile.TemporaryDirectory() as temp, self.subTest(compressed=compressed):
+                root = Path(temp)
+                candidate, reference, run = root / 'candidate', root / 'reference', root / 'run'
+                (candidate / 'runtime').mkdir(parents=True)
+                (reference / 'launch-runtime').mkdir(parents=True)
+                run.mkdir()
+                names = ['client.py', 'launch.py', 'squashfs.py']
+                if compressed:
+                    names.append('game_image.py')
+                for name in names:
+                    (candidate / 'runtime' / name).write_text('pass\n')
+                (candidate / 'build-info.json').write_text('{}')
+                (reference / 'launch-runtime' / 'build-info.json').write_text('{}')
+                old_files = {'runtime/' + name: {} for name in names if name != 'game_image.py'}
+                new_files = {'runtime/' + name: {} for name in names}
+                caps = [presentation.PERFORMANCE_DIAGNOSTICS_CAPABILITY,
+                        presentation.REUSE_RELEASE_PROVENANCE_CAPABILITY, presentation.PGO_TRAINING_CAPABILITY]
+                if compressed:
+                    caps.append(presentation.COMPRESSED_GAME_CAPABILITY)
+                old = {'files': old_files, 'capabilities': []}
+                new = {'files': new_files, 'capabilities': caps}
+                with patch.object(presentation, 'validate', side_effect=[(candidate, new), (reference / 'launch-runtime', old)]), \
+                        patch.object(presentation, 'sha256', return_value='a' * 64):
+                    self.assertEqual(presentation.verify_client_diagnostics_delta(run, {}, candidate, reference), [])
+
+
 class ControllerInputs(unittest.TestCase):
+    def test_fixed_tie_diagnostic_never_mounts_without_owned_scope(self):
+        self.assertIsNone(launch.mount_fixed_tie_diagnostic({'game': None}, '/unused', {}))
+        request = {'game': {'performance': {'suppress_tie_raster': True}}, 'executable': '/foreign/rerac.aarch64'}
+        with patch.object(launch.namespaces, 'require_worker', side_effect=RuntimeError('foreign scope')), \
+                patch.object(launch.namespaces, 'Linux') as linux, self.assertRaises(RuntimeError):
+            launch.mount_fixed_tie_diagnostic(request, '/unused', {})
+        linux.assert_not_called()
+        with patch.object(launch.namespaces, 'require_worker'), self.assertRaises(ValueError):
+            launch.mount_fixed_tie_diagnostic(request, '/unused', {})
+
+    def test_fixed_tie_diagnostic_uses_private_copy_and_preserves_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'ipc').mkdir()
+            shader = root / 'release/assets/shaders/tie.wgsl'
+            shader.parent.mkdir(parents=True)
+            original = (presentation.REPO / 'crates/rc-engine/assets/shaders/tie.wgsl').read_bytes()
+            shader.write_bytes(original)
+            request = {'game': {'performance': {'suppress_tie_raster': True}},
+                       'executable': str(root / 'release/rerac.aarch64')}
+            flags = type('Flags', (), {'f_flag': launch.os.ST_RDONLY})()
+            with patch.object(launch.namespaces, 'require_worker'), patch.object(launch.re, 'fullmatch', return_value=True), \
+                    patch.object(launch.os, 'statvfs', return_value=flags), patch.object(launch.namespaces, 'Linux') as linux:
+                receipt = launch.mount_fixed_tie_diagnostic(request, root, {})
+            staged = root / 'ipc/fixed-tie-diagnostic.wgsl'
+            self.assertEqual(shader.read_bytes(), original)
+            self.assertEqual(staged.read_bytes(), launch.client.suppress_fixed_tie_raster(original))
+            self.assertEqual(receipt['original_sha256'], hashlib.sha256(original).hexdigest())
+            self.assertEqual(receipt['override_sha256'], hashlib.sha256(staged.read_bytes()).hexdigest())
+            self.assertEqual(receipt['storage'], 'private-ipc-tmpfs')
+            self.assertEqual(linux.return_value.mount.call_count, 2)
+
+    def test_pgo_training_requires_typed_request_and_its_owned_directory(self):
+        performance = {'seconds': 10, 'height': 192, 'aa': 'off', 'shadows': False, 'threads': 1, 'pgo_training': True}
+        self.assertEqual(launch.client.validate_performance(performance), performance)
+        with self.assertRaises(ValueError):
+            launch.client.validate_performance({**performance, 'pgo_training': 'yes'})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            request = self.request(root)
+            request['pgo_directory'] = '/run/unrelated'
+            with self.assertRaises(ValueError):
+                launch.validate(request)
+            request.update(game={'performance': {'pgo_training': True}}, graphics=True,
+                           shell='desktop', memory_limit_bytes=600 * 1024**2,
+                           egl=request['module'], sdl=request['module'])
+            with patch.object(launch.client, 'validate_game'), patch.object(launch.client, 'validate_performance', return_value={'seconds': 10}), self.assertRaises(ValueError):
+                launch.validate(request)
+
+    def test_recorded_game_inputs_reuse_digests_without_reading_large_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            request = self.request(root)
+            request.update(game={}, graphics=True, shell='desktop', memory_limit_bytes=600 * 1024**2,
+                           egl=request['module'], sdl=request['module'], reuse_recorded_inputs=True)
+            original = launch.digest
+            seen = []
+            def small_digest(path):
+                seen.append(path.name)
+                if path.name in ('image', 'executable'):
+                    self.fail('Reused large input was hashed')
+                return original(path)
+            with patch.object(launch.client, 'validate_game'), patch.object(launch, 'digest', side_effect=small_digest):
+                self.assertEqual(launch.validate(request), root)
+            self.assertEqual(seen, ['seatd', 'module'])
+            request['image_sha256'] = ''
+            with patch.object(launch.client, 'validate_game'), self.assertRaises(ValueError):
+                launch.validate(request)
+            request['game'] = None
+            with self.assertRaises(ValueError):
+                launch.validate(request)
+
     def test_only_known_performance_deadline_bookkeeping_can_be_revalidated(self):
         verdict={'passed':False,'errors':['Actual bounded game-startup request was not exercised','mount-net: Actual bounded game-startup request was not exercised']}
         caps=[presentation.PERFORMANCE_CAPABILITY]
@@ -103,6 +540,21 @@ class ControllerInputs(unittest.TestCase):
 
 
 class ControllerEvidence(unittest.TestCase):
+    def test_compressed_game_requires_its_own_completed_loop_cleanup(self):
+        request = {'game_image': '/mnt/sdcard/rerac/lab/releases/sha256-abc/game.squashfs',
+                   'game_image_sha256': 'a' * 64}
+        controller = {'game_image_clean': True}
+        image = {'passed': True, 'error': None,
+                 'lease': {'image': request['game_image'], 'sha256': 'a' * 64,
+                           'device_id': 7, 'inode': 9, 'flags': 5},
+                 'loop_cleanup': {'released': True, 'owned_when_closing': True, 'error': None,
+                                  'owned_image_device': 7, 'owned_image_inode': 9, 'observed_flags': 5}}
+        self.assertEqual(presentation.check_compressed_game_evidence(request, controller, image), [])
+        self.assertTrue(presentation.check_compressed_game_evidence(request, {}, image))
+        self.assertTrue(presentation.check_compressed_game_evidence(request, controller, {}))
+        image['loop_cleanup']['owned_image_inode'] = 10
+        self.assertTrue(presentation.check_compressed_game_evidence(request, controller, image))
+
     def test_game_capability_cannot_pass_without_real_game_data_cases(self):
         self.assertTrue(presentation.check_controller_report(self.valid(), require_game=True))
 

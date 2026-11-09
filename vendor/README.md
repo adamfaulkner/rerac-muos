@@ -1,5 +1,11 @@
 # Focused renderer dependency patches
 
+`meshoptimizer/` contains the unmodified `meshoptimizer.h`, `simplifier.cpp`
+and `allocator.cpp` from meshoptimizer v1.3, upstream commit
+`9e1f07b159d3cb777f1c67ed31fc11fd117986f4`. Its MIT license is retained in
+`meshoptimizer/LICENSE.md`. The optional handheld prop simplification screen
+loads a runtime library built from this subset only when explicitly requested.
+
 These are the exact published **Naga 29.0.4** and **wgpu-hal 29.0.4** crate
 sources selected by the project's lockfile, with the small changes listed below.
 Both originate from gfx-rs/wgpu commit
@@ -101,7 +107,8 @@ buffer-upload/clear aggregate; do not add them to that aggregate's duration.
 draws, grouped by program label and vertex stride. It calls `glFinish` around
 draws, reporting issue and completion-wait wall time. This changes tiler and
 pipeline scheduling and is not a hardware GPU timestamp measurement. ReRAC
-requests it only after writing its immutable normal-clock performance report;
+requests it only with explicit `RC_DRAW_FINISH_PROFILE=1`, after writing its
+immutable normal-clock performance report;
 post-report present windows are excluded from the speed verdict. The native
 integer-texture GPU probe exercises this diagnostic while checking exact data.
 

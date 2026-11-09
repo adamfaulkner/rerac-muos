@@ -271,6 +271,9 @@ impl TimeBase {
 
     /// 0x220e30: `cvt.w.s(0.25 + 0.25 + (f32)n · timer_scale)` (`adda.s` then `madd.s`).
     pub fn ticks(&self, n: i32) -> i32 {
+        // For ordinary nonnegative NTSC timers, n and n + 0.5 are exactly
+        // representable throughout this range and truncation returns n.
+        if self.timer_scale == 0x3f80_0000 && (n as u32) <= 65_535 { return n; }
         let acc = ps2v::add(0x3e80_0000, 0x3e80_0000);
         ps2v::ftoi0(ps2v::add(acc, ps2v::mul(ps2v::itof0(n), self.timer_scale)))
     }
@@ -385,6 +388,10 @@ pub struct Particles {
     pub hero_body: [f32; 3],
     /// 0x167258: the camera yaw as the previous tick's camera update left it (type 34's wobble), set by the hook.
     pub cam_yaw: f32,
+    /// Exact camera-side sine/cosine reused by bubbles while the yaw is unchanged.
+    bubble_side: Option<(u32, u32, u32)>,
+    /// Type-11 PS2 curve coefficients, keyed by each pool slot's raw inputs.
+    type11_curves: Box<[type11::CurveCache]>,
     /// 0x15f5cc: the tick counter as the tick's updates see it (types 2 and 15 act on odd ticks), set by the hook.
     pub counter: u64,
     /// Moby positions for the records attached to a moby (type 62 kind 2 keeps the moby pointer at +0x24 and
@@ -528,7 +535,7 @@ impl Particles {
         table[78] = Some(type78::update as UpdateFn);
         table[79] = Some(type79::update79 as UpdateFn);
         table[80] = Some(type79::update80 as UpdateFn);
-        Particles { pool: PartPool::new(), time: TimeBase::NTSC, table, defs, owners, stats: PartStats::default(), frame_load: [0; 2], camera: [0; 3], coll: None, hero: [0.0; 3], hero_body: [0.0; 3], cam_yaw: 0.0, counter: 0, anchors: Default::default(), anchor_scales: Default::default(), joint_anchors: Default::default(), water_z: 0.0, level: 0, gold: 0, links: Default::default(), hero_plat: [0.0; 3], moby_frames: Default::default(), joint_frames: Default::default(), pvar_points: Default::default(), pvar_heads: Default::default(), descs74: Vec::new(), gravity: [0.0, 0.0, -1.0], grid: None, weather: Weather::default(), hits: Vec::new(), lines: Vec::new() }
+        Particles { pool: PartPool::new(), time: TimeBase::NTSC, table, defs, owners, stats: PartStats::default(), frame_load: [0; 2], camera: [0; 3], coll: None, hero: [0.0; 3], hero_body: [0.0; 3], cam_yaw: 0.0, bubble_side: None, type11_curves: vec![type11::CurveCache::default(); POOL_RECORDS].into_boxed_slice(), counter: 0, anchors: Default::default(), anchor_scales: Default::default(), joint_anchors: Default::default(), water_z: 0.0, level: 0, gold: 0, links: Default::default(), hero_plat: [0.0; 3], moby_frames: Default::default(), joint_frames: Default::default(), pvar_points: Default::default(), pvar_heads: Default::default(), descs74: Vec::new(), gravity: [0.0, 0.0, -1.0], grid: None, weather: Weather::default(), hits: Vec::new(), lines: Vec::new() }
     }
 
     pub fn create_part(&mut self, ty: u8) -> Option<usize> {
@@ -541,6 +548,7 @@ impl Particles {
         self.pool.kill_part(i);
         self.stats.killed += 1;
     }
+
 
     /// `*def[n]` (0 when the level has no defs).
     pub fn def_first(&self, n: u8) -> u8 { self.defs.as_ref().and_then(|d| d.first_frame(n as usize)).unwrap_or(0) }
@@ -665,6 +673,28 @@ impl BSphereView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ntsc_timer_shortcuts_match_original_ps2_arithmetic() {
+        let original = |n, scale| {
+            let acc = ps2v::add(0x3e80_0000, 0x3e80_0000);
+            ps2v::ftoi0(ps2v::add(acc, ps2v::mul(ps2v::itof0(n), scale)))
+        };
+        for n in 0..=65_535 {
+            let expected = original(n, 0x3f80_0000);
+            assert_eq!(TimeBase::NTSC.ticks(n), expected, "particle timer {n}");
+            assert_eq!(crate::moby_update::services::Timing::NTSC.ticks(n), expected, "moby timer {n}");
+        }
+        for scale in [0, 0x3f55_5555, 0x3f80_0000, 0xbf80_0000, 0x7f80_0000] {
+            // `itof0` explicitly rejects integers that cannot be represented
+            // exactly as f32, so compare only inputs accepted by the original.
+            for n in [-65_536, -1, 0, 1, 65_535, 65_536, 16_777_215] {
+                let expected = original(n, scale);
+                assert_eq!(TimeBase { timer_scale: scale, ..TimeBase::NTSC }.ticks(n), expected);
+                assert_eq!(crate::moby_update::services::Timing { timer_scale: ps2v::Pf(scale) }.ticks(n), expected);
+            }
+        }
+    }
 
     #[test]
     fn allocator_takes_lowest_free_and_tracks_hw() {

@@ -30,8 +30,9 @@
 //!   after it (render phase). **One `rand` stream** (`Game::rng`): load pass → per tick the mobys in run order
 //!   (incl. the 751 drops, the class-27 spawns and the class sounds' pitch bends) → hero → particles → camera →
 //!   sound → counter → sky stars. Ticks per
-//!   rendered frame follow the main loop's rule (`rc_game::tick::ticks_for_frame`: at most 2, the second only
-//!   when the frame took longer than one field); in frame-exact mode exactly 1 per update.
+//!   rendered frame normally follow the main loop's rule (`rc_game::tick::ticks_for_frame`: at most 2, the second only
+//!   when the frame took longer than one field); an optional bounded third tick is experimental, and frame-exact
+//!   mode always uses exactly 1 per update.
 //! * **Moby rendering after each tick.** Static instances of a ported class: position, rows, scale, light
 //!   block (for the new rows / ambient) and hide (deleted or mode & 0x81) go to their `MobyInst` record and
 //!   MobyProc inputs (`MobyOcclusion::drive`), the anim state and snapshot to their `MobyAnim` instance
@@ -288,6 +289,9 @@ impl Plugin for GameplayPlugin {
                     caster_order.before(moby_render::update_moby_occlusion),
                 ),
             );
+        if std::env::var("RC_SEED_UMBRIS_BOLT_PARTS").as_deref() == Ok("1") {
+            app.add_systems(PostUpdate, report_umbris_bolt_reuse.after(upload));
+        }
     }
 }
 
@@ -512,7 +516,7 @@ impl HitSink for CellHits<'_, '_, '_> {
         let mut p = self.parts.map(|c| c.borrow_mut());
         let inv = self.items.map(|i| i.clone().with_hero(hero));
         let mut a = self.audio.map(|(c, l, h)| (c.borrow_mut(), l, h));
-        let mut sink = a.as_mut().and_then(|(r, l, h)| r.as_deref_mut().map(|o| ClassSoundSink { audio: o.system(), listener: *l, hero: Some(*h) }));
+        let mut sink = a.as_mut().and_then(|(r, l, h)| r.as_deref_mut().map(|o| ClassSoundSink { audio: o.frontend_system(), listener: *l, hero: Some(*h) }));
         let mut w = rc_game::moby_update::services::World::new(table, hero, rng, self.classes, &mut s, counter);
         w.coll = Some(self.coll);
         w.particles = p.as_deref_mut().and_then(|p| p.as_deref_mut()).map(|p| &mut p.sys);
@@ -1055,6 +1059,81 @@ fn same_transform_bits(a: &Transform, b: &Transform) -> bool {
 mod static_render_change_tests {
     use super::*;
 
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn rigid_dynamic_low_lod_skips_pose_only_without_metal() {
+        assert!(!dynamic_pose_needed(true, true, false));
+        assert!(dynamic_pose_needed(true, true, true));
+        assert!(dynamic_pose_needed(true, false, false));
+        assert!(dynamic_pose_needed(false, true, false));
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn dense_dynamic_palette_policy_is_scoped_per_level_and_override() {
+        for level in 0..19 {
+            assert_eq!(dense_dynamic_palette_policy(None, level, true), matches!(level, 5 | 7 | 8 | 9 | 15));
+            assert_eq!(dense_dynamic_palette_policy(Some("auto"), level, true), matches!(level, 5 | 7 | 8 | 9 | 15));
+            assert!(!dense_dynamic_palette_policy(None, level, false));
+            assert!(!dense_dynamic_palette_policy(Some("0"), level, true));
+            assert!(dense_dynamic_palette_policy(Some("1"), level, false));
+            assert!(!dense_dynamic_palette_policy(Some("unexpected"), level, true));
+        }
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn dense_dynamic_variable_policy_is_scoped_per_level_and_override() {
+        for level in 0..19 {
+            assert_eq!(dense_dynamic_variable_policy(None, level, true), matches!(level, 7 | 8 | 9));
+            assert_eq!(dense_dynamic_variable_policy(Some("auto"), level, true), matches!(level, 7 | 8 | 9));
+            assert!(!dense_dynamic_variable_policy(None, level, false));
+            assert!(!dense_dynamic_variable_policy(Some("0"), level, true));
+            assert!(dense_dynamic_variable_policy(Some("1"), level, false));
+            assert!(!dense_dynamic_variable_policy(Some("unexpected"), level, true));
+        }
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn dense_dynamic_palette_preserves_complete_slot_blocks_on_remap() {
+        let source: Vec<u8> = (0..48).collect();
+        let mut dense = vec![0u8; source.len()];
+        let mut dirty = Vec::new();
+        assert!(pack_dynamic_palette(&source, &mut dense, &[(2, 12), (0, 12)], 12, &mut dirty));
+        assert_eq!(&dense[..12], &source[24..36]);
+        assert_eq!(&dense[12..24], &source[..12]);
+        assert_eq!(dirty, vec![0..12, 12..24]);
+        dirty.clear();
+        assert!(!pack_dynamic_palette(&source, &mut dense, &[(2, 12), (0, 12)], 12, &mut dirty));
+        assert!(dirty.is_empty());
+        let tail = dense[12..24].to_vec();
+        assert!(pack_dynamic_palette(&source, &mut dense, &[(3, 12)], 12, &mut dirty));
+        assert_eq!(&dense[..12], &source[36..48]);
+        assert_eq!(&dense[12..24], tail, "unused suffix is retained");
+        dirty.clear();
+        assert!(pack_dynamic_palette(&source, &mut dense, &[(0, 12), (2, 12), (3, 12)], 12, &mut dirty));
+        assert_eq!(&dense[..36], [&source[..12], &source[24..36], &source[36..48]].concat());
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn dense_dynamic_palette_variable_blocks_preserve_authoritative_prefixes() {
+        let source: Vec<u8> = (0..48).collect();
+        let mut dense = vec![0; source.len()];
+        let mut dirty = Vec::new();
+        assert!(pack_dynamic_palette(&source, &mut dense, &[(2, 4), (0, 8), (3, 12)], 12, &mut dirty));
+        assert_eq!(&dense[..24], [&source[24..28], &source[..8], &source[36..48]].concat());
+        dirty.clear();
+        assert!(!pack_dynamic_palette(&source, &mut dense, &[(2, 4), (0, 8), (3, 12)], 12, &mut dirty));
+        // A class change expands one slot and shifts all following bases; the
+        // original slot's previously unused tail is still authoritative.
+        assert!(pack_dynamic_palette(&source, &mut dense, &[(2, 12), (0, 4)], 12, &mut dirty));
+        assert_eq!(&dense[..16], [&source[24..36], &source[..4]].concat());
+        assert_eq!(dynamic_palette_prefix(4, 7, 5, 12), Some(8));
+        assert_eq!(dynamic_palette_prefix(15, 7, 5, 12), None);
+    }
+
     #[test]
     fn publication_updates_only_affected_inputs_and_reinitializes_class_swaps() {
         let base = StaticRenderKey { placement: ([0; 16], 0, 0, 128), ambient: [0; 3],
@@ -1262,6 +1341,23 @@ pub struct DynMobys {
     shown: Vec<Option<usize>>,
     records: Vec<u8>,
     palette: Vec<u8>,
+    /// Slot-owned palette remains authoritative; this optional mirror packs
+    /// complete visible slot blocks for the GPU.
+    #[cfg(feature = "vertex-data-textures")]
+    dense_palette: Option<Vec<u8>>,
+    #[cfg(feature = "vertex-data-textures")]
+    dense_sources: Vec<(usize, usize)>,
+    /// Optional class-specific shader-readable palette lengths, in matrices.
+    #[cfg(feature = "vertex-data-textures")]
+    dense_class_slots: Option<Vec<Option<u32>>>,
+    #[cfg(feature = "vertex-data-textures")]
+    palette_dirty: Vec<std::ops::Range<usize>>,
+    #[cfg(feature = "vertex-data-textures")]
+    palette_snapshot: Option<std::sync::Weak<crate::vertex_data::UploadSnapshot>>,
+    #[cfg(feature = "vertex-data-textures")]
+    diagnostic_frames: u32,
+    #[cfg(feature = "vertex-data-textures")]
+    low_lod_eligible: Vec<bool>,
     /// +0x31 per slot (the stand-in MobyProc's result of the last upload).
     visible: Vec<u8>,
     /// Live / drawn this frame (for the trace).
@@ -1277,7 +1373,50 @@ impl DynMobys {
             .map(|(c, a)| (a.joint_count as u32).max(ExtraMobys::max_skinned_joint(c) as u32 + 1)).max().unwrap_or(1).max(1);
         let records = vec![0; slots.max(1) * moby_render::EXTRA_RECORD_SIZE];
         let palette = crate::moby_anim::identity_palette(slots.max(1) as u32 * pal_slots);
+        #[cfg(feature = "vertex-data-textures")]
+        let dense_palette = {
+            let option = std::env::var("RC_DENSE_DYNAMIC_PALETTE_SCREEN").ok();
+            let preset = std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance");
+            let enabled = dense_dynamic_palette_policy(option.as_deref(), lv.particles.level, preset);
+            if preset && matches!(option.as_deref(), None | Some("auto")) {
+                println!("dense dynamic palette automatic policy: level {:02} {}", lv.particles.level, if enabled { "on" } else { "off" });
+            }
+            enabled.then(|| palette.clone())
+        };
+        #[cfg(feature = "vertex-data-textures")]
+        if dense_palette.is_some() { println!("dense dynamic palette policy enabled for level {:02}", lv.particles.level); }
+        #[cfg(feature = "vertex-data-textures")]
+        let dense_class_slots = {
+            let option = std::env::var("RC_DENSE_DYNAMIC_VARIABLE_SCREEN").ok();
+            let preset = std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance");
+            let enabled = dense_palette.is_some()
+                && dense_dynamic_variable_policy(option.as_deref(), lv.particles.level, preset);
+            if preset && matches!(option.as_deref(), None | Some("auto")) {
+                println!("class-sized dynamic palette automatic policy: level {:02} {}", lv.particles.level, if enabled { "on" } else { "off" });
+            }
+            if enabled {
+            Some(m.classes.iter().enumerate().map(|(index, class)| {
+                let anim = m.anim.get(index)?;
+                let (_, _, low) = moby_render::diagnostic_lod_indices(class);
+                dynamic_palette_prefix(anim.joint_count as u32, ExtraMobys::max_skinned_joint(class), low, pal_slots)
+            }).collect())
+            } else { None }
+        };
+        #[cfg(feature = "vertex-data-textures")]
+        if dense_class_slots.is_some() { println!("experimental: class-sized dense dynamic palette enabled"); }
         let extra = ExtraMobys::new(lv, records.clone(), palette.clone(), buffers);
+        #[cfg(feature = "vertex-data-textures")]
+        if let Some(mut buffer) = buffers.get_mut(&extra.palette) {
+            buffer.enable_sparse_texture_updates();
+        }
+        #[cfg(feature = "vertex-data-textures")]
+        let low_lod_eligible = m.classes.iter().enumerate().map(|(ci, class)| {
+            let (high, low, joint) = moby_render::diagnostic_lod_indices(class);
+            let pose_slots = m.anim.get(ci).map_or(0, |anim| (anim.joint_count as u32).max(1));
+            let identity = class.class.header.low_lod_joint_count == 0;
+            crate::moby_lod::lod_enabled() && !m.cpu_light
+                && moby_render::dynamic_low_eligible(high, low, joint, pal_slots, pose_slots, identity)
+        }).collect();
         DynMobys {
             extra,
             pal_slots,
@@ -1285,10 +1424,44 @@ impl DynMobys {
             shown: vec![None; slots],
             records,
             palette,
+            #[cfg(feature = "vertex-data-textures")]
+            dense_palette,
+            #[cfg(feature = "vertex-data-textures")]
+            dense_sources: Vec::new(),
+            #[cfg(feature = "vertex-data-textures")]
+            dense_class_slots,
+            #[cfg(feature = "vertex-data-textures")]
+            palette_dirty: Vec::new(),
+            #[cfg(feature = "vertex-data-textures")]
+            palette_snapshot: None,
+            #[cfg(feature = "vertex-data-textures")]
+            diagnostic_frames: 0,
+            #[cfg(feature = "vertex-data-textures")]
+            low_lod_eligible,
             visible: vec![0; slots],
             live: 0,
             drawn: 0,
         }
+    }
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn dense_dynamic_palette_policy(option: Option<&str>, level: u32, planet_preset: bool) -> bool {
+    match option {
+        Some("1") => true,
+        Some("0") => false,
+        None | Some("auto") => planet_preset && matches!(level, 5 | 7 | 8 | 9 | 15),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn dense_dynamic_variable_policy(option: Option<&str>, level: u32, planet_preset: bool) -> bool {
+    match option {
+        Some("1") => true,
+        Some("0") => false,
+        None | Some("auto") => planet_preset && matches!(level, 7 | 8 | 9),
+        _ => false,
     }
 }
 
@@ -1642,7 +1815,10 @@ fn setup(
         for &ii in &statics.pending { if let Some(k) = occl.anim_index(ii) { a.hidden[k] = true; a.pending[k] = None; } }
     }
     let hero_k = occl.anim_index(hero_ii);
-    if let (Some(a), Some(k)) = (anim.as_mut(), hero_k) { a.pending[k] = None; }
+    if let (Some(a), Some(k)) = (anim.as_mut(), hero_k) {
+        a.pending[k] = None;
+        a.gameplay_hero_index = Some(k);
+    }
 
     // The static mobys the table drives (a class with a Rust port), and the dynamic slots.
     let driven: Vec<(MobyId, usize, Option<usize>)> = (0..n_static)
@@ -1666,7 +1842,14 @@ fn setup(
         occl.reshow(ii);
         if let (Some(a), Some(k)) = (anim.as_mut(), occl.anim_index(ii)) { (a.hidden[k], a.pending[k]) = (false, None); }
     }
-    let dynamic = DynMobys::new(lv, game.mobys.mobys.len() - n_static, &mut buffers);
+    let mut dynamic = DynMobys::new(lv, game.mobys.mobys.len() - n_static, &mut buffers);
+    if level_index == 7 && std::env::var("RC_SEED_UMBRIS_BOLT_PARTS").as_deref() == Ok("1") {
+        if let Some((ci, class)) = m.classes.iter().enumerate().rev().find(|(_, class)| class.o_class == 13) {
+            if dynamic.extra.seed_static_high(&occl, ci, class) {
+                println!("Umbris bolt: seeded dynamic high parts from static class {ci}");
+            }
+        }
+    }
 
     let h = &game.hero;
     let mut per_class: std::collections::BTreeMap<i16, usize> = std::collections::BTreeMap::new();
@@ -1853,10 +2036,47 @@ fn publish_statics(
     caster_published.0 = true;
 }
 
+/// The retail main loop allows at most two ticks per rendered frame. The
+/// opt-in third tick only consumes a fixed-schedule tick that is already due;
+/// it does not manufacture time or carry additional debt between frames.
+fn frame_tick_budget(rcnt1: u32, deterministic: bool, allow_three: bool) -> u32 {
+    if deterministic { 1 }
+    else if allow_three && rcnt1 > 2 * FIELD_RCNT1 { 3 }
+    else { ticks_for_frame(rcnt1) }
+}
+
+#[cfg(test)]
+mod tick_budget_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_third_tick_only_applies_to_slow_nondeterministic_frames() {
+        for fields in [0, FIELD_RCNT1, FIELD_RCNT1 + 1, 2 * FIELD_RCNT1] {
+            assert_eq!(frame_tick_budget(fields, false, true), ticks_for_frame(fields));
+        }
+        assert_eq!(frame_tick_budget(2 * FIELD_RCNT1 + 1, false, true), 3);
+        assert_eq!(frame_tick_budget(u32::MAX, false, true), 3);
+        assert_eq!(frame_tick_budget(u32::MAX, false, false), 2);
+        assert_eq!(frame_tick_budget(u32::MAX, true, true), 1);
+    }
+}
+
 /// The main loop's catch-up rule for this rendered frame: RCNT1 counts 0x2580 per 60 Hz field.
 fn set_budget(det: Res<Deterministic>, time: Res<Time<Real>>, mut budget: ResMut<TickBudget>) {
+    static THREE_TICKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_three = *THREE_TICKS.get_or_init(|| {
+        let enabled = std::env::var("RC_THREE_TICK_BUDGET").as_deref() == Ok("1")
+            || std::env::var("RC_RECOVER_FRAME_DEBT").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("RC_RECOVER_GENTLE").is_ok_and(|v| v.trim() == "1");
+        if enabled { println!("experimental: at most three gameplay ticks per slow render frame"); }
+        enabled
+    });
     let rcnt1 = (time.delta_secs_f64() * 60.0 * FIELD_RCNT1 as f64) as u32;
-    budget.0 = if det.0 { 1 } else { ticks_for_frame(rcnt1) };
+    budget.0 = frame_tick_budget(rcnt1, det.0, allow_three);
+    if budget.0 == 3 {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| println!("experimental: three-tick gameplay budget selected for a slow frame"));
+    }
 }
 
 /// Tab: fly ↔ game camera (the fly camera resumes from the current view). R: respawn.
@@ -2321,7 +2541,7 @@ fn respawn(p: &mut Play, coll: &rc_formats::collision::Collision, class: &MobyAn
 }
 
 /// The tick's HUD weapon slot, the ammo table and the sound layer (one system parameter).
-type HudAudio<'w> = (Option<ResMut<'w, HeldWeapon>>, Option<Res<'w, AmmoTable>>, Option<ResMut<'w, crate::audio_out::AudioOut>>, Option<ResMut<'w, crate::hud_render::HudFeed>>);
+type HudAudio<'w> = (Option<ResMut<'w, HeldWeapon>>, Option<Res<'w, AmmoTable>>, Option<ResMut<'w, crate::audio_out::AudioOut>>, Option<ResMut<'w, crate::hud_render::HudFeed>>, Option<Res<'w, crate::frame_pace::RecoveryAudio>>);
 
 type MainCamera<'w, 's> = Query<'w, 's, &'static Transform, (With<Camera3d>, Without<crate::sky_render::SkyCamera>)>;
 
@@ -2344,7 +2564,7 @@ fn tick(
     mut session: Option<ResMut<Session>>,
     mut mode: Option<ResMut<crate::menu_render::MenuMode>>,
     mut occl: Option<ResMut<MobyOcclusion>>,
-    (mut held, ammo, mut audio, mut hud_feed): HudAudio,
+    (mut held, ammo, mut audio, mut hud_feed, recovery_audio): HudAudio,
 ) {
     let _system_time = crate::performance::system_scope("gameplay.tick");
     let Some(mut play) = play else { return };
@@ -2436,7 +2656,7 @@ fn tick(
         let mut parts = parts_cell.borrow_mut();
         let mut svc = svc_cell.borrow_mut();
         let mut audio_ref = audio_cell.borrow_mut();
-        let mut sink = audio_ref.as_deref_mut().map(|a| ClassSoundSink { audio: a.system(), listener: class_sounds::listener_of(cam), hero: Some(hero_id) });
+        let mut sink = audio_ref.as_deref_mut().map(|a| ClassSoundSink { audio: a.frontend_system(), listener: class_sounds::listener_of(cam), hero: Some(hero_id) });
         let mut ext = Externals { level: level_index, emitters, view: view_cull.as_ref() };
         let inv = item_base.clone().with_hero(hero);
         let mut w = World::new(table, hero, rng, classes, &mut svc, counter);
@@ -2500,7 +2720,7 @@ fn tick(
     // The Taunter's whistle cycle from its class's sound defs (rc_game::hero::taunter::cycle_of).
     if p.game.hero.weapons.reactive.taunter.cycle.is_empty() {
         if let Some(a) = audio_cell.borrow_mut().as_deref_mut() {
-            if let Some(c) = a.system().data.sounds.classes.iter().find(|c| c.o_class == rc_game::hero::taunter::CLASS as i32) {
+            if let Some(c) = a.frontend_system().data.sounds.classes.iter().find(|c| c.o_class == rc_game::hero::taunter::CLASS as i32) {
                 p.game.hero.weapons.reactive.taunter.cycle = rc_game::hero::taunter::cycle_of(&c.defs);
             }
         }
@@ -2554,9 +2774,7 @@ fn tick(
     let mut sound = |table: &MobyTable, hero: &Hero, cam: &CameraView, rng: &mut Rng, counter: u64| {
         let mut audio_ref = audio_cell.borrow_mut();
         let Some(out) = audio_ref.as_deref_mut() else { return };
-        let (sys, buf) = out.parts();
-        class_sounds::sound_step(sys, table, hero, cam, rng, counter, buf);
-        out.push_frame();
+        out.game_sound_step(table, hero, cam, rng, counter, recovery_audio.as_ref().is_some_and(|r| r.0));
     };
     let has_audio = audio_cell.borrow().is_some();
     // idle.counter: 0x15f5cc as the hero update reads it (the counter before this tick's increment).
@@ -2566,7 +2784,7 @@ fn tick(
     // The other bodies' animation classes by o_class (rc_game::hero::bodies).
     let body_class = |o: i16| lv.mobys.classes.iter().position(|c| c.o_class as i16 == o).map(|ci| &lv.mobys.anim[ci]);
     let mut hero_sounds = HeroClassSounds {
-        audio: || std::cell::RefMut::filter_map(audio_cell.borrow_mut(), |a| a.as_deref_mut().map(|o| o.system())).ok(),
+        audio: || std::cell::RefMut::filter_map(audio_cell.borrow_mut(), |a| a.as_deref_mut().map(|o| o.frontend_system())).ok(),
         class,
         body_classes: Some(&body_class),
         listener: class_sounds::listener_of(&p.game.camera.out),
@@ -2691,7 +2909,7 @@ fn tick(
             h.items.slot.id, h.items.slot.state, h.items.slot.item.as_ref().map(|m| (m.anim.seq_b, m.anim.frame_b, m.position)),
             h.melee.combo, h.melee.hit, p.ratchet.frame.to_f32(), rc_game::hero::physics::to_f32x3(h.melee.tip),
             h.back.as_ref().map_or("-".to_string(), |b| format!("pack {}:{} clank {}:{}", b.pack.anim.seq_b, b.pack.anim.frame_b, b.clank.anim.seq_b, b.clank.anim.frame_b)),
-            audio_cell.borrow().as_ref().map_or("-".to_string(), |a| { let st = a.stats(); format!("{} plays, class {}/{}", st.plays, st.class_slots, st.class_sounds) }),
+            audio_cell.borrow_mut().as_deref_mut().map_or("-".to_string(), |a| { let st = a.stats(); format!("{} plays, class {}/{}", st.plays, st.class_slots, st.class_sounds) }),
             h.health, h.f510, p.game.camera.shake[0].offset.to_f32(), p.game.camera.shake[1].offset.to_f32()
         );
     }
@@ -2764,6 +2982,23 @@ fn tick(
         let w = ammo.as_ref().and_then(|a| a.0.get(id.max(0) as usize).copied()).filter(|&(has, _)| has && id > 0 && p.game.hero.mode == 0)
             .map(|(_, max)| (id as u16, state.as_ref().and_then(|s| s.0.global.ammo.get(id as usize).copied()).unwrap_or(0), max as i32));
         if hw.0 != w { hw.0 = w; }
+    }
+}
+
+/// One-shot identity evidence for the opt-in Umbris asset-sharing experiment.
+fn report_umbris_bolt_reuse(
+    generation: Res<crate::level_switch::LevelGeneration>,
+    level: Res<crate::Level>,
+    play: Option<Res<Play>>,
+    occlusion: Option<Res<MobyOcclusion>>,
+    mut reported: Local<Option<u64>>,
+) {
+    if level.0.particles.level != 7 || *reported == Some(generation.0) { return; }
+    let (Some(play), Some(occlusion)) = (play, occlusion) else { return };
+    let Some((ci, _)) = level.0.mobys.classes.iter().enumerate().rev().find(|(_, class)| class.o_class == 13) else { return };
+    if play.dynamic.extra.uses_static_high(&occlusion, ci, 13) {
+        println!("Umbris bolt: dynamic high slot uses static meshes and images for class {ci}");
+        *reported = Some(generation.0);
     }
 }
 
@@ -2853,6 +3088,38 @@ fn sphere_centre(m: &Moby) -> [f32; 3] {
     [m.bsphere[0] / 1024.0, m.bsphere[1] / 1024.0, m.bsphere[2] / 1024.0]
 }
 
+/// A rigid low mesh ignores skin data; visible metal still uses the high pose.
+#[cfg(feature = "vertex-data-textures")]
+fn dynamic_pose_needed(low: bool, identity: bool, metal: bool) -> bool { !low || !identity || metal }
+
+/// Copy shader-readable prefixes from authoritative slot blocks to the GPU.
+/// The CPU slot retains its entire block, including class-swap tails.
+#[cfg(feature = "vertex-data-textures")]
+fn pack_dynamic_palette(source: &[u8], dense: &mut [u8], slots: &[(usize, usize)], block: usize, dirty: &mut Vec<std::ops::Range<usize>>) -> bool {
+    let mut changed = false;
+    let mut to = 0;
+    for &(slot, len) in slots {
+        let from = slot * block;
+        let bytes = &source[from..from + len];
+        if dense[to..to + len] != *bytes {
+            dense[to..to + len].copy_from_slice(bytes);
+            dirty.push(to..to + len);
+            changed = true;
+        }
+        to += len;
+    }
+    changed
+}
+
+/// Include every joint a high, low or metal shader can read. When a class's
+/// declared requirement exceeds the existing slot, that class cannot use an
+/// independently packed prefix.
+#[cfg(feature = "vertex-data-textures")]
+fn dynamic_palette_prefix(anim: u32, high_metal: u8, low: u8, full: u32) -> Option<u32> {
+    let required = anim.max(u32::from(high_metal) + 1).max(u32::from(low) + 1).max(1);
+    (required <= full).then_some(required)
+}
+
 /// The mobys in the dynamic slots (module doc): per slot, drawn when live (state < 0x80), not hidden
 /// (mode & 0x81) and passing MobyProc's draw-distance / near / frustum culls (`moby_lod::moby_proc` on the
 /// sequence sphere); its record (model, light block for its rows / light word / ambient) and palette are
@@ -2877,10 +3144,39 @@ fn upload_dynamic(
     let table = &p.game.mobys;
     let first = table.first_dynamic;
     let d = &mut p.dynamic;
+    #[cfg(feature = "vertex-data-textures")]
+    d.palette_dirty.clear();
+    #[cfg(feature = "vertex-data-textures")]
+    d.dense_sources.clear();
+    #[cfg(feature = "vertex-data-textures")]
+    let diagnostics = if crate::performance::diagnostics_enabled() {
+        d.diagnostic_frames += 1;
+        d.diagnostic_frames.is_multiple_of(120)
+    } else { false };
+    #[cfg(feature = "vertex-data-textures")]
+    let mut lod_counts = std::collections::BTreeMap::<i32, (usize, usize, usize, usize, usize)>::new();
+    #[cfg(feature = "vertex-data-textures")]
+    let mut identity_poses_skipped = 0usize;
     let ship = p.ship.map(|s| s.0);
+    // A class whose bounds exceed the old slot must never be interleaved with
+    // variable blocks. Decide the layout once, before writing any record base.
+    // Hidden slots cannot draw this frame; include all other live slots even
+    // if later frustum or distance culling would hide them.
+    #[cfg(feature = "vertex-data-textures")]
+    let variable_this_frame = d.dense_class_slots.as_ref().is_some_and(|classes| {
+        (0..d.shown.len()).all(|slot| {
+            let id = first + slot;
+            if Some(id) == ship { return true; }
+            let Some(mo) = table.mobys.get(id) else { return true; };
+            if mo.state >= 0x80 || mo.mode & 0x81 != 0 { return true; }
+            d.class_ix.get(&mo.o_class).is_none_or(|&ci| classes[ci].is_some())
+        })
+    });
     let (mut rec_changed, mut pal_changed) = (false, false);
     let (mut live, mut drawn) = (0, 0);
     let pal_bytes = d.pal_slots as usize * 64;
+    #[cfg(feature = "vertex-data-textures")]
+    let mut dense_base = 0u32;
     for slot in 0..d.shown.len() {
         let id = first + slot;
         let Some(mo) = table.mobys.get(id) else { break };
@@ -2891,7 +3187,7 @@ fn upload_dynamic(
         // gate (+0x73) with its sphere-map basis.
         let pick = ci.and_then(|ci| {
             if mo.mode & 0x81 != 0 { return None; }
-            let Some((eye, rows)) = cam else { return Some((ci, mo.alpha, false, 0, [[0.0; 3]; 3])) };
+            let Some((eye, rows)) = cam else { return Some((ci, mo.alpha, false, 0, [[0.0; 3]; 3], false)) };
             let c = &m.classes[ci].class.header;
             let inp = crate::moby_lod::ProcInput {
                 position: pos3(mo),
@@ -2906,7 +3202,7 @@ fn upload_dynamic(
             let v = crate::moby_lod::view_centre(sphere, eye, &rows);
             crate::moby_lod::moby_proc_view(v, sphere[3], &inp, tans).ok().map(|p| {
                 let e = if p.shine > 0 { crate::moby_lod::shine_basis(sphere, eye, &rows, &inp.rows) } else { [[0.0; 3]; 3] };
-                (ci, p.alpha, p.fading, p.shine, e)
+                (ci, p.alpha, p.fading, p.shine, e, p.low_lod)
             })
         });
         let ci = pick.map(|p| p.0);
@@ -2917,13 +3213,52 @@ fn upload_dynamic(
         // Still process the visible-to-hidden transition below.
         if ci.is_none() && was_shown.is_none() { continue; }
         let model = moby_render::extra_model(rows3(&mo.rows), mo.scale, pos3(mo));
-        let look = pick.map(|(ci, alpha, fading, shine, e)| (&m.classes[ci], moby_render::SlotLook { model, alpha, fading, mode: mo.mode, glow: mo.glow, shine, e, late: deferred.contains(&id) || mo.mode & 0x800 != 0 }));
+        let look = pick.map(|(ci, alpha, fading, shine, e, requested_low)| {
+            #[cfg(feature = "vertex-data-textures")]
+            let low_lod = requested_low && d.low_lod_eligible[ci];
+            #[cfg(not(feature = "vertex-data-textures"))]
+            let low_lod = { let _ = requested_low; false };
+            (&m.classes[ci], moby_render::SlotLook { model, alpha, fading, mode: mo.mode, glow: mo.glow, shine, e, late: deferred.contains(&id) || mo.mode & 0x800 != 0, low_lod })
+        });
         d.extra.show_slot(commands, lv, slot as u32, look, meshes, images, materials, buffers);
         let Some(ci) = ci else { continue };
+        #[cfg(feature = "vertex-data-textures")]
+        if diagnostics {
+            let (high, low, _) = moby_render::diagnostic_lod_indices(&m.classes[ci]);
+            let requested = pick.is_some_and(|p| p.5);
+            let usable = requested && d.low_lod_eligible[ci];
+            let counts = lod_counts.entry(m.classes[ci].o_class).or_default();
+            counts.0 += 1;
+            counts.1 += usize::from(requested);
+            counts.2 += usize::from(usable);
+            counts.3 += high;
+            counts.4 += if usable { low } else { high };
+        }
         drawn += 1;
+        #[cfg(feature = "vertex-data-textures")]
+        let palette_base = if d.dense_palette.is_some() {
+            let ordinal = d.dense_sources.len();
+            let slots = if variable_this_frame {
+                d.dense_class_slots.as_ref().and_then(|classes| classes[ci]).unwrap_or(d.pal_slots)
+            } else { d.pal_slots };
+            d.dense_sources.push((slot, slots as usize * 64));
+            if slots < d.pal_slots {
+                static REPORTED_COMPACT: std::sync::Once = std::sync::Once::new();
+                REPORTED_COMPACT.call_once(|| println!("experimental: class-sized dense dynamic palette packed a visible slot"));
+            }
+            if ordinal != slot {
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| println!("experimental: dense dynamic palette remapping active"));
+            }
+            let base = dense_base;
+            dense_base += slots;
+            base
+        } else { slot as u32 * d.pal_slots };
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let palette_base = slot as u32 * d.pal_slots;
         let rows = rows_bits(&mo.rows);
         let lights = m.lighting.as_ref().map(|l| light::moby_lights(&rows, &l.bank, mo.light, [mo.ambient[0], mo.ambient[1], mo.ambient[2]], 0x80));
-        let mut rec = moby_render::extra_record(&model, lights.as_ref(), slot as u32 * d.pal_slots);
+        let mut rec = moby_render::extra_record(&model, lights.as_ref(), palette_base);
         moby_render::write_point_light(&mut rec, moby_render::point_light_merge(point_lights, sphere_centre(mo), &rows3(&mo.rows)));
         // The pilot flame's class texture scroll (rc_game::moby_update::classes::pyro_glow, +0x04) [L: kept per moby; the
         // game's is the class's, stepped by each flame].
@@ -2936,6 +3271,20 @@ fn upload_dynamic(
             d.records[at..at + rec.len()].copy_from_slice(&rec);
             rec_changed = true;
         }
+        // A zero-joint low LOD reads no skin palette. Keep the previous pose
+        // until a high LOD or metal pass needs it; both are evaluated below on
+        // the first frame they become visible again.
+        #[cfg(feature = "vertex-data-textures")]
+        let identity_low = pick.is_some_and(|(_, _, _, shine, _, requested)| !dynamic_pose_needed(
+            requested && d.low_lod_eligible[ci], m.classes[ci].class.header.low_lod_joint_count == 0,
+            shine > 0 && m.classes[ci].class.header.metal_count > 0 && crate::moby_lod::metal_enabled()));
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let identity_low = false;
+        if identity_low {
+            #[cfg(feature = "vertex-data-textures")]
+            if diagnostics { identity_poses_skipped += 1; }
+            continue;
+        }
         let snap = p.svc.snapshots.get(id).and_then(|s| s.as_ref());
         let f = moby_anim::evaluate_posed(&m.anim[ci], &mo.anim, snap, &[], &mo.joint_mods);
         let bytes: Vec<u8> = f.iter().take(d.pal_slots as usize).flat_map(|r| r.iter().flatten().flat_map(|v| v.to_le_bytes())).collect();
@@ -2943,13 +3292,29 @@ fn upload_dynamic(
         if d.palette[at..at + bytes.len()] != bytes[..] {
             d.palette[at..at + bytes.len()].copy_from_slice(&bytes);
             pal_changed = true;
+            #[cfg(feature = "vertex-data-textures")]
+            d.palette_dirty.push(at..at + bytes.len());
         }
     }
     (d.live, d.drawn) = (live, drawn);
+    #[cfg(feature = "vertex-data-textures")]
+    if diagnostics {
+        println!("dynamic moby LOD diagnostic: per class (visible, requested-low, usable-low, high indices, selected indices), before GS passes, excluding metal: {lod_counts:?}");
+        println!("dynamic moby pose diagnostic: {identity_poses_skipped} identity-only low LOD poses skipped this frame");
+    }
     if rec_changed {
         crate::asset_write::set_buffer(&mut *buffers, &d.extra.instances, &d.records);
     }
+    #[cfg(feature = "vertex-data-textures")]
+    if let Some(dense) = d.dense_palette.as_mut() {
+        d.palette_dirty.clear();
+        pal_changed = pack_dynamic_palette(&d.palette, dense, &d.dense_sources, pal_bytes, &mut d.palette_dirty);
+    }
     if pal_changed {
+        #[cfg(feature = "vertex-data-textures")]
+        crate::asset_write::set_buffer_with_dirty_ranges(&mut *buffers, &d.extra.palette, d.dense_palette.as_deref().unwrap_or(&d.palette),
+            &d.palette_dirty, &mut d.palette_snapshot);
+        #[cfg(not(feature = "vertex-data-textures"))]
         crate::asset_write::set_buffer(&mut *buffers, &d.extra.palette, &d.palette);
     }
 }

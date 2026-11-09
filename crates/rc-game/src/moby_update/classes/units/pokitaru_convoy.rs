@@ -126,12 +126,12 @@ fn car_point(w: &World, id: MobyId, k: usize) -> i32 { c::pi16(w, id, pvo::CAR_P
 fn set_car_point(w: &mut World, id: MobyId, k: usize, v: i32) { c::set_pi16(w, id, pvo::CAR_POINT + 2 * k, v as i16) }
 
 /// Path `i` of the level (empty for −1 / missing).
-fn path(w: &World, i: i32) -> Vec<[f32; 4]> {
-    usize::try_from(i).ok().and_then(|i| w.svc.splines.get(i)).map_or(Vec::new(), |p| p.iter().map(|q| q.map(f32::from_bits)).collect())
+fn path<'a>(w: &'a World<'_>, i: i32) -> &'a [[u32; 4]] {
+    usize::try_from(i).ok().and_then(|i| w.svc.splines.get(i)).map_or(&[], Vec::as_slice)
 }
 
 /// Point `i` of a path, wrapped into it [L: the game reads outside the table for an index it never wraps].
-fn at(p: &[[f32; 4]], i: i32) -> [f32; 4] { if p.is_empty() { [0.0; 4] } else { p[i.rem_euclid(p.len() as i32) as usize] } }
+fn at(p: &[[u32; 4]], i: i32) -> [f32; 4] { if p.is_empty() { [0.0; 4] } else { p[i.rem_euclid(p.len() as i32) as usize].map(f32::from_bits) } }
 
 fn lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) }
 
@@ -276,19 +276,19 @@ fn head_step(w: &mut World, id: MobyId) {
 
 /// Level11 `0x317820` (module doc).
 fn cars_step(w: &mut World, id: MobyId) {
-    let p = path(w, pi(w, id, pvo::PATH));
-    if p.is_empty() { return; }
-    let n = p.len() as i32;
+    let path_id = pi(w, id, pvo::PATH);
+    let n = path(w, path_id).len() as i32;
+    if n == 0 { return; }
     let mut from = add(row0(w, id, SPACING), w.m(id).position);
     let cars = pi(w, id, pvo::CARS_N).clamp(0, CARS as i32) as usize;
     for k in 0..cars {
         let s = car_point(w, id, k);
         let mut i6 = (s + 2) % n;
-        let mut d0 = dist3(at(&p, s), from);
+        let mut d0 = dist3(at(path(w, path_id), s), from);
         let mut i7 = (s + 1) % n;
         let mut i5 = s;
         let d1 = loop {
-            let d = dist3(at(&p, i7), from);
+            let d = dist3(at(path(w, path_id), i7), from);
             if d <= GAP { break d; }
             let nx = (i7 + 1) % n;
             i6 = (nx + 1) % n;
@@ -297,7 +297,7 @@ fn cars_step(w: &mut World, id: MobyId) {
             i7 = nx;
         };
         let Some(m) = car(w, id, k) else { continue };
-        if at(&p, i5)[3] == MARK && c::pi32(w, m, car_pvo::TIMER) == 0 {
+        if at(path(w, path_id), i5)[3] == MARK && c::pi32(w, m, car_pvo::TIMER) == 0 {
             if w.svc.game_mode == 0 { w.play_sound(2, 0, m); }
             let t = w.ticks(SLUDGE_TICKS);
             c::set_pi32(w, m, car_pvo::TIMER, t);
@@ -318,7 +318,7 @@ fn cars_step(w: &mut World, id: MobyId) {
             i7 = (i7 + whole + n) % n;
             i6 = (i6 + whole + n) % n;
         }
-        let (a, b, cc) = (at(&p, i5), at(&p, i7), at(&p, i6));
+        let (a, b, cc) = (at(path(w, path_id), i5), at(path(w, path_id), i7), at(path(w, path_id), i6));
         let pos = lerp(a, b, f);
         let y1 = atan(a[0] - b[0], a[1] - b[1]);
         let y2 = atan(b[0] - cc[0], b[1] - cc[1]);
@@ -397,11 +397,10 @@ fn place_escorts(w: &mut World, id: MobyId, path_i: i32) {
     let Ok(g) = i8::try_from(c::pi16(w, id, pvo::ESCORTS)) else { return };
     let list: Vec<MobyId> = scheduler::group_ids(w, g).into_iter().filter(|&m| m < w.table.mobys.len() && w.m(m).o_class == super::ship_fighter::CLASS).collect();
     if list.is_empty() { return; }
-    let p = path(w, path_i);
-    let step = (p.len() as i32 / list.len() as i32) as i16 as i32;
+    let step = (path(w, path_i).len() as i32 / list.len() as i32) as i16 as i32;
     for (j, m) in list.into_iter().enumerate() {
         let i = j as i32 * step;
-        let q = at(&p, i);
+        let q = at(path(w, path_i), i);
         story::pvars(w, m, super::ship_fighter::pvo::LEN);
         w.mm(m).position = q;
         seti(w, m, super::ship_fighter::pvo::POINT, i);
@@ -616,4 +615,20 @@ fn drip(w: &mut World, id: MobyId) {
     let t2 = scaled(w, 30.0 * 0.8, 30.0 * 1.2);
     let pos = w.m(id).position;
     fx::part02(w, &crate::particles::type02::Spawn { pos, v1, v2, c1, c2, t: [t0, t1, t2], def: -1 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at;
+
+    #[test]
+    fn raw_path_points_preserve_wrapping_and_all_bits() {
+        let raw = [[0, 0x8000_0000, 0x7fc0_1234, 0x3f80_0000],
+                   [0x4040_0000, 0xff80_0000, 1, 0x4120_0000],
+                   [0x3f00_0000, 0x42c8_0000, 0x3f80_0000, 0]];
+        assert_eq!(at(&[], -1).map(f32::to_bits), [0; 4]);
+        for i in [-101, -4, -3, -1, 0, 1, 2, 3, 100] {
+            assert_eq!(at(&raw, i).map(f32::to_bits), raw[i.rem_euclid(raw.len() as i32) as usize]);
+        }
+    }
 }

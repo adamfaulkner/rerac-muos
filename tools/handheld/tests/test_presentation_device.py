@@ -25,6 +25,228 @@ import signal
 
 
 class PresentationTransfer(unittest.TestCase):
+    def test_nebula_simplifier_rejects_old_game_before_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate, runtime = root / 'game', root / 'runtime'
+            candidate.mkdir()
+            runtime.mkdir()
+            info = {'kind': 'handheld-engine-candidate', 'capabilities': [presentation.PERFORMANCE_CAPABILITY]}
+            runtime_info = {'capabilities': [presentation.REUSE_RELEASE_PROVENANCE_CAPABILITY, presentation.PROP_SIMPLIFY_CAPABILITY]}
+            with patch.object(build, 'validate_candidate', return_value=info), \
+                 patch.object(presentation, 'validate', return_value=(runtime, runtime_info)), \
+                 patch.object(presentation, 'ssh_argv', create=True) as ssh:
+                errors = presentation.device_workload(root, {}, candidate, runtime, ssh, workload='game',
+                    dataset={}, level=6, performance={'prop_simplify': True})
+            self.assertEqual(errors, ['Nebula prop simplification requires a supporting game candidate; no device writes attempted'])
+            ssh.assert_not_called()
+
+    def test_dense_palette_rejects_old_game_before_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = root / 'game'
+            runtime = root / 'runtime'
+            candidate.mkdir()
+            runtime.mkdir()
+            info = {'kind': 'handheld-engine-candidate', 'capabilities': [presentation.PERFORMANCE_CAPABILITY]}
+            runtime_info = {'capabilities': [presentation.REUSE_RELEASE_PROVENANCE_CAPABILITY,
+                                            presentation.PERFORMANCE_CAPABILITY, presentation.PERFORMANCE_DIAGNOSTICS_CAPABILITY]}
+            with patch.object(build, 'validate_candidate', return_value=info), \
+                 patch.object(presentation, 'validate', return_value=(runtime, runtime_info)), \
+                 patch.object(presentation, 'ssh_argv', create=True) as ssh:
+                errors = presentation.device_workload(root, {}, candidate, runtime, ssh, workload='game',
+                    dataset={}, level=9, performance={'dense_dynamic_palette': True})
+            self.assertEqual(errors, ['Dense dynamic palette requires a supporting game candidate; no device writes attempted'])
+            ssh.assert_not_called()
+
+    def test_dense_auto_rejects_manual_only_game_before_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate, runtime = root / 'game', root / 'runtime'
+            candidate.mkdir()
+            runtime.mkdir()
+            info = {'kind': 'handheld-engine-candidate', 'capabilities': [presentation.PERFORMANCE_CAPABILITY, 'dense-dynamic-palette-v1']}
+            runtime_info = {'capabilities': [presentation.REUSE_RELEASE_PROVENANCE_CAPABILITY,
+                                            presentation.PERFORMANCE_CAPABILITY, presentation.PERFORMANCE_DIAGNOSTICS_CAPABILITY]}
+            with patch.object(build, 'validate_candidate', return_value=info), \
+                 patch.object(presentation, 'validate', return_value=(runtime, runtime_info)), \
+                 patch.object(presentation, 'ssh_argv', create=True) as ssh:
+                errors = presentation.device_workload(root, {}, candidate, runtime, ssh, workload='game',
+                    dataset={}, level=9, performance={'dense_dynamic_palette_auto': True})
+            self.assertEqual(errors, ['Automatic dense dynamic palette requires a supporting game candidate; no device writes attempted'])
+            ssh.assert_not_called()
+
+    def test_planet_policy_rejects_old_game_before_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = root / 'game'
+            runtime = root / 'runtime'
+            candidate.mkdir()
+            runtime.mkdir()
+            performance = {'planet_policy': {'schema': 1, 'lod1': 256, 'terrain_u16': 256, 'prop_u16': 256}}
+            with patch.object(build, 'validate_candidate', return_value={'kind': 'handheld-engine-candidate', 'capabilities': []}), \
+                 patch.object(presentation, 'validate', return_value=(runtime, {})), \
+                 patch.object(presentation, 'ssh_argv', create=True) as ssh:
+                errors = presentation.device_workload(root, {}, candidate, runtime, ssh, workload='game',
+                    dataset={}, level=8, performance=performance)
+            self.assertEqual(errors, ['Planet policy requires a compatible game candidate; no device writes attempted'])
+            ssh.assert_not_called()
+
+    def test_runtime_image_reuse_across_vfat_reboot_uses_clean_recorded_provenance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runs = Path(temp) / 'runs'
+            old = runs / '20261106T030221Z-device-game-recorded'
+            old.mkdir(parents=True)
+            image = old / 'runtime.squashfs'
+            image.write_bytes(b'runtime fixture')
+            info = image.stat()
+            digest = 'a' * 64  # Existing receipt, never recomputed from the image.
+            prior_boot = 'ac3a720e-1dd3-495c-a89f-70e90a2f0de9'
+            current_boot = '48366715-f712-4412-a483-711d4f7c777a'
+            lease = {'image': str(image), 'sha256': digest, 'device': '/dev/loop0',
+                     'device_id': info.st_dev, 'inode': info.st_ino + 1, 'cleanup': 'loop-cleanup-0.json'}
+            records = {
+                'preflight.json': {'boot_id': prior_boot},
+                'manifest.json': {'kind': 'rerac-owned-device-run', 'device_path': str(old)},
+                'loop-lease.json': lease,
+                'loop-cleanup-0.json': {'released': True, 'owned_when_closing': True, 'error': None,
+                    'device': '/dev/loop0', 'owned_image_device': lease['device_id'], 'owned_image_inode': lease['inode']},
+                'controller-result.json': {'runtime_clean': True, 'forced': False},
+                'result.json': {'passed': True, 'device_path': str(old),
+                    'artifacts': {'runtime.squashfs': {'size': info.st_size, 'sha256': digest}}},
+            }
+            for name, value in records.items():
+                (old / name).write_text(json.dumps(value))
+            with patch.object(presentation_run, 'image_is_attached', return_value=False), \
+                 patch.object(presentation_run, 'current_boot_id', return_value=current_boot), \
+                 patch.object(presentation_run, 'expected_sd2_vfat', return_value=True):
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, info.st_size))
+                provenance = {}
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, digest, info.st_size,
+                    allow_cross_boot=True, provenance=provenance), image)
+                self.assertEqual((provenance['prior_boot'], provenance['current_boot']), (prior_boot, current_boot))
+                self.assertEqual((provenance['prior_inode'], provenance['current_inode']), (lease['inode'], info.st_ino))
+                self.assertIs(provenance['content_reverified'], False)
+                with patch.object(presentation_run, 'current_boot_id', return_value=prior_boot):
+                    self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, info.st_size, allow_cross_boot=True))
+                with patch.object(presentation_run, 'expected_sd2_vfat', return_value=False):
+                    self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, info.st_size, allow_cross_boot=True))
+                (old / 'preflight.json').write_text('[]')
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, info.st_size, allow_cross_boot=True))
+                (old / 'preflight.json').write_text(json.dumps(records['preflight.json']))
+                with patch.object(presentation_run, 'image_is_attached', return_value=True):
+                    with self.assertRaisesRegex(RuntimeError, 'remains attached'):
+                        presentation_run.reusable_runtime_image(runs, digest, info.st_size, allow_cross_boot=True)
+                records['loop-cleanup-0.json']['released'] = False
+                (old / 'loop-cleanup-0.json').write_text(json.dumps(records['loop-cleanup-0.json']))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, info.st_size, allow_cross_boot=True))
+
+    def test_failed_compressed_checkout_reuses_only_journaled_detached_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runs = Path(temp) / 'runs'
+            previous = runs / '20261105T060000Z-device-game-previous'
+            failed = runs / '20261105T061000Z-device-game-failed'
+            previous.mkdir(parents=True)
+            failed.mkdir()
+            source, image = previous / 'runtime.squashfs', failed / 'runtime.squashfs'
+            source.write_bytes(b'hsqs runtime')
+            original = source.stat()
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            def record(root, name, data):
+                (root / name).write_text(json.dumps(data))
+            prior_lease = {'image': str(source), 'sha256': digest, 'device': '/dev/loop0',
+                           'device_id': original.st_dev, 'inode': original.st_ino, 'cleanup': 'loop-cleanup-0.json'}
+            prior_cleanup = {'released': True, 'owned_when_closing': True, 'error': None, 'device': '/dev/loop0',
+                             'owned_image_device': original.st_dev, 'owned_image_inode': original.st_ino}
+            record(previous, 'manifest.json', {'kind': 'rerac-owned-device-run', 'device_path': str(previous)})
+            record(previous, 'loop-lease.json', prior_lease)
+            record(previous, 'loop-cleanup-0.json', prior_cleanup)
+            record(previous, 'controller-result.json', {'runtime_clean': True, 'forced': False})
+            record(previous, 'result.json', {'passed': True, 'device_path': str(previous),
+                'artifacts': {'runtime.squashfs': {'size': original.st_size, 'sha256': digest}}})
+            source.rename(image)
+            moved = image.stat()
+            record(failed, 'manifest.json', {'kind': 'rerac-owned-device-run', 'device_path': str(failed)})
+            record(failed, 'result.json', {'passed': False, 'device_path': str(failed)})
+            record(failed, 'controller-result.json', {'game_image_clean': True})
+            record(failed, 'runtime-image-move.json', {'source': str(source), 'destination': str(image),
+                'source_device': original.st_dev, 'source_inode': original.st_ino, 'size': original.st_size})
+            reuse = {'source': str(source), 'destination': str(image), 'copied_bytes': 0,
+                     'device': moved.st_dev, 'inode': moved.st_ino, 'size': moved.st_size}
+            record(failed, 'runtime-image-reuse.json', reuse)
+            game = {'lease': {'device': '/dev/loop1', 'device_id': 2, 'inode': 3, 'flags': 5},
+                    'loop_cleanup': {'released': True, 'owned_when_closing': True, 'error': None,
+                        'device': '/dev/loop1', 'owned_image_device': 2, 'owned_image_inode': 3, 'observed_flags': 5}}
+            record(failed, 'game-image-result.json', game)
+            with patch.object(presentation_run, 'image_is_attached', return_value=False):
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, digest, moved.st_size), image)
+                reuse['inode'] += 1
+                record(failed, 'runtime-image-reuse.json', reuse)
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, moved.st_size))
+                reuse['inode'] -= 1
+                record(failed, 'runtime-image-reuse.json', reuse)
+                (failed / 'loop-cleanup-0.json').write_text('{}')
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, moved.st_size),
+                                  'a partial runtime loop attempt must not be reused')
+                (failed / 'loop-cleanup-0.json').unlink()
+                game['loop_cleanup']['released'] = False
+                record(failed, 'game-image-result.json', game)
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, moved.st_size))
+            game['loop_cleanup']['released'] = True
+            record(failed, 'game-image-result.json', game)
+            with patch.object(presentation_run, 'image_is_attached', return_value=False):
+                record(failed, 'game-image-result.json', {'lease': None, 'loop_cleanup': {}})
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, moved.st_size))
+                record(failed, 'game-image-result.json', [])
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, moved.st_size))
+                record(failed, 'game-image-result.json', game)
+            with patch.object(presentation_run, 'image_is_attached', return_value=True):
+                with self.assertRaisesRegex(RuntimeError, 'remains attached'):
+                    presentation_run.reusable_runtime_image(runs, digest, moved.st_size)
+            # The same evidence-only failure already accepted by normal reuse
+            # remains a valid anchor for a recovered checkout.
+            evidence = {'passed': False, 'exit_code': 0,
+                'error': 'Presentation evidence exceeds its return bound; retrieve the exact SD2 run',
+                'device_path': str(previous), 'artifacts': {'runtime.squashfs': {'size': original.st_size, 'sha256': digest}}}
+            record(previous, 'result.json', evidence)
+            record(previous, 'controller-result.json', {'passed': True, 'runtime_clean': True, 'forced': False})
+            with patch.object(presentation_run, 'image_is_attached', return_value=False):
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, digest, moved.st_size), image)
+                invalid = {**evidence, 'artifacts': {'runtime.squashfs': None}}
+                record(previous, 'result.json', invalid)
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, moved.st_size))
+                record(previous, 'result.json', evidence)
+
+            # A second failed checkout can follow the first journal, without
+            # assuming FAT preserves inode numbers across the renames.
+            second = runs / '20261105T062000Z-device-game-failed-again'
+            second.mkdir()
+            source_info = image.stat()
+            second_image = second / 'runtime.squashfs'
+            image.rename(second_image)
+            destination_info = second_image.stat()
+            # FAT can assign a different inode on the first rename. Model that
+            # in both sides of the intermediate custody link even though this
+            # host filesystem kept the same real inode.
+            intermediate_inode = source_info.st_ino + 12345
+            reuse['inode'] = intermediate_inode
+            record(failed, 'runtime-image-reuse.json', reuse)
+            record(second, 'manifest.json', {'kind': 'rerac-owned-device-run', 'device_path': str(second)})
+            record(second, 'result.json', {'passed': False, 'device_path': str(second)})
+            record(second, 'controller-result.json', {'game_image_clean': True})
+            record(second, 'game-image-result.json', game)
+            move = {'source': str(image), 'destination': str(second_image), 'source_device': source_info.st_dev,
+                    'source_inode': intermediate_inode, 'size': source_info.st_size}
+            record(second, 'runtime-image-move.json', move)
+            record(second, 'runtime-image-reuse.json', {'source': str(image), 'destination': str(second_image),
+                'copied_bytes': 0, 'device': destination_info.st_dev, 'inode': destination_info.st_ino,
+                'size': destination_info.st_size})
+            with patch.object(presentation_run, 'image_is_attached', return_value=False):
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, digest, destination_info.st_size), second_image)
+                move['source_inode'] += 1
+                record(second, 'runtime-image-move.json', move)
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, digest, destination_info.st_size))
+
     def test_runtime_image_reuse_only_clean_unattached_owned_image(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -46,6 +268,120 @@ class PresentationTransfer(unittest.TestCase):
                 'artifacts': {'runtime.squashfs': {'size': info.st_size, 'sha256': identifier, 'content_reverified': False}}}))
             with patch.object(presentation_run, 'image_is_attached', return_value=False):
                 self.assertEqual(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), image)
+                # An oversized returned log is a collection failure, not an
+                # unsafe loop lease. Reuse only when the controller succeeded.
+                result = {'passed': False, 'exit_code': 0,
+                    'error': 'Presentation evidence exceeds its return bound; retrieve the exact SD2 run',
+                    'device_path': str(old),
+                    'artifacts': {'runtime.squashfs': {'size': info.st_size, 'sha256': identifier}}}
+                (old / 'result.json').write_text(json.dumps(result))
+                (old / 'controller-result.json').write_text(json.dumps({'passed': True, 'runtime_clean': True, 'forced': False}))
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), image)
+                (old / 'controller-result.json').write_text(json.dumps({'passed': False, 'runtime_clean': True, 'forced': False}))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                (old / 'controller-result.json').write_text(json.dumps({'passed': True, 'runtime_clean': True, 'forced': False}))
+                result['error'] = 'unrelated runtime failure'
+                (old / 'result.json').write_text(json.dumps(result))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                # A failed observation of the stock menu can leave a detached,
+                # otherwise clean image. Keep the failure, but allow its reuse
+                # only with the exact observed error and all lifecycle receipts.
+                error = 'JSONDecodeError: Expecting value: line 1 column 1 (char 0)'
+                result.update(error=error, exit_code=1)
+                (old / 'result.json').write_text(json.dumps(result))
+                controller = {'passed': True, 'runtime_clean': True, 'memory_clean': True,
+                    'forced': False, 'timed_out': False, 'exit_code': 0, 'error': None,
+                    'application_exit_code': 0, 'worker_exit_code': 0}
+                (old / 'controller-result.json').write_text(json.dumps(controller))
+                receipts = {
+                    'native-handoff.json': {'passed': False, 'error': error},
+                    'native-app-exit.json': {'exit_code': 0, 'forced': False, 'error': None},
+                    'foreground-cleanup.json': {'registered': True, 'helper_exit_code': 0,
+                        'cleanup_complete': True, 'error': None, 'states': [{'action': 'restored'}]},
+                    'memory-cleanup.json': {'released': True, 'group_removed': True,
+                        'controller_unmounted': True, 'ipc_unmounted': True, 'error': None,
+                        'final': {'processes': []}, 'parent_controls_before': {'swappiness': 8},
+                        'parent_controls_after': {'swappiness': 8}},
+                }
+                for name, receipt in receipts.items():
+                    (old / name).write_text(json.dumps(receipt))
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), image)
+                saved_image = old / 'original-image'
+                image.rename(saved_image)
+                image.write_bytes(b'synthetic runtime image')
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size),
+                    'a replacement inode cannot inherit the old loop receipt')
+                image.unlink()
+                saved_image.rename(image)
+                foreground_path = old / 'foreground-cleanup.json'
+                saved_receipt = root / 'foreground-copy.json'
+                saved_receipt.write_text(json.dumps(receipts['foreground-cleanup.json']))
+                foreground_path.unlink()
+                foreground_path.symlink_to(saved_receipt)
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size),
+                    'a symlinked lifecycle receipt is not trusted')
+                foreground_path.unlink()
+                foreground_path.write_text(json.dumps(receipts['foreground-cleanup.json']))
+                for name, field, bad in [
+                    ('native-handoff.json', 'error', 'other error'),
+                    ('native-app-exit.json', 'forced', True),
+                    ('foreground-cleanup.json', 'cleanup_complete', False),
+                    ('memory-cleanup.json', 'released', False),
+                    ('memory-cleanup.json', 'final', {'processes': [123]}),
+                    ('memory-cleanup.json', 'parent_controls_after', {'swappiness': 0}),
+                ]:
+                    damaged = {**receipts[name], field: bad}
+                    (old / name).write_text(json.dumps(damaged))
+                    self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), name)
+                    (old / name).write_text(json.dumps(receipts[name]))
+                controller['memory_clean'] = False
+                (old / 'controller-result.json').write_text(json.dumps(controller))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                controller['memory_clean'] = True
+                controller['exit_code'] = 1
+                (old / 'controller-result.json').write_text(json.dumps(controller))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                controller['exit_code'] = 0
+                (old / 'controller-result.json').write_text(json.dumps(controller))
+                # A killed application may leave a fully detached runtime;
+                # keep the failed result but reuse only with clean custody.
+                killed = {'passed': False, 'runtime_clean': True, 'game_image_clean': True,
+                    'memory_clean': True, 'forced': False, 'timed_out': False,
+                    'exit_code': 137, 'error': None, 'application_exit_code': -9,
+                    'worker_exit_code': 137}
+                result.update(passed=False, exit_code=137, error=None)
+                (old / 'result.json').write_text(json.dumps(result))
+                (old / 'controller-result.json').write_text(json.dumps(killed))
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), image)
+                for field, bad in [('game_image_clean', False), ('memory_clean', False),
+                                   ('forced', True), ('timed_out', True), ('application_exit_code', -15)]:
+                    (old / 'controller-result.json').write_text(json.dumps({**killed, field: bad}))
+                    self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), field)
+                # Uncompressed launches have no game-image lease or cleanup
+                # field. Their own request must prove that no image was used.
+                uncompressed = {key: value for key, value in killed.items() if key != 'game_image_clean'}
+                (old / 'controller-result.json').write_text(json.dumps(uncompressed))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                launch = {'kind': 'rerac-owned-presentation-request', 'root': str(old),
+                    'image': str(image), 'executable': '/mnt/sdcard/rerac/lab/releases/sha256-' + 'a' * 64 + '/rerac.aarch64'}
+                (old / 'launch-request.json').write_text(json.dumps(launch))
+                self.assertEqual(presentation_run.reusable_runtime_image(runs, identifier, info.st_size), image)
+                (old / 'launch-request.json').write_text(json.dumps({**launch, 'game_image': '/tmp/game.squashfs'}))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                (old / 'launch-request.json').write_text(json.dumps(launch))
+                (old / 'game-image-result.json').write_text('{}')
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                (old / 'game-image-result.json').unlink()
+                (old / 'launch-request.json').unlink()
+                (old / 'controller-result.json').write_text(json.dumps(killed))
+                (old / 'memory-cleanup.json').write_text(json.dumps({**receipts['memory-cleanup.json'], 'released': False}))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                (old / 'memory-cleanup.json').write_text(json.dumps(receipts['memory-cleanup.json']))
+                result['passed'] = True
+                (old / 'result.json').write_text(json.dumps(result))
+                (old / 'result.json').write_text(json.dumps({**result, 'artifacts': {'runtime.squashfs': None}}))
+                self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
+                (old / 'result.json').write_text(json.dumps(result))
                 cleanup['released'] = False
                 (old / 'loop-cleanup-0.json').write_text(json.dumps(cleanup))
                 self.assertIsNone(presentation_run.reusable_runtime_image(runs, identifier, info.st_size))
@@ -170,7 +506,13 @@ class PresentationTransfer(unittest.TestCase):
     def test_runtime_image_reuse_in_game_bootstrap(self):
         self.bootstrap('game', reuse_image=True)
 
-    def bootstrap(self, mode, *, corrupt_release=False, reuse_image=False):
+    def test_compressed_game_bootstrap_defers_runtime_checkout(self):
+        self.bootstrap('game', reuse_image=True, compressed=True)
+
+    def test_recorded_game_refuses_automatic_runtime_image_copy(self):
+        self.bootstrap('game', refuse_copy=True)
+
+    def bootstrap(self, mode, *, corrupt_release=False, reuse_image=False, refuse_copy=False, compressed=False):
         with tempfile.TemporaryDirectory() as temp, patch.object(device_run, 'SD2', Path(temp)):
             root = Path(temp)
             installed = root / 'installed'
@@ -186,6 +528,12 @@ r=json.loads(Path(sys.argv[1]).read_text())
 root=Path(r['root'])
 assert os.environ['RC_SAVE_DIR']=='0' and os.environ['RC_CACHE']=='0'
 assert 'LD_PRELOAD' not in os.environ
+if 'game_image' in r:
+ src=Path(r['runtime_image_source']); dst=Path(r['image'])
+ assert src.is_file() and not dst.exists()
+ os.rename(src,dst)
+ (root/'runtime-image-reuse.json').write_text(json.dumps({'source':str(src),'destination':str(dst),'copied_bytes':0}))
+ (root/'game-image-result.json').write_text(json.dumps({'passed':True}))
 if 'game' in r:
  assert r['arguments']==['--data-dir',r['game']['dataset']]
  assert r['memory_limit_bytes']==600*1024**2 and r['graphics'] is True
@@ -199,15 +547,18 @@ else:
  else:
   assert Path(r['arguments'][3]).parent==root
 (root/'client.log').write_text('synthetic transport fixture; no GPU')
-(root/'controller-result.json').write_text(json.dumps({'passed':True}))
+(root/'controller-result.json').write_text(json.dumps({'passed':True,'game_image_clean':True}))
 """
             release_requests = {}
             application = 'game' if mode == 'game' else 'probe'
             for prefix, kind, contents in [
-                (application, 'handheld-engine-candidate' if mode == 'game' else egl.KIND if mode == 'egl' else surface.KIND, {'rerac.aarch64' if mode == 'game' else mode + '-probe.aarch64': b'synthetic application'}),
-                ('runtime', presentation.KIND, {'seatd.aarch64': b'synthetic seatd', 'runtime/launch.py': program.encode()}),
+                (application, 'handheld-engine-squashfs-candidate' if compressed else 'handheld-engine-candidate' if mode == 'game' else egl.KIND if mode == 'egl' else surface.KIND, {'game.squashfs' if compressed else 'rerac.aarch64' if mode == 'game' else mode + '-probe.aarch64': b'synthetic application'}),
+                ('runtime', presentation.KIND, {'seatd.aarch64': b'synthetic seatd', 'runtime/launch.py': program.encode(), **({'runtime/game_image.py': program.encode()} if compressed else {})}),
             ]:
-                contents['build-info.json'] = json.dumps({'kind': kind, 'features': ['rc-engine/vertex-data-textures'] if prefix == 'game' else [], 'capabilities': ['x11-selection-v1', 'global-egl-loader-v1', presentation.X11_CAPABILITY, presentation.SURFACE_CAPABILITY, presentation.MOUNT_NET_CAPABILITY, presentation.CLEANUP_CAPABILITY, presentation.MEMORY_CAPABILITY, presentation.GAME_CAPABILITY, presentation.GAME_STARTUP_CAPABILITY]}).encode()
+                info = {'kind': kind, 'features': ['rc-engine/vertex-data-textures'] if prefix == 'game' else [], 'capabilities': ['x11-selection-v1', 'global-egl-loader-v1', presentation.X11_CAPABILITY, presentation.SURFACE_CAPABILITY, presentation.MOUNT_NET_CAPABILITY, presentation.CLEANUP_CAPABILITY, presentation.MEMORY_CAPABILITY, presentation.GAME_CAPABILITY, presentation.GAME_STARTUP_CAPABILITY, presentation.COMPRESSED_GAME_CAPABILITY]}
+                if compressed and prefix == 'game':
+                    info.update(files={'game.squashfs': {}}, image_entrypoint='rerac.aarch64', compression='gzip', original_executable={'sha256': 'a' * 64})
+                contents['build-info.json'] = json.dumps(info).encode()
                 files = {name: {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'executable': name.endswith('.aarch64')} for name, data in contents.items()}
                 identifier = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
                 release = root / 'rerac/lab/releases' / ('sha256-' + identifier)
@@ -246,6 +597,10 @@ else:
                 (dataset / 'dataset.json').write_text(json.dumps({'kind': 'rerac-immutable-device-dataset', **data}))
                 request.update(workload_kind='game', dataset=data, level=1,
                                exploratory_session='synthetic-session')
+                if compressed:
+                    request['reuse_recorded_inputs'] = True
+                if refuse_copy:
+                    request['reuse_recorded_inputs'] = True
             else:
                 request['probe_kind'] = mode
             original = {'exists': True, 'value': 'muxfrontend\n', 'inode': 12, 'device': 34}
@@ -262,6 +617,12 @@ else:
                         installed_game = root / 'rerac/lab/releases' / ('sha256-' + request['game_release_id'])
                         (installed_game / 'rerac.aarch64').write_bytes(b'changed installed binary')
                         with patch.object(presentation_run.subprocess, 'Popen') as controller, self.assertRaisesRegex(ValueError, 'Existing release content differs'):
+                            presentation_run.execute(request, lambda: {}, helpers, deploy_run.__dict__, lambda *_: original, fixture_run.__dict__)
+                        controller.assert_not_called()
+                        self.assertFalse(helpers['run_path'](request['run_id']).exists())
+                        return
+                    if refuse_copy:
+                        with patch.object(presentation_run.subprocess, 'Popen') as controller, self.assertRaisesRegex(ValueError, 'refusing an automatic 55 MB copy'):
                             presentation_run.execute(request, lambda: {}, helpers, deploy_run.__dict__, lambda *_: original, fixture_run.__dict__)
                         controller.assert_not_called()
                         self.assertFalse(helpers['run_path'](request['run_id']).exists())

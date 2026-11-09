@@ -66,6 +66,7 @@ class NativeReplayIntegrity(unittest.TestCase):
             render.compare(self.evidence / 'comparison', folder, folder)
 
     def test_missing_profiler_fails_before_source_freeze_or_build(self):
+        (self.evidence / 'profile').mkdir()
         with patch.object(render.shutil, 'which', return_value=None), patch.object(render, 'freeze_source') as freeze, self.assertRaisesRegex(ValueError, 'container-local heaptrack'):
             render.native(self.evidence / 'profile', self.root, 1, profile_allocations=True)
         freeze.assert_not_called()
@@ -107,6 +108,45 @@ class NativeReplayIntegrity(unittest.TestCase):
 
 
 class NativeRenderDispatch(unittest.TestCase):
+    def test_capture_never_inherits_render_profiler_and_forwards_trim_policy(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as temp:
+                run = Path(temp)
+                candidate = run / 'candidate'
+                candidate.mkdir()
+                environment = {'RC_RENDER_DIAG': '1', 'RC_DEFER_LATE_PIPELINE_TRIMS': '1',
+                               'RERAC_NATIVE_SPATIAL_MOBY_PALETTE': '0'}
+                if enabled:
+                    environment['RERAC_NATIVE_DEFER_LATE_PIPELINE_TRIMS'] = '1'
+                info = {'kind': 'native-integer-vertex-data-candidate', 'profile_sha256': 'fake'}
+                with patch.dict('os.environ', environment, clear=True), \
+                     patch.object(render, 'freeze_source'), \
+                     patch.object(render, 'native_stage', return_value=(candidate, info, None, None)), \
+                     patch.object(render, 'sha256', return_value='fake'), \
+                     patch.object(render, 'run_logged', side_effect=RuntimeError('capture command built')) as launch:
+                    with self.assertRaisesRegex(RuntimeError, 'capture command built'):
+                        render.native(run, run, 15, candidate=candidate)
+                child = launch.call_args.kwargs['env']
+                self.assertEqual(child['RC_RENDER_DIAG'], '0')
+                self.assertEqual(child['RC_SPATIAL_MOBY_PALETTE'], '0')
+                self.assertEqual(child.get('RC_DEFER_LATE_PIPELINE_TRIMS'), '1' if enabled else None)
+                receipt = json.loads((run / 'render-command.json').read_text())
+                self.assertEqual(receipt['environment']['RC_RENDER_DIAG'], '0')
+
+    def test_native_planet_policy_requires_valid_preset_masks(self):
+        self.assertIsNone(render.native_planet_policy({}))
+        self.assertEqual(render.native_planet_policy({'RERAC_NATIVE_TIE_PLANET_CAPS': '1',
+            'RERAC_NATIVE_PLANET_POLICY': '1:260:256:128'}), '1:260:256:128')
+        for value in ('2:0:0:0', '1:-1:0:0', '1:524288:0:0', '1:0:1:0', 'bad'):
+            with self.assertRaises(ValueError):
+                render.native_planet_policy({'RERAC_NATIVE_TIE_PLANET_CAPS': '1', 'RERAC_NATIVE_PLANET_POLICY': value})
+        with self.assertRaises(ValueError):
+            render.native_planet_policy({'RERAC_NATIVE_PLANET_POLICY': '1:0:0:0'})
+        self.assertIsNone(render.native_planet_policy_error(None, ''))
+        self.assertIsNone(render.native_planet_policy_error('1:0:0:0', 'planet performance policy: 1:0:0:0\n'))
+        self.assertIsNotNone(render.native_planet_policy_error('1:0:0:0', 'planet performance policy: 1:0:0:00\n'))
+        self.assertIsNotNone(render.native_planet_policy_error('1:0:0:0', ''))
+
     def test_old_frozen_binary_cannot_silently_ignore_lower_resolution(self):
         options = {'height':192, 'aa':'off', 'shadows':False, 'threads':1}
         log = 'display: initial window 640x480, game frame 640x480\ngraphics: GraphicsSettings { aa: Off, hud: Original }\nshadows: off (RC_SHADOWS)\n'

@@ -68,6 +68,13 @@ use std::collections::HashMap;
 /// `RC_SEA=0` turns the sea drawing off.
 pub fn enabled() -> bool { !std::env::var("RC_SEA").is_ok_and(|v| v.trim() == "0") }
 
+fn grid_height_policy(override_value: Option<&str>, planet_performance: bool) -> bool {
+    match override_value {
+        Some(value) => value == "1",
+        None => planet_performance,
+    }
+}
+
 /// The effect draws of the after-ties list: before every other effect.
 const TIES_BIAS: f32 = -2.0e6;
 /// The list-1 sea draws: just before the other list-1 callbacks (crate::fx_draw).
@@ -220,7 +227,7 @@ struct Group {
     fog: TfragFog,
     bias: f32,
     prims: PrimBuf,
-    grid: Option<(GridKey, bool)>,
+    grid: Option<(RetainedKey, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,8 +239,76 @@ struct GridKey {
     visible: Vec<usize>,
 }
 
-fn reusable_grid(key: &GridKey, previous: Option<&GridKey>, mesh_exists: bool) -> bool {
-    !key.visible.is_empty() && previous == Some(key) && mesh_exists
+/// A pool pass retains its last published scroll/alpha within the explicit
+/// reduced-animation cadence. The callback owner and pass prevent slot reuse
+/// from displaying another pool's geometry when visibility changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PoolKey {
+    port: usize,
+    owner: usize,
+    pass: u8,
+    bucket: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetainedKey { Grid(GridKey), Pool(PoolKey), PoolStatic(PoolStaticKey), Ocean(OceanSlotKey) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PoolStaticKey { port: usize, owner: usize, pass: u8 }
+
+#[cfg(feature = "vertex-data-textures")]
+const POOL_BANK_CAPACITY: usize = 256;
+
+#[cfg(feature = "vertex-data-textures")]
+fn pool_uv_value_safe(value: f32) -> bool {
+    value.is_finite() && value.abs() <= 1_000_000.0 && (value == 0.0 || value.abs() >= 1.0e-12)
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn pool_motion(scroll: [f32; 2], alpha: Option<u8>) -> [f32; 4] {
+    [scroll[0], scroll[1], alpha.map_or(-1.0, |a| a as f32 / 128.0), 0.0]
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn update_pool_motion(values: &mut [[f32; 4]], stamps: &mut [Option<PoolKey>], slot: usize, stamp: PoolKey, motion: [f32; 4], force: bool) -> bool {
+    if !force && stamps[slot].as_ref() == Some(&stamp) { return false; }
+    let changed = values[slot].map(f32::to_bits) != motion.map(f32::to_bits);
+    values[slot] = motion;
+    stamps[slot] = Some(stamp);
+    changed
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OceanSlotKey { port: usize, owner: usize, pass: usize, generation: u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OceanKey {
+    port: usize, owner: usize, bucket: u64,
+    pvars: [u8; 0x30], camera: [u32; 3], rows: [[u32; 3]; 2], surface: bool,
+}
+
+#[derive(Clone)]
+struct OceanCached { key: OceanKey, generation: u64, passes: Vec<(usize, bool)> }
+
+fn reusable_ocean(cached: &OceanCached, key: &OceanKey, mut slot_is_live: impl FnMut(usize, &OceanSlotKey) -> bool) -> bool {
+    cached.key == *key && cached.passes.iter().enumerate().all(|(pass, _)| {
+        slot_is_live(pass, &OceanSlotKey { port: key.port, owner: key.owner, pass, generation: cached.generation })
+    })
+}
+
+fn reusable_grid(key: &GridKey, previous: Option<&GridKey>, mesh_exists: bool, uniform_height: bool) -> bool {
+    !key.visible.is_empty() && mesh_exists && previous.is_some_and(|old|
+        old.port == key.port && old.scale == key.scale && old.alpha == key.alpha && old.visible == key.visible
+            && (uniform_height || old.z == key.z))
+}
+
+fn reusable_pool(key: &PoolKey, previous: Option<&RetainedKey>, mesh_exists: bool, half_rate: bool, old_tick: Option<u64>, tick: u64) -> bool {
+    half_rate && old_tick.is_some_and(|old| tick >= old) && mesh_exists
+        && matches!(previous, Some(RetainedKey::Pool(old)) if old == key)
+}
+
+fn invalidate_rewound_keys(keys: &mut Vec<Option<RetainedKey>>, old_tick: Option<u64>, tick: u64) {
+    if old_tick.is_some_and(|old| tick < old) { keys.clear(); }
 }
 
 /// The ocean's pieces for one callback (module doc), `rows` = the camera's forward and left rows (game space).
@@ -383,6 +458,15 @@ fn strip_prims(strips: &[rc_formats::sea::StripMesh], scroll: [f32; 2], alpha: O
     b
 }
 
+#[cfg(feature = "vertex-data-textures")]
+fn pool_base_prims(strips: &[rc_formats::sea::StripMesh]) -> PrimBuf {
+    let mut b = PrimBuf::default();
+    for s in strips {
+        b.strip(s.pos.iter().zip(&s.st).zip(&s.rgba).map(|((p, st), c)| (*p, *st, *c)));
+    }
+    b
+}
+
 /// The draw groups of one liquid mesh set (`rc_game::water::sea::MeshSet`), one per pass in order: a FIX 0x80 pass
 /// (`(Cs − Cd)·1 + Cd = Cs`, Z written) as an opaque world surface, a lower FIX as a display-blend effect with
 /// `As = FIX` (the texture's alpha forced to 0x80, the vertex alpha = FIX) on top of it (Z test GEQUAL: the same
@@ -420,7 +504,17 @@ struct SeaDraw {
     anim_images: HashMap<GridAnim, Handle<Image>>,
     anim_ticks: HashMap<GridAnim, u64>,
     grid_owner: Option<std::sync::Weak<rc_game::water::world::LevelWaterData>>,
-    grid_keys: Vec<Option<GridKey>>,
+    grid_keys: Vec<Option<RetainedKey>>,
+    oceans: HashMap<(usize, usize), OceanCached>,
+    ocean_generation: u64,
+    #[cfg(feature = "vertex-data-textures")]
+    pool_bank: Option<Handle<crate::render_data::ShaderBuffer>>,
+    #[cfg(feature = "vertex-data-textures")]
+    pool_values: Vec<[f32; 4]>,
+    #[cfg(feature = "vertex-data-textures")]
+    pool_stamps: Vec<Option<PoolKey>>,
+    #[cfg(feature = "vertex-data-textures")]
+    pool_uv_safe: HashMap<(usize, usize, u8), bool>,
     drawn: Option<u64>,
     pixels: Vec<u8>,
 }
@@ -481,6 +575,8 @@ fn draw(
     mut materials: ResMut<Assets<FxPrimMaterial>>,
     #[cfg(feature = "vertex-data-textures")]
     dummy_bank: Res<crate::fx_draw::FxDummyBank>,
+    #[cfg(feature = "vertex-data-textures")]
+    mut buffers: ResMut<Assets<crate::render_data::ShaderBuffer>>,
     mut vis: Query<&mut Visibility>,
     particles: Option<Res<crate::particle_render::ParticleSim>>,
 ) {
@@ -489,6 +585,15 @@ fn draw(
     let Some(cam_t) = cams.iter().next() else { return };
     let counter = p.game.counter;
     if st.drawn == Some(counter) { return; }
+    let previous_counter = st.drawn;
+    invalidate_rewound_keys(&mut st.grid_keys, previous_counter, counter);
+    if previous_counter.is_some_and(|old| counter < old) {
+        st.oceans.clear();
+        #[cfg(feature = "vertex-data-textures")]
+        st.pool_stamps.clear();
+        #[cfg(feature = "vertex-data-textures")]
+        st.pool_uv_safe.clear();
+    }
     st.drawn = Some(counter);
     let level_fog = fog.map(|f| f.uniform).unwrap_or_else(|| TfragFog::new(&level.0.fog));
     let missile = crate::visibomb_view::missile_view(play.as_deref());
@@ -501,6 +606,11 @@ fn draw(
     if !matches!((&st.grid_owner, &owner), (Some(old), Some(new)) if std::sync::Weak::ptr_eq(old, new)) {
         st.grid_owner = owner;
         st.grid_keys.clear();
+        st.oceans.clear();
+        #[cfg(feature = "vertex-data-textures")]
+        st.pool_stamps.clear();
+        #[cfg(feature = "vertex-data-textures")]
+        st.pool_uv_safe.clear();
     }
     let cbs = &p.svc.draw_callbacks;
     let view = crate::particle_render::bsphere_view(cam_t, particles.map_or_else(|| crate::particle_render::view_tans(None), |s| s.view_tan));
@@ -508,6 +618,37 @@ fn draw(
     let registered = cbs.ties.iter().map(|e| (true, e)).chain(cbs.list1.iter().map(|e| (false, e)));
     let mut groups: Vec<Group> = Vec::new();
     let half_rate = std::env::var("RC_HALF_RATE_SEA_ANIMATION").as_deref() == Ok("1");
+    // Optional reduced-detail water keeps the surface and its first moving
+    // layer but drops secondary shimmer and the duplicate scrolling overlay.
+    let simple_sea = std::env::var("RC_SIMPLE_SEA").as_deref() == Ok("1");
+    #[cfg(feature = "vertex-data-textures")]
+    let pool_bank_enabled = level.0.particles.level == 11 && half_rate
+        && std::env::var("RC_POOL_MOTION_BANK").as_deref() == Ok("1");
+    #[cfg(feature = "vertex-data-textures")]
+    let pool_bank = if pool_bank_enabled {
+        if st.pool_values.len() != POOL_BANK_CAPACITY { st.pool_values = vec![[0.0, 0.0, -1.0, 0.0]; POOL_BANK_CAPACITY]; }
+        if st.pool_bank.as_ref().is_none_or(|handle| buffers.get(handle).is_none()) {
+            use bevy::render::render_resource::BufferUsages;
+            let mut bank = crate::render_data::ShaderBuffer::new(bytemuck::cast_slice(&st.pool_values), RenderAssetUsages::default());
+            bank.buffer_description.usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
+            st.pool_bank = Some(buffers.add(bank));
+        }
+        st.pool_bank.clone()
+    } else { None };
+    #[cfg(feature = "vertex-data-textures")]
+    let mut pool_records: Vec<(usize, PoolKey, [f32; 4])> = Vec::new();
+    static HOLD_OCEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hold_ocean = level.0.particles.level == 11 && half_rate && *HOLD_OCEAN.get_or_init(|| std::env::var("RC_OCEAN_HOLD").as_deref() == Ok("1"));
+    static SKIP_POOL_L2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let skip_pool_l2 = level.0.particles.level == 11 && *SKIP_POOL_L2.get_or_init(|| std::env::var("RC_SEA_SKIP_POOL_L2").as_deref() == Ok("1"));
+    static GRID_HEIGHT_UNIFORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let uniform_grid_height = level.0.particles.level == 5 && *GRID_HEIGHT_UNIFORM.get_or_init(|| {
+        let override_value = std::env::var("RC_GRID_HEIGHT_UNIFORM").ok();
+        let preset = std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance");
+        let enabled = grid_height_policy(override_value.as_deref(), preset);
+        if enabled { println!("experimental: Rilgar liquid grid uses live uniform height"); }
+        enabled
+    });
     // The animated images of this tick, made once each.
     let mut made: Vec<GridAnim> = Vec::new();
     let mut anim = |a: GridAnim, st: &mut SeaDraw, images: &mut Assets<Image>| -> bool {
@@ -561,10 +702,17 @@ fn draw(
                 let key = GridKey { port, scale: gp.scale.to_bits(), z: run.z.to_bits(), alpha,
                     visible: visible_grid_blocks(&g.grid, run.z, cam) };
                 let slot = groups.len();
-                let retained = reusable_grid(&key, st.grid_keys.get(slot).and_then(Option::as_ref),
-                    st.slots.get(slot).and_then(Option::as_ref).is_some_and(|(_, mesh, _, _)| meshes.get(mesh).is_some()));
-                let prims = if retained { PrimBuf::default() } else { grid_prims(&g.grid, &g.module, gp.scale, run.z, alpha, cam) };
-                groups.push(Group { tex: Tex::Anim(ga), effect: (!opaque).then_some(Blend::Mix), fog: grid_fog, bias, prims, grid: Some((key, retained)) });
+                let old_grid = st.grid_keys.get(slot).and_then(Option::as_ref).and_then(|key| match key { RetainedKey::Grid(grid) => Some(grid), _ => None });
+                let grid_height = uniform_grid_height && run.z.is_finite();
+                let retained = reusable_grid(&key, old_grid,
+                    st.slots.get(slot).and_then(Option::as_ref).is_some_and(|(_, mesh, _, _)| meshes.get(mesh).is_some()), grid_height);
+                if grid_height && retained && old_grid.is_some_and(|old| old.z != key.z) {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| println!("Rilgar liquid grid: retained visible geometry across a live height change"));
+                }
+                let mut prims = if retained { PrimBuf::default() } else { grid_prims(&g.grid, &g.module, gp.scale, run.z, alpha, cam) };
+                if grid_height && !retained { prims.flatten_grid_height(); }
+                groups.push(Group { tex: Tex::Anim(ga), effect: (!opaque).then_some(Blend::Mix), fog: grid_fog, bias, prims, grid: Some((RetainedKey::Grid(key), retained)) });
                 // Level 9's lava meshes (317's callback `0x2ef750`): the flows before the grid, the grid-textured ones
                 // after it with its image, fog and FIX.
                 for (j, set) in g.extras.iter().enumerate() {
@@ -574,8 +722,47 @@ fn draw(
             }
             (SeaKind::Ocean, SeaData::Ocean(t)) => {
                 if m.pvars.len() < 0x30 { continue; }
-                for (j, (fxi, additive, prims)) in ocean_groups(&m.pvars, run, t, cam, rows).into_iter().enumerate() {
-                    groups.push(Group { tex: Tex::Fx(fxi, false), effect: Some(Blend::of(additive)), fog: level_fog, bias: bias + j as f32 * 0.25, prims, grid: None });
+                if !hold_ocean || !run.sea_z.is_finite() || !cam.into_iter().chain(rows.into_iter().flatten()).all(f32::is_finite) {
+                    for (j, (fxi, additive, prims)) in ocean_groups(&m.pvars, run, t, cam, rows).into_iter().enumerate() {
+                        groups.push(Group { tex: Tex::Fx(fxi, false), effect: Some(Blend::of(additive)), fog: level_fog, bias: bias + j as f32 * 0.25, prims, grid: None });
+                    }
+                    continue;
+                }
+                // Keep camera and pvars exact, and check the live surface gate;
+                // only visual bob/scroll/color can be held for up to 3 ticks.
+                let fade_off = gs::ocean_pvar::FADE;
+                let fade = f32::from_le_bytes(m.pvars[fade_off..fade_off + 4].try_into().unwrap());
+                let surface = (1.0 - (cam[2] - run.sea_z) / fade).min(1.0) >= 0.0;
+                let key = OceanKey { port, owner: id, bucket: counter / 4,
+                    pvars: m.pvars[..0x30].try_into().unwrap(), camera: cam.map(f32::to_bits),
+                    rows: rows.map(|row| row.map(f32::to_bits)), surface };
+                let cached = st.oceans.get(&(port, id));
+                let start = groups.len();
+                let reusable = cached.as_ref().is_some_and(|cached| reusable_ocean(cached, &key, |pass, slot_key| {
+                    let slot = start + pass;
+                    matches!(st.grid_keys.get(slot).and_then(Option::as_ref), Some(RetainedKey::Ocean(old)) if old == slot_key)
+                        && st.slots.get(slot).and_then(Option::as_ref).is_some_and(|(_, mesh, _, _)| meshes.get(mesh).is_some())
+                }));
+                if reusable {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| println!("experimental: retaining Pokitaru ocean meshes within four-tick cadence"));
+                    let cached = cached.unwrap();
+                    for (j, (fxi, additive)) in cached.passes.iter().copied().enumerate() {
+                        let slot_key = OceanSlotKey { port, owner: id, pass: j, generation: cached.generation };
+                        groups.push(Group { tex: Tex::Fx(fxi, false), effect: Some(Blend::of(additive)), fog: level_fog,
+                            bias: bias + j as f32 * 0.25, prims: PrimBuf::default(), grid: Some((RetainedKey::Ocean(slot_key), true)) });
+                    }
+                } else {
+                    let ocean = ocean_groups(&m.pvars, run, t, cam, rows);
+                    let passes = ocean.iter().map(|(fxi, additive, _)| (*fxi, *additive)).collect();
+                    st.ocean_generation = st.ocean_generation.wrapping_add(1);
+                    let generation = st.ocean_generation;
+                    st.oceans.insert((port, id), OceanCached { key: key.clone(), generation, passes });
+                    for (j, (fxi, additive, prims)) in ocean.into_iter().enumerate() {
+                        let slot_key = OceanSlotKey { port, owner: id, pass: j, generation };
+                        groups.push(Group { tex: Tex::Fx(fxi, false), effect: Some(Blend::of(additive)), fog: level_fog,
+                            bias: bias + j as f32 * 0.25, prims, grid: Some((RetainedKey::Ocean(slot_key), false)) });
+                    }
                 }
             }
             (SeaKind::Hoven, SeaData::Hoven(h)) => {
@@ -603,22 +790,50 @@ fn draw(
                 // two FIX passes while its alpha is up) and L2 behind B's camera gate, L1's two scrolls always.
                 let (pr, tex) = (&run.pool, pm.fx.map(|t| t as usize));
                 let full = gs::pool_drawn(pm, &m.pvars, &p.svc.volumes, cam);
-                let mut passes: Vec<(Tex, Blend, PrimBuf)> = Vec::new();
+                let mut passes = Vec::new();
                 if full {
                     // L0: `ALPHA 0x44`, or (1649) `FIX << 32 | 0x64` drawn as the mix with As = FIX.
-                    passes.push((Tex::Fx(tex[0], d.l0_fix.is_some()), Blend::Mix, strip_prims(&d.layers[0], pr.l0[0], d.l0_fix)));
-                    if pr.alpha != 0 {
+                    passes.push((Tex::Fx(tex[0], d.l0_fix.is_some()), Blend::Mix, &d.layers[0], pr.l0[0], d.l0_fix, 0));
+                    if !simple_sea && pr.alpha != 0 {
                         for k in 0..2 {
                             let fix = gs::pool_fix(d.fix[k], pr.alpha);
                             let blend = if pm.shimmer[k].0 { Blend::Add } else { Blend::Sub };
-                            passes.push((Tex::Fx(tex[1], true), blend, strip_prims(&d.layers[0], pr.l0[1 + k], Some(fix))));
+                            passes.push((Tex::Fx(tex[1], true), blend, &d.layers[0], pr.l0[1 + k], Some(fix), 1 + k as u8));
                         }
                     }
                 }
-                for k in 0..2 { passes.push((Tex::Fx(tex[2], false), Blend::Add, strip_prims(&d.layers[1], pr.l1[k], None))); }
-                if full { passes.push((Tex::Fx(tex[3], false), Blend::Add, strip_prims(&d.layers[2], pr.l2, None))); }
-                for (j, (t, b, prims)) in passes.into_iter().enumerate() {
-                    groups.push(Group { tex: t, effect: Some(b), fog: level_fog, bias: bias + j as f32 * 0.25, prims, grid: None });
+                for k in 0..if simple_sea { 1 } else { 2 } { passes.push((Tex::Fx(tex[2], false), Blend::Add, &d.layers[1], pr.l1[k], None, 3 + k as u8)); }
+                if full && !skip_pool_l2 {
+                    passes.push((Tex::Fx(tex[3], false), Blend::Add, &d.layers[2], pr.l2, None, 5));
+                } else if full {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| println!("experimental: skipping the pool sea L2 additive layer"));
+                }
+                for (j, (t, b, strips, scroll, alpha, pass)) in passes.into_iter().enumerate() {
+                    let slot = groups.len();
+                    let pool_key = PoolKey { port, owner: id, pass, bucket: counter / 4 };
+                    #[cfg(feature = "vertex-data-textures")]
+                    let banked = pool_bank.is_some() && slot < POOL_BANK_CAPACITY && scroll.into_iter().all(pool_uv_value_safe)
+                        && *st.pool_uv_safe.entry((port, id, pass)).or_insert_with(|| strips.iter()
+                            .flat_map(|strip| strip.st.iter().flatten()).copied().all(pool_uv_value_safe));
+                    #[cfg(not(feature = "vertex-data-textures"))]
+                    let banked = false;
+                    let key = if banked { RetainedKey::PoolStatic(PoolStaticKey { port, owner: id, pass }) }
+                        else { RetainedKey::Pool(pool_key.clone()) };
+                    let mesh_exists = st.slots.get(slot).and_then(Option::as_ref).is_some_and(|(_, mesh, _, _)| meshes.get(mesh).is_some());
+                    let retained = if banked { mesh_exists && st.grid_keys.get(slot).and_then(Option::as_ref) == Some(&key) }
+                        else { reusable_pool(&pool_key, st.grid_keys.get(slot).and_then(Option::as_ref), mesh_exists, half_rate, previous_counter, counter) };
+                    #[cfg(feature = "vertex-data-textures")]
+                    if banked {
+                        pool_records.push((slot, pool_key, pool_motion(scroll, alpha)));
+                    }
+                    let prims = if retained { PrimBuf::default() } else if banked {
+                        #[cfg(feature = "vertex-data-textures")]
+                        { pool_base_prims(strips) }
+                        #[cfg(not(feature = "vertex-data-textures"))]
+                        { unreachable!() }
+                    } else { strip_prims(strips, scroll, alpha) };
+                    groups.push(Group { tex: t, effect: Some(b), fog: level_fog, bias: bias + j as f32 * 0.25, prims, grid: Some((key, retained)) });
                 }
             }
             (SeaKind::TwoTex(_) | SeaKind::EnvOverlay | SeaKind::Reflect(_), SeaData::Meshes(set)) => {
@@ -629,7 +844,15 @@ fn draw(
     }
     // Show the groups in slots 0.., hide the rest.
     let n = groups.len();
+    #[cfg(feature = "vertex-data-textures")]
+    let mut pool_records = pool_records.into_iter().peekable();
+    #[cfg(feature = "vertex-data-textures")]
+    let mut pool_bank_dirty = false;
     for (k, g) in groups.into_iter().enumerate() {
+        #[cfg(feature = "vertex-data-textures")]
+        let pool_record = if pool_records.peek().is_some_and(|(slot, _, _)| *slot == k) { pool_records.next() } else { None };
+        #[cfg(feature = "vertex-data-textures")]
+        let pool_scroll = pool_record.is_some();
         if st.grid_keys.len() <= k { st.grid_keys.resize_with(k + 1, || None); }
         let (grid_key, retained) = match g.grid { Some((key, retained)) => (Some(key), retained), None => (None, false) };
         if grid_key.is_none() { st.grid_keys[k] = None; }
@@ -640,9 +863,24 @@ fn draw(
         if st.slots.len() <= k { st.slots.push(None); }
         let (Some(img), false) = (img, !retained && g.prims.is_empty()) else {
             hide(&mut vis, &mut st.slots[k]);
+            #[cfg(feature = "vertex-data-textures")]
+            if k < st.pool_stamps.len() { st.pool_stamps[k] = None; }
             continue;
         };
-        let params = match g.effect { None => FxPrimParams::opaque(), Some(Blend::Sub) => FxPrimParams::subtract(), Some(b) => FxPrimParams::blend(b == Blend::Add) };
+        #[cfg(feature = "vertex-data-textures")]
+        if let Some((slot, stamp, motion)) = pool_record {
+            if st.pool_stamps.len() != POOL_BANK_CAPACITY { st.pool_stamps.resize_with(POOL_BANK_CAPACITY, || None); }
+            pool_bank_dirty |= update_pool_motion(&mut st.pool_values, &mut st.pool_stamps, slot, stamp, motion, !retained);
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| println!("experimental: pool sea uses a shared animation bank"));
+        } else if k < st.pool_stamps.len() { st.pool_stamps[k] = None; }
+        let mut params = match g.effect { None => FxPrimParams::opaque(), Some(Blend::Sub) => FxPrimParams::subtract(), Some(b) => FxPrimParams::blend(b == Blend::Add) };
+        #[cfg(feature = "vertex-data-textures")]
+        if pool_scroll { params.misc.z = k as f32; }
+        let grid_height = uniform_grid_height && matches!(&grid_key, Some(RetainedKey::Grid(key)) if f32::from_bits(key.z).is_finite());
+        if let Some(RetainedKey::Grid(key)) = &grid_key {
+            if grid_height { params.misc.z = f32::from_bits(key.z); }
+        }
         let effect = g.effect.is_some();
         if let Some((e, mesh, mat, shown)) = &mut st.slots[k] {
             if !retained {
@@ -650,13 +888,27 @@ fn draw(
                 g.prims.update(&mut meshes, mesh);
                 st.grid_keys[k] = if exists { grid_key } else { None };
             }
-            let need = materials.get(&*mat).is_none_or(|m| m.texture != img || m.params.misc != params.misc || m.fog != g.fog || m.order != g.bias);
+            let need = materials.get(&*mat).is_none_or(|m| m.texture != img || m.params.misc != params.misc
+                || (grid_height && m.params.misc.z.to_bits() != params.misc.z.to_bits())
+                || m.grid_height != grid_height || m.fog != g.fog || m.order != g.bias
+                || {
+                    #[cfg(feature = "vertex-data-textures")]
+                    { m.pool_scroll != pool_scroll || m.vertex_bank != *if pool_scroll { pool_bank.as_ref().unwrap() } else { &dummy_bank.0 } }
+                    #[cfg(not(feature = "vertex-data-textures"))]
+                    { false }
+                });
             if need {
                 if let Some(mut m) = materials.get_mut(&*mat) {
                     m.texture = img;
                     m.params = params;
+                    m.grid_height = grid_height;
                     m.fog = g.fog;
                     m.order = g.bias;
+                    #[cfg(feature = "vertex-data-textures")]
+                    {
+                        m.pool_scroll = pool_scroll;
+                        m.vertex_bank = if pool_scroll { pool_bank.as_ref().unwrap().clone() } else { dummy_bank.0.clone() };
+                    }
                 }
             }
             let mut ec = commands.entity(*e);
@@ -670,11 +922,15 @@ fn draw(
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
         g.prims.write(&mut mesh);
         let mesh = meshes.add(mesh);
-        let mat = materials.add(FxPrimMaterial { texture: img, fog: g.fog, params, order: g.bias,
+        let mat = materials.add(FxPrimMaterial { texture: img, fog: g.fog, params, grid_height, order: g.bias,
             #[cfg(feature = "vertex-data-textures")]
-            vertex_bank: dummy_bank.0.clone(),
+            vertex_bank: if pool_scroll { pool_bank.as_ref().unwrap().clone() } else { dummy_bank.0.clone() },
             #[cfg(feature = "vertex-data-textures")]
             retained: false,
+            #[cfg(feature = "vertex-data-textures")]
+            large_bank: false,
+            #[cfg(feature = "vertex-data-textures")]
+            pool_scroll,
         });
         let mut ec = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::IDENTITY, NoFrustumCulling, Visibility::Inherited, Name::new(format!("sea draw {k}"))));
         if effect { ec.insert(DisplayEffect); }
@@ -682,6 +938,12 @@ fn draw(
         st.grid_keys[k] = grid_key;
     }
     for s in st.slots.iter_mut().skip(n) { hide(&mut vis, s); }
+    #[cfg(feature = "vertex-data-textures")]
+    if pool_bank_dirty {
+        if let Some(mut bank) = pool_bank.as_ref().and_then(|handle| buffers.get_mut(handle)) {
+            bank.data = Some(bytemuck::cast_slice(&st.pool_values).to_vec());
+        }
+    }
 }
 
 fn hide(vis: &mut Query<&mut Visibility>, s: &mut Option<Slot>) {
@@ -694,6 +956,86 @@ fn hide(vis: &mut Query<&mut Visibility>, s: &mut Option<Slot>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_height_policy_respects_preset_and_explicit_overrides() {
+        assert!(!grid_height_policy(None, false));
+        assert!(grid_height_policy(None, true));
+        assert!(grid_height_policy(Some("1"), false));
+        assert!(!grid_height_policy(Some("0"), true));
+        assert!(!grid_height_policy(Some("invalid"), true));
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn shared_pool_motion_tracks_cadence_owner_and_alpha() {
+        assert!(pool_uv_value_safe(0.0) && pool_uv_value_safe(-15.5));
+        assert!(!pool_uv_value_safe(f32::NAN) && !pool_uv_value_safe(f32::INFINITY));
+        assert!(!pool_uv_value_safe(f32::MIN_POSITIVE) && !pool_uv_value_safe(1_000_001.0));
+        let mut values = vec![[0.0, 0.0, -1.0, 0.0]; 2];
+        let mut stamps = vec![None; 2];
+        let key = PoolKey { port: 3, owner: 7, pass: 2, bucket: 5 };
+        let m = pool_motion([0.75, -0.25], Some(128));
+        assert_eq!(m, [0.75, -0.25, 1.0, 0.0]);
+        assert!(update_pool_motion(&mut values, &mut stamps, 0, key.clone(), m, false));
+        assert!(!update_pool_motion(&mut values, &mut stamps, 0, key.clone(), pool_motion([9.0, 9.0], Some(0)), false));
+        assert_eq!(values[0], m, "motion holds within the bucket");
+        assert!(update_pool_motion(&mut values, &mut stamps, 0, key.clone(), pool_motion([9.0, 9.0], Some(0)), true));
+        assert_eq!(values[0], [9.0, 9.0, 0.0, 0.0], "rebuilt geometry publishes live motion");
+        let mut next = key.clone(); next.bucket += 1;
+        assert!(update_pool_motion(&mut values, &mut stamps, 0, next.clone(), pool_motion([-1.0, 2.0], None), false));
+        assert_eq!(values[0], [-1.0, 2.0, -1.0, 0.0]);
+        next.owner += 1;
+        assert!(update_pool_motion(&mut values, &mut stamps, 0, next, pool_motion([0.0; 2], Some(255)), false));
+        assert_eq!(values[0][2], 255.0 / 128.0);
+        assert!(update_pool_motion(&mut values, &mut stamps, 1, key, pool_motion([0.0; 2], Some(0)), false));
+        assert_eq!(values[1][2], 0.0, "slot reassignment has its own motion");
+    }
+
+    #[test]
+    fn ocean_reuse_requires_matching_geometry_inputs_and_every_owned_mesh() {
+        let key = OceanKey { port: 3, owner: 7, bucket: 5, pvars: [0; 0x30], camera: [0; 3], rows: [[0; 3]; 2], surface: true };
+        let cached = OceanCached { key: key.clone(), generation: 19, passes: vec![(4, false), (5, true)] };
+        let slots = [OceanSlotKey { port: 3, owner: 7, pass: 0, generation: 19 },
+            OceanSlotKey { port: 3, owner: 7, pass: 1, generation: 19 }];
+        let live = |pass: usize, expected: &OceanSlotKey| slots.get(pass) == Some(expected);
+        assert!(reusable_ocean(&cached, &key, live));
+        assert!(!reusable_ocean(&cached, &key, |pass, expected| pass != 1 && live(pass, expected)));
+        assert!(!reusable_ocean(&OceanCached { generation: 20, ..cached.clone() }, &key, live));
+        assert!(!reusable_ocean(&cached, &key, |pass, expected| slots.get(1 - pass) == Some(expected)), "shifted passes must rebuild");
+        let mut disappeared = cached.clone();
+        disappeared.key.surface = false;
+        disappeared.generation = 20;
+        assert!(!reusable_ocean(&disappeared, &key, live), "surface reappearance must rebuild");
+        let mut changes = Vec::new();
+        let mut next = key.clone(); next.port += 1; changes.push(next);
+        let mut next = key.clone(); next.owner += 1; changes.push(next);
+        let mut next = key.clone(); next.bucket += 1; changes.push(next);
+        let mut next = key.clone(); next.pvars[7] = 1; changes.push(next);
+        let mut next = key.clone(); next.camera[0] = 1; changes.push(next);
+        let mut next = key.clone(); next.rows[1][2] = 1; changes.push(next);
+        let mut next = key.clone(); next.surface = false; changes.push(next);
+        for changed in changes { assert!(!reusable_ocean(&cached, &changed, live)); }
+    }
+
+    #[test]
+    fn pool_reuse_tracks_owner_pass_cadence_and_resets() {
+        let key = PoolKey { port: 2, owner: 7, pass: 3, bucket: 5 };
+        let old = RetainedKey::Pool(key.clone());
+        assert!(reusable_pool(&key, Some(&old), true, true, Some(20), 21));
+        assert!(!reusable_pool(&key, Some(&old), true, false, Some(20), 21));
+        assert!(!reusable_pool(&key, Some(&old), false, true, Some(20), 21));
+        assert!(!reusable_pool(&key, Some(&old), true, true, Some(21), 20));
+        assert!(!reusable_pool(&key, Some(&old), true, true, None, 21));
+        for changed in [PoolKey { owner: 8, ..key.clone() }, PoolKey { pass: 4, ..key.clone() }, PoolKey { bucket: 6, ..key.clone() }] {
+            assert!(!reusable_pool(&changed, Some(&old), true, true, Some(20), 21));
+        }
+        // A pass can be absent during the rewind and return in the same
+        // bucket; no stale key from the old timeline may survive.
+        let mut keys = vec![Some(old)];
+        invalidate_rewound_keys(&mut keys, Some(23), 20);
+        assert!(keys.is_empty());
+    }
 
     #[test]
     fn half_rate_animation_updates_on_first_bucket_change_and_reset() {
@@ -717,9 +1059,12 @@ mod tests {
         assert_eq!(visible_grid_blocks(&grid, 0.0, [70.0, 35.0, 0.0]), vec![0, 1]);
         assert_eq!(visible_grid_blocks(&grid, 0.0, [85.0, 35.0, 0.0]), vec![1]); // strict distance boundary
         let key = GridKey { port: 0, scale: 1.0f32.to_bits(), z: 0.0f32.to_bits(), alpha: 32, visible: vec![0] };
-        assert!(reusable_grid(&key, Some(&key), true));
-        assert!(!reusable_grid(&key, Some(&key), false));
-        assert!(!reusable_grid(&key, None, true));
+        assert!(reusable_grid(&key, Some(&key), true, false));
+        assert!(!reusable_grid(&key, Some(&key), false, false));
+        assert!(!reusable_grid(&key, None, true, false));
+        let shifted = GridKey { z: 1.0f32.to_bits(), ..key.clone() };
+        assert!(reusable_grid(&shifted, Some(&key), true, true), "live uniform height permits reuse");
+        assert!(!reusable_grid(&shifted, Some(&key), false, true), "missing mesh still rebuilds");
         for changed in [
             GridKey { port: 1, ..key.clone() },
             GridKey { scale: 2.0f32.to_bits(), ..key.clone() },
@@ -728,10 +1073,11 @@ mod tests {
             GridKey { visible: vec![0, 1], ..key.clone() },
             GridKey { visible: Vec::new(), ..key.clone() },
         ] {
-            assert!(!reusable_grid(&changed, Some(&key), true));
+            assert!(!reusable_grid(&changed, Some(&key), true, false));
+            if changed.z == key.z { assert!(!reusable_grid(&changed, Some(&key), true, true)); }
         }
         let empty = GridKey { visible: Vec::new(), ..key };
-        assert!(!reusable_grid(&empty, Some(&empty), true));
+        assert!(!reusable_grid(&empty, Some(&empty), true, true));
     }
 
     #[test]

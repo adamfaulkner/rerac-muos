@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from common import REPO, sha256, write_json, run_logged
-from build import freeze_source, validate_candidate
+from build import freeze_source, validate_candidate, PLANET_POLICY_CAPABILITY
 from cpu import validate_lab
 from elf import audit
 from runner import a53_command, target_environment
@@ -22,8 +22,93 @@ from namespaces import valid_scope
 
 
 KIND = 'handheld-bridge-runtime-candidate'
+PLANET_POLICY_DEFAULT = {'schema': 1, 'lod1': 392188, 'terrain_u16': 392188, 'prop_u16': 392164}
+PLANET_POLICY_VALIDATOR = (
+    b"def validate_planet_policy(policy):\n"
+    b"    if (not isinstance(policy, dict) or set(policy) != {'schema', 'lod1', 'terrain_u16', 'prop_u16'}\n"
+    b"            or type(policy['schema']) is not int or policy['schema'] != 1\n"
+    b"            or any(type(policy[name]) is not int or not 0 <= policy[name] <= 0x7ffff\n"
+    b"                   for name in ('lod1', 'terrain_u16', 'prop_u16'))\n"
+    b"            or policy['terrain_u16'] & ~policy['lod1']):\n"
+    b"        raise ValueError('Invalid versioned planet performance policy')\n"
+    b"    return dict(policy)\n\n\n"
+)
+PLANET_POLICY_PERFORMANCE = (
+    b"    if isinstance(value, dict) and 'planet_policy' in value:\n"
+    b"        validate_planet_policy(value['planet_policy'])\n"
+    b"        if value.get('tie_cap_planets') is not True:\n"
+    b"            raise ValueError('Planet policy requires the planet performance preset')\n"
+)
+PLANET_POLICY_FIELD = b"'tie_cap_planets', 'planet_policy', 'kalebo_selective_prop_cap'"
+PLANET_POLICY_PREVIOUS_FIELD = b"'tie_cap_planets', 'kalebo_selective_prop_cap'"
+PLANET_POLICY_ENV = (
+    b"            if 'planet_policy' in performance:\n"
+    b"                policy = performance['planet_policy']\n"
+    b"                env['RC_PLANET_PERFORMANCE_POLICY'] = f\"1:{policy['lod1']}:{policy['terrain_u16']}:{policy['prop_u16']}\"\n"
+)
+DENSE_PALETTE_VARIABLE_AUTO_FIELD = b"'audio_async_profile', 'dense_dynamic_palette', 'dense_dynamic_palette_auto', 'dense_dynamic_palette_variable', 'dense_dynamic_palette_variable_auto', 'extract_profile'"
+DENSE_PALETTE_VARIABLE_AUTO_VALIDATION = (
+    b"            or (value.get('dense_dynamic_palette_variable_auto') and\n"
+    b"                (value.get('tie_cap_planets') is not True or 'dense_dynamic_palette_variable' in value\n"
+    b"                 or value.get('dense_dynamic_palette') is False))\n"
+)
+DENSE_PALETTE_VARIABLE_FIELD = b"'audio_async_profile', 'dense_dynamic_palette', 'dense_dynamic_palette_auto', 'dense_dynamic_palette_variable', 'extract_profile'"
+DENSE_PALETTE_VARIABLE_VALIDATION = b"            or (value.get('dense_dynamic_palette_variable') and value.get('dense_dynamic_palette') is not True)\n"
+DENSE_PALETTE_VARIABLE_ENV = (
+    b"        if 'dense_dynamic_palette_variable' in performance:\n"
+    b"            env['RC_DENSE_DYNAMIC_VARIABLE_SCREEN'] = '1' if performance['dense_dynamic_palette_variable'] else '0'\n"
+)
+DENSE_PALETTE_VARIABLE_EXPLICIT_ENV = (
+    b"        if performance.get('dense_dynamic_palette_variable') is True:\n"
+    b"            env['RC_DENSE_DYNAMIC_VARIABLE_SCREEN'] = '1'\n"
+)
+DENSE_PALETTE_AUTO_FIELD = b"'audio_async_profile', 'dense_dynamic_palette', 'dense_dynamic_palette_auto', 'extract_profile'"
+DENSE_PALETTE_FIELD = b"'audio_async_profile', 'dense_dynamic_palette', 'extract_profile'"
+DENSE_PALETTE_PREVIOUS_FIELD = b"'audio_async_profile', 'extract_profile'"
+DENSE_PALETTE_AUTO_VALIDATION = (
+    b"            or (value.get('dense_dynamic_palette_auto') and\n"
+    b"                (value.get('tie_cap_planets') is not True or 'dense_dynamic_palette' in value))\n"
+)
+DENSE_PALETTE_ENV = (
+    b"        if 'dense_dynamic_palette' in performance:\n"
+    b"            env['RC_DENSE_DYNAMIC_PALETTE_SCREEN'] = '1' if performance['dense_dynamic_palette'] else '0'\n"
+)
+DENSE_PALETTE_EXPLICIT_ENV = (
+    b"        if performance.get('dense_dynamic_palette') is True:\n"
+    b"            env['RC_DENSE_DYNAMIC_PALETTE_SCREEN'] = '1'\n"
+)
+SPATIAL_PALETTE_FIELD = b"'fast_effects', 'spatial_moby_palette', 'disable_gizmos'"
+SPATIAL_PALETTE_PREVIOUS_FIELD = b"'fast_effects', 'disable_gizmos'"
+SPATIAL_PALETTE_VALIDATION = (
+    b"    if game.get('performance', {}).get('spatial_moby_palette') and game['level'] != 9:\n"
+    b"        raise ValueError('Spatial placed-moby palette screen is limited to Gaspar')\n"
+)
+SPATIAL_PALETTE_ENV = (
+    b"        if 'spatial_moby_palette' in performance:\n"
+    b"            env['RC_SPATIAL_MOBY_PALETTE'] = '1' if performance['spatial_moby_palette'] else '0'\n"
+    b"        elif performance.get('tie_cap_planets') is True:\n"
+    b"            # The game applies this only on Gaspar, including after a level\n"
+    b"            # transition from a different starting planet.\n"
+    b"            env['RC_SPATIAL_MOBY_PALETTE'] = '1'\n"
+)
+SPATIAL_PALETTE_EXPLICIT_ENV = (
+    b"        if performance.get('spatial_moby_palette') is True:\n"
+    b"            env['RC_SPATIAL_MOBY_PALETTE'] = '1'\n"
+)
+
+
+def validate_planet_policy(policy):
+    if (not isinstance(policy, dict) or set(policy) != {'schema', 'lod1', 'terrain_u16', 'prop_u16'}
+            or type(policy['schema']) is not int or policy['schema'] != 1
+            or any(type(policy[name]) is not int or not 0 <= policy[name] <= 0x7ffff
+                   for name in ('lod1', 'terrain_u16', 'prop_u16'))
+            or policy['terrain_u16'] & ~policy['lod1']):
+        raise ValueError('Invalid versioned planet performance policy')
+    return dict(policy)
+
+
 BASE_SOURCES = ['namespaces.py', 'weston.py', 'squashfs.py', 'foreground.py', 'client.py', 'launch.py']
-SOURCES = [*BASE_SOURCES, 'memory.py']
+SOURCES = [*BASE_SOURCES, 'memory.py', 'game_image.py']
 X11_CAPABILITY = 'x11-client-environment-v1'
 SURFACE_CAPABILITY = 'managed-surface-v1'
 MOUNT_NET_CAPABILITY = 'mount-net-lifecycle-v1'
@@ -36,7 +121,314 @@ AUDIO_ROUTE_CAPABILITY = 'muos-pipewire-route-v1'
 THREAD_BINDING_CAPABILITY = 'native-sdl-thread-binding-v1'
 PERFORMANCE_CAPABILITY = 'normal-clock-performance-v1'
 PERFORMANCE_DIAGNOSTICS_CAPABILITY = 'normal-clock-diagnostics-v1'
+REUSE_RELEASE_PROVENANCE_CAPABILITY = 'recorded-release-reuse-v1'
+PGO_TRAINING_CAPABILITY = 'tmpfs-pgo-training-v1'
+COMPRESSED_GAME_CAPABILITY = 'compressed-game-image-v1'
+FIXED_TIE_DIAGNOSTIC_CAPABILITY = 'private-fixed-tie-diagnostic-v1'
+FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY = 'private-fixed-tie-vertex-diagnostic-v1'
+FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY = 'private-fixed-tie-fog-diagnostic-v1'
+FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY = 'private-fixed-tie-position-diagnostic-v1'
+FIXED_TIE_CLIP_DEPTH_CAPABILITY = 'private-fixed-tie-clip-depth-v1'
+FIXED_TIE_MIP_CAPABILITY = 'private-fixed-tie-mip-v1'
+PROP_SIMPLIFY_CAPABILITY = 'optional-prop-simplifier-v1'
+PROP_SIMPLIFY_LIBRARY = 'runtime/compat/libmeshopt.so'
+PROP_SIMPLIFY_LICENSE = 'licenses/meshoptimizer-MIT.txt'
 CLEANUP_LIBRARY = 'runtime/compat/libcrusty-cleanup.so'
+
+# A previously published exploratory runtime accepts this now-removed actor
+# option. It is request-equivalent only when the request does not name it.
+ACTOR_U16_FIELD = b"'mesh_slab_shared', 'actor_u16', 'fixed_prop_u16_indices'"
+ACTOR_U16_BASE_FIELDS = b"'mesh_slab_shared', 'fixed_prop_u16_indices'"
+ACTOR_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('actor_u16') and game['level'] not in (9, 15, 16):\n"
+    b"        raise ValueError('Actor u16 index screen is limited to Gaspar, Quartu and Kalebo')\n"
+)
+ACTOR_U16_ENV = (
+    b"        if performance.get('actor_u16') is True:\n"
+    b"            env['RC_EXPERIMENTAL_ACTOR_U16'] = '1'\n"
+)
+
+# Runtime 160404 supported this removed experimental switch; it is equivalent
+# for requests that do not name the option and can be reused without an SD write.
+RETIRED_DYNAMIC_FAR_FIELD = b"'large_retained_fx', 'sky_batch', 'dynamic_far_ties', 'audio'"
+RETIRED_DYNAMIC_FAR_BASE = b"'large_retained_fx', 'sky_batch', 'audio'"
+RETIRED_DYNAMIC_FAR_VALIDATION = (
+    b"    if game.get('performance', {}).get('dynamic_far_ties') and (game['level'] != 9 or game['performance'].get('tie_cap_planets') is not True or game['performance'].get('prop_simplify') is not None or game['performance'].get('fixed_prop_u16_indices') is False or game['performance'].get('omit_ties') or game['performance'].get('prop_simplify_split_groups')):\n"
+    b"        raise ValueError('Dynamic far props require the Gaspar planet preset with simplified u16 props')\n"
+)
+RETIRED_DYNAMIC_FAR_ENV = (
+    b"        if 'dynamic_far_ties' in performance:\n"
+    b"            env['RC_DYNAMIC_FAR_TIES'] = '1' if performance['dynamic_far_ties'] else '0'\n"
+)
+
+TERRAIN_U16_FIELDS = b"'minimal_detail', 'terrain_lod1', 'terrain_u16', 'omit_shrubs'"
+TERRAIN_U16_PREVIOUS_FIELDS = b"'minimal_detail', 'terrain_lod1', 'omit_shrubs'"
+TERRAIN_U16_PERFORMANCE_VALIDATION = (
+    b"            or (value.get('terrain_u16') and value.get('terrain_lod1') is not True)\n"
+)
+TERRAIN_U16_LEVEL_VALIDATION = (
+    b"    if game.get('performance', {}).get('terrain_u16') and game['level'] != 12:\n"
+    b"        raise ValueError('Terrain u16 index screen is limited to Hoven')\n"
+)
+TERRAIN_U16_EXTENDED_LEVEL_VALIDATION = (
+    b"    if game.get('performance', {}).get('terrain_u16') and game['level'] not in (12, 13, 18):\n"
+    b"        raise ValueError('Terrain u16 index screen is limited to Hoven, Gemlik and Veldin finale')\n"
+)
+TERRAIN_U16_WIDE_LEVEL_VALIDATION = (
+    b"    if game.get('performance', {}).get('terrain_u16') and game['level'] not in (2, 3, 12, 13, 18):\n"
+    b"        raise ValueError('Terrain u16 index screen is limited to Aridia, Kerwan, Hoven, Gemlik and Veldin finale')\n"
+)
+TERRAIN_U16_ENV = (
+    b"        if performance.get('terrain_u16') is True:\n"
+    b"            env['RC_EXPERIMENTAL_TFRAG_U16'] = '1'\n"
+)
+
+
+# Reviewed explicit-off branches added to successive clients. For requests
+# that cannot reach an absent branch, their output is identical. Compare
+# complete source bytes so no unrelated or data-checking client passes.
+GRID_PRESET_OFF_BRANCH = (
+    b"        elif performance.get('tie_cap_planets') is True and performance.get('grid_height_uniform') is False:\n"
+    b"            env['RC_GRID_HEIGHT_UNIFORM'] = '0'\n"
+)
+WORLD_INDEX_PRESET_OFF_BRANCH = (
+    b"        elif performance.get('tie_cap_planets') is True and performance.get('world_index_relevant_keys') is False:\n"
+    b"            env['RC_WORLD_INDEX_RELEVANT_KEYS'] = '0'\n"
+)
+FIXED_PROP_U16_PRESET_OFF_BRANCH = (
+    b"        elif performance.get('tie_cap_planets') is True and performance.get('fixed_prop_u16_indices') is False:\n"
+    b"            env['RC_FIXED_PROP_U16_INDICES'] = '0'\n"
+)
+TERRAIN_PRESET_OFF_BRANCH = (
+    b"        elif performance.get('tie_cap_planets') is True and performance.get('terrain_lod1') is False:\n"
+    b"            env['RC_TFRAG_FIXED_LOD1'] = '0'\n"
+)
+FRESH_INDEX_PRESET_OFF_BRANCH = (
+    b"        elif performance.get('tie_cap_planets') is True and performance.get('fresh_world_indices') is False:\n"
+    b"            env['RC_WORLD_INDEX_FRESH'] = '0'\n"
+)
+PRESET_OFF_BRANCHES = ((GRID_PRESET_OFF_BRANCH, 'grid_height_uniform'),
+                       (WORLD_INDEX_PRESET_OFF_BRANCH, 'world_index_relevant_keys'),
+                       (FIXED_PROP_U16_PRESET_OFF_BRANCH, 'fixed_prop_u16_indices'),
+                       (TERRAIN_PRESET_OFF_BRANCH, 'terrain_lod1'),
+                       (FRESH_INDEX_PRESET_OFF_BRANCH, 'fresh_world_indices'))
+SPLIT_GROUPS_FIELD = b"'prop_simplify', 'prop_simplify_split_groups', 'tie_guarded_hold'"
+SPLIT_GROUPS_PREVIOUS_FIELDS = b"'prop_simplify', 'tie_guarded_hold'"
+SPLIT_GROUPS_VALIDATION = (
+    b"            or (value.get('prop_simplify_split_groups') and value.get('prop_simplify') is not True)\n"
+)
+SPLIT_GROUPS_ENV = (
+    b"        if performance.get('prop_simplify_split_groups') is True:\n"
+    b"            env['RC_PROP_SIMPLIFY_SPLIT_GROUPS'] = '1'\n"
+)
+SHARED_SLAB_FIELD = b"'fresh_world_indices', 'mesh_slab_shared', 'fixed_prop_u16_indices'"
+SHARED_SLAB_PREVIOUS_FIELDS = b"'fresh_world_indices', 'fixed_prop_u16_indices'"
+SHARED_SLAB_VALIDATION = (
+    b"            or (value.get('mesh_slab_shared') and value.get('fresh_world_indices') is not True)\n"
+)
+SHARED_SLAB_ENV = (
+    b"        if performance.get('mesh_slab_shared') is True:\n"
+    b"            env['RC_MESH_SLAB_SHARED'] = '1'\n"
+)
+PACKED_TFRAG_FIELD = b"'fixed_prop_u16_indices', 'packed_tfrag', 'prop_simplify'"
+PACKED_TFRAG_PREVIOUS_FIELDS = b"'fixed_prop_u16_indices', 'prop_simplify'"
+PACKED_TFRAG_VALIDATION = (
+    b"    if game.get('performance', {}).get('packed_tfrag') and game['level'] != 15:\n"
+    b"        raise ValueError('Packed terrain screen is limited to Quartu')\n"
+)
+PACKED_TFRAG_ENV = (
+    b"        if performance.get('packed_tfrag') is True:\n"
+    b"            env['RC_EXPERIMENTAL_PACKED_TFRAG'] = '1'\n"
+)
+NEBULA_SIMPLIFIER_VALIDATION = (
+    b"    if game.get('performance', {}).get('prop_simplify') and (game['level'] not in (6, 9, 15, 16) or game['performance'].get('omit_ties')):\n"
+    b"        raise ValueError('Experimental prop simplification requires Nebula, Gaspar, Quartu or Kalebo with props enabled')\n"
+)
+GASPAR_SIMPLIFIER_VALIDATION = (
+    b"    if game.get('performance', {}).get('prop_simplify') and (game['level'] not in (9, 15, 16) or game['performance'].get('omit_ties')):\n"
+    b"        raise ValueError('Experimental prop simplification requires Gaspar, Quartu or Kalebo with props enabled')\n"
+)
+PRIOR_SIMPLIFIER_VALIDATION = (
+    b"    if game.get('performance', {}).get('prop_simplify') and (game['level'] not in (15, 16) or game['performance'].get('omit_ties')):\n"
+    b"        raise ValueError('Experimental prop simplification requires Quartu or Kalebo with props enabled')\n"
+)
+POKITARU_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('fixed_prop_u16_indices') and game['level'] not in (6, 9, 11, 15, 16):\n"
+    b"        raise ValueError('Fixed prop u16 index screen is limited to Nebula G34, Gaspar, Pokitaru, Quartu and Kalebo')\n"
+)
+HOVEN_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('fixed_prop_u16_indices') and game['level'] not in (6, 9, 11, 12, 15, 16):\n"
+    b"        raise ValueError('Fixed prop u16 index screen is limited to Nebula G34, Gaspar, Pokitaru, Hoven, Quartu and Kalebo')\n"
+)
+GEMLIK_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('fixed_prop_u16_indices') and game['level'] not in (6, 9, 11, 12, 13, 15, 16):\n"
+    b"        raise ValueError('Fixed prop u16 index screen is limited to Nebula G34, Gaspar, Pokitaru, Hoven, Gemlik, Quartu and Kalebo')\n"
+)
+KERWAN_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('fixed_prop_u16_indices') and game['level'] not in (3, 6, 9, 11, 12, 13, 15, 16):\n"
+    b"        raise ValueError('Fixed prop u16 index screen is limited to Kerwan, Nebula G34, Gaspar, Pokitaru, Hoven, Gemlik, Quartu and Kalebo')\n"
+)
+VELDIN_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('fixed_prop_u16_indices') and game['level'] not in (3, 6, 9, 11, 12, 13, 15, 16, 18):\n"
+    b"        raise ValueError('Fixed prop u16 index screen is limited to Kerwan, Nebula G34, Gaspar, Pokitaru, Hoven, Gemlik, Quartu, Kalebo and Veldin finale')\n"
+)
+PRIOR_U16_VALIDATION = (
+    b"    if game.get('performance', {}).get('fixed_prop_u16_indices') and game['level'] not in (6, 9, 15, 16):\n"
+    b"        raise ValueError('Fixed prop u16 index screen is limited to Nebula G34, Gaspar, Quartu and Kalebo')\n"
+)
+
+
+def compatible_game_client(path, performance=None, *, legacy_variable_off=False, level=None):
+    """Accept the current client or a reviewed, request-equivalent predecessor."""
+    path = Path(path)
+    current = REPO / 'crates/rc-engine/handheld/client.py'
+    if not path.is_file():
+        return False
+    if sha256(path) == sha256(current):
+        return True
+    if not isinstance(performance, dict):
+        return False
+    source = current.read_bytes()
+    previous = path.read_bytes()
+    if b"'dense_dynamic_palette_variable_auto'" not in previous:
+        if ('dense_dynamic_palette_variable_auto' in performance or source.count(DENSE_PALETTE_VARIABLE_AUTO_FIELD) != 2
+                or source.count(DENSE_PALETTE_VARIABLE_AUTO_VALIDATION) != 1):
+            return False
+        source = (source.replace(DENSE_PALETTE_VARIABLE_AUTO_FIELD, DENSE_PALETTE_VARIABLE_FIELD)
+                  .replace(DENSE_PALETTE_VARIABLE_AUTO_VALIDATION, b'', 1))
+    if b"'dense_dynamic_palette_variable'" not in previous:
+        if ('dense_dynamic_palette_variable' in performance or source.count(DENSE_PALETTE_VARIABLE_FIELD) != 2
+                or source.count(DENSE_PALETTE_VARIABLE_VALIDATION) != 1 or source.count(DENSE_PALETTE_VARIABLE_ENV) != 1):
+            return False
+        source = (source.replace(DENSE_PALETTE_VARIABLE_FIELD, DENSE_PALETTE_AUTO_FIELD)
+                  .replace(DENSE_PALETTE_VARIABLE_VALIDATION, b'', 1)
+                  .replace(DENSE_PALETTE_VARIABLE_ENV, b'', 1))
+    elif DENSE_PALETTE_VARIABLE_EXPLICIT_ENV in previous and DENSE_PALETTE_VARIABLE_ENV not in previous:
+        if ((performance.get('dense_dynamic_palette_variable') is False and not legacy_variable_off) or source.count(DENSE_PALETTE_VARIABLE_ENV) != 1
+                or previous.count(DENSE_PALETTE_VARIABLE_EXPLICIT_ENV) != 1):
+            return False
+        source = source.replace(DENSE_PALETTE_VARIABLE_ENV, DENSE_PALETTE_VARIABLE_EXPLICIT_ENV, 1)
+    if b"'dense_dynamic_palette_auto'" not in previous:
+        if ('dense_dynamic_palette_auto' in performance or source.count(DENSE_PALETTE_AUTO_FIELD) != 2
+                or source.count(DENSE_PALETTE_AUTO_VALIDATION) != 1):
+            return False
+        source = (source.replace(DENSE_PALETTE_AUTO_FIELD, DENSE_PALETTE_FIELD)
+                  .replace(DENSE_PALETTE_AUTO_VALIDATION, b'', 1))
+    if b"'dense_dynamic_palette'" not in previous:
+        if ('dense_dynamic_palette' in performance or source.count(DENSE_PALETTE_FIELD) != 2
+                or source.count(DENSE_PALETTE_ENV) != 1):
+            return False
+        source = (source.replace(DENSE_PALETTE_FIELD, DENSE_PALETTE_PREVIOUS_FIELD)
+                  .replace(DENSE_PALETTE_ENV, b'', 1))
+    elif DENSE_PALETTE_EXPLICIT_ENV in previous and DENSE_PALETTE_ENV not in previous:
+        if (performance.get('dense_dynamic_palette') is False or source.count(DENSE_PALETTE_ENV) != 1
+                or previous.count(DENSE_PALETTE_EXPLICIT_ENV) != 1):
+            return False
+        source = source.replace(DENSE_PALETTE_ENV, DENSE_PALETTE_EXPLICIT_ENV, 1)
+    if RETIRED_DYNAMIC_FAR_FIELD in previous:
+        if ('dynamic_far_ties' in performance or previous.count(RETIRED_DYNAMIC_FAR_FIELD) != 2
+                or previous.count(RETIRED_DYNAMIC_FAR_VALIDATION) != 1
+                or previous.count(RETIRED_DYNAMIC_FAR_ENV) != 1):
+            return False
+        previous = (previous.replace(RETIRED_DYNAMIC_FAR_FIELD, RETIRED_DYNAMIC_FAR_BASE)
+                    .replace(RETIRED_DYNAMIC_FAR_VALIDATION, b'', 1)
+                    .replace(RETIRED_DYNAMIC_FAR_ENV, b'', 1))
+    if SPATIAL_PALETTE_ENV not in previous:
+        if (source.count(SPATIAL_PALETTE_ENV) != 1
+                or performance.get('spatial_moby_palette') is False
+                or ('spatial_moby_palette' not in performance and performance.get('tie_cap_planets') is True)):
+            return False
+        if SPATIAL_PALETTE_FIELD in previous:
+            if previous.count(SPATIAL_PALETTE_EXPLICIT_ENV) != 1:
+                return False
+            source = source.replace(SPATIAL_PALETTE_ENV, SPATIAL_PALETTE_EXPLICIT_ENV, 1)
+        else:
+            if ('spatial_moby_palette' in performance or source.count(SPATIAL_PALETTE_FIELD) != 2
+                    or source.count(SPATIAL_PALETTE_VALIDATION) != 1):
+                return False
+            source = (source.replace(SPATIAL_PALETTE_FIELD, SPATIAL_PALETTE_PREVIOUS_FIELD)
+                      .replace(SPATIAL_PALETTE_VALIDATION, b'', 1)
+                      .replace(SPATIAL_PALETTE_ENV, b'', 1))
+    if b'def validate_planet_policy(' not in previous:
+        if ('planet_policy' in performance or source.count(PLANET_POLICY_VALIDATOR) != 1
+                or source.count(PLANET_POLICY_PERFORMANCE) != 1
+                or source.count(PLANET_POLICY_FIELD) != 1 or source.count(PLANET_POLICY_ENV) != 1):
+            return False
+        source = (source.replace(PLANET_POLICY_VALIDATOR, b'', 1)
+                  .replace(PLANET_POLICY_PERFORMANCE, b'', 1)
+                  .replace(PLANET_POLICY_FIELD, PLANET_POLICY_PREVIOUS_FIELD, 1)
+                  .replace(PLANET_POLICY_ENV, b'', 1))
+    if TERRAIN_U16_FIELDS in previous:
+        old_validations = (TERRAIN_U16_WIDE_LEVEL_VALIDATION,
+                           TERRAIN_U16_EXTENDED_LEVEL_VALIDATION, TERRAIN_U16_LEVEL_VALIDATION)
+        present = [validation for validation in old_validations if validation in previous]
+        if present:
+            if (performance.get('terrain_u16') is True or len(present) != 1
+                    or previous.count(present[0]) != 1):
+                return False
+            previous = previous.replace(present[0], b'', 1)
+    if TERRAIN_U16_FIELDS not in previous:
+        if ('terrain_u16' in performance or source.count(TERRAIN_U16_FIELDS) != 2
+                or source.count(TERRAIN_U16_PERFORMANCE_VALIDATION) != 1
+                or source.count(TERRAIN_U16_ENV) != 1):
+            return False
+        source = (source.replace(TERRAIN_U16_FIELDS, TERRAIN_U16_PREVIOUS_FIELDS)
+                  .replace(TERRAIN_U16_PERFORMANCE_VALIDATION, b'', 1)
+                  .replace(TERRAIN_U16_ENV, b'', 1))
+    if ACTOR_U16_FIELD in previous:
+        if ('actor_u16' in performance or previous.count(ACTOR_U16_FIELD) != 2
+                or previous.count(ACTOR_U16_VALIDATION) != 1 or previous.count(ACTOR_U16_ENV) != 1):
+            return False
+        previous = (previous.replace(ACTOR_U16_FIELD, ACTOR_U16_BASE_FIELDS)
+                    .replace(ACTOR_U16_VALIDATION, b'', 1).replace(ACTOR_U16_ENV, b'', 1))
+    prior_u16_validations = (VELDIN_U16_VALIDATION, KERWAN_U16_VALIDATION,
+                             GEMLIK_U16_VALIDATION, HOVEN_U16_VALIDATION,
+                             POKITARU_U16_VALIDATION, PRIOR_U16_VALIDATION)
+    present = [validation for validation in prior_u16_validations if validation in previous]
+    if present:
+        if (len(present) != 1 or previous.count(present[0]) != 1
+                or performance.get('fixed_prop_u16_indices') is True):
+            return False
+        previous = previous.replace(present[0], b'', 1)
+    if NEBULA_SIMPLIFIER_VALIDATION not in previous:
+        if (performance.get('prop_simplify') is True and level not in (9, 15, 16)) or source.count(NEBULA_SIMPLIFIER_VALIDATION) != 1:
+            return False
+        source = source.replace(NEBULA_SIMPLIFIER_VALIDATION, GASPAR_SIMPLIFIER_VALIDATION, 1)
+    if NEBULA_SIMPLIFIER_VALIDATION not in previous and GASPAR_SIMPLIFIER_VALIDATION not in previous:
+        if performance.get('prop_simplify') is True or source.count(GASPAR_SIMPLIFIER_VALIDATION) != 1:
+            return False
+        source = source.replace(GASPAR_SIMPLIFIER_VALIDATION, PRIOR_SIMPLIFIER_VALIDATION, 1)
+    if PACKED_TFRAG_FIELD not in previous:
+        if ('packed_tfrag' in performance or source.count(PACKED_TFRAG_FIELD) != 2
+                or source.count(PACKED_TFRAG_VALIDATION) != 1 or source.count(PACKED_TFRAG_ENV) != 1):
+            return False
+        source = (source.replace(PACKED_TFRAG_FIELD, PACKED_TFRAG_PREVIOUS_FIELDS)
+                  .replace(PACKED_TFRAG_VALIDATION, b'', 1).replace(PACKED_TFRAG_ENV, b'', 1))
+    if SHARED_SLAB_FIELD not in previous:
+        if ('mesh_slab_shared' in performance or source.count(SHARED_SLAB_FIELD) != 2
+                or source.count(SHARED_SLAB_VALIDATION) != 1 or source.count(SHARED_SLAB_ENV) != 1):
+            return False
+        source = (source.replace(SHARED_SLAB_FIELD, SHARED_SLAB_PREVIOUS_FIELDS)
+                  .replace(SHARED_SLAB_VALIDATION, b'', 1).replace(SHARED_SLAB_ENV, b'', 1))
+    # The prior client rejects even an explicit false value for this newer
+    # field, so it is equivalent only when the request omits the field.
+    if SPLIT_GROUPS_FIELD not in previous:
+        if ('prop_simplify_split_groups' in performance
+                or source.count(SPLIT_GROUPS_FIELD) != 2
+                or source.count(SPLIT_GROUPS_VALIDATION) != 1
+                or source.count(SPLIT_GROUPS_ENV) != 1):
+            return False
+        source = (source.replace(SPLIT_GROUPS_FIELD, SPLIT_GROUPS_PREVIOUS_FIELDS)
+                  .replace(SPLIT_GROUPS_VALIDATION, b'', 1)
+                  .replace(SPLIT_GROUPS_ENV, b'', 1))
+    for branch, field in PRESET_OFF_BRANCHES:
+        if source.count(branch) != 1:
+            return False
+        if branch not in previous:
+            if performance.get('tie_cap_planets') is True and performance.get(field) is False:
+                return False
+            source = source.replace(branch, b'', 1)
+    return previous == source
 
 
 def controller_cases(evidence):
@@ -135,11 +527,17 @@ def check_controller_report(evidence, *, require_surface=False, require_mount_ne
 def validate(stage, profile):
     stage = Path(stage).resolve()
     info = validate_candidate(stage, profile, kinds=(KIND,))
+    if 'planet_policy' in info:
+        validate_planet_policy(info['planet_policy'])
     expected = {'seatd.aarch64', 'licenses/seatd-MIT.txt', 'licenses/rerac-ISC.txt', *('runtime/' + name for name in BASE_SOURCES)}
     if MEMORY_CAPABILITY in info.get('capabilities', []):
         expected.add('runtime/memory.py')
+    if COMPRESSED_GAME_CAPABILITY in info.get('capabilities', []):
+        expected.add('runtime/game_image.py')
     if CLEANUP_CAPABILITY in info.get('capabilities', []):
         expected.add(CLEANUP_LIBRARY)
+    if PROP_SIMPLIFY_CAPABILITY in info.get('capabilities', []):
+        expected.update((PROP_SIMPLIFY_LIBRARY, PROP_SIMPLIFY_LICENSE))
     if set(info['files']) != expected or info.get('features') != [] or info.get('seatd_source_commit') != seatd.COMMIT or info.get('seatd_source_archive_sha256') != seatd.SOURCE_SHA256 or info['files']['seatd.aarch64']['sha256'] != info.get('seatd_origin', {}).get('files', {}).get('seatd.aarch64', {}).get('sha256'):
         raise ValueError('Runtime candidate source/entrypoint contract differs')
     return stage, info
@@ -172,10 +570,36 @@ def build(run, profile, private_seatd):
     write_json(run / 'cleanup-build-command.json', {'argv': argv, 'source_sha256': sha256(cleanup_source), 'scope': 'Native context-binding and cleanup interposer; unresolved private dispatch symbols require the exact pinned Crusty at load time'})
     if run_logged(argv, run / 'cleanup-build.log', timeout=60):
         return ['EGL cleanup adapter cross-build failed']
+    meshopt_root = REPO / 'vendor/meshoptimizer'
+    for name in ('meshoptimizer.h', 'simplifier.cpp', 'allocator.cpp', 'LICENSE.md'):
+        relative = (Path('vendor/meshoptimizer') / name).as_posix()
+        if sha256(meshopt_root / name) != frozen[relative]:
+            raise ValueError('Prop simplifier source changed after freeze: ' + name)
+    shutil.copy2(meshopt_root / 'LICENSE.md', stage / PROP_SIMPLIFY_LICENSE)
+    meshopt = stage / PROP_SIMPLIFY_LIBRARY
+    quarter = os.environ.get('RERAC_HANDHELD_MESHOPT_QUARTER', '0')
+    quarter_error = os.environ.get('RERAC_HANDHELD_MESHOPT_QUARTER_ERROR', '0')
+    if quarter not in ('0', '1') or quarter_error not in ('0', '1') or (quarter == '1' and quarter_error == '1'):
+        raise ValueError('Choose at most one quarter-target simplifier option')
+    meshopt_argv = ['/usr/local/bin/handheld-cxx', '-std=c++11', '-O2', '-fPIC', '-shared',
+                    '-fno-fast-math', '-ffp-contract=off']
+    if quarter == '1' or quarter_error == '1':
+        relative = 'tools/handheld/meshopt_quarter_error.cpp' if quarter_error == '1' else 'tools/handheld/meshopt_quarter.cpp'
+        wrapper = REPO / relative
+        if sha256(wrapper) != frozen[relative]:
+            raise ValueError('Quarter-target wrapper changed after source freeze')
+        meshopt_argv += ['-Dmeshopt_simplifyWithUpdate=rerac_meshopt_simplifyWithUpdate',
+                         '-I', str(meshopt_root), str(wrapper)]
+    meshopt_argv += [str(meshopt_root / 'simplifier.cpp'), str(meshopt_root / 'allocator.cpp'), '-o', str(meshopt)]
+    variant = 'quarter-error' if quarter_error == '1' else 'quarter' if quarter == '1' else 'standard'
+    write_json(run / 'meshopt-build-command.json', {'argv': meshopt_argv,
+               'variant': variant, 'scope': 'Optional runtime prop simplifier'})
+    if run_logged(meshopt_argv, run / 'meshopt-build.log', timeout=120):
+        return ['Optional prop simplifier cross-build failed']
     files = {str(path.relative_to(stage)): {'sha256': sha256(path), 'size': path.stat().st_size} for path in stage.rglob('*') if path.is_file()}
-    write_json(stage / 'build-info.json', {'schema': 1, 'kind': KIND, 'target': profile['target'], 'cpu': 'cortex-a53', 'profile_id': profile['id'], 'features': [], 'capabilities': [X11_CAPABILITY, SURFACE_CAPABILITY, MOUNT_NET_CAPABILITY, CLEANUP_CAPABILITY, MEMORY_CAPABILITY, GAME_CAPABILITY, GAME_STARTUP_CAPABILITY, CONTROLS_CAPABILITY, AUDIO_ROUTE_CAPABILITY, THREAD_BINDING_CAPABILITY, PERFORMANCE_CAPABILITY, PERFORMANCE_DIAGNOSTICS_CAPABILITY], 'source_sha256': sha256(run / 'source.json'), 'profile_sha256': sha256(run / 'profile.json'), 'files': files, 'seatd_source_commit': seatd.COMMIT, 'seatd_source_archive_sha256': seatd.SOURCE_SHA256, 'seatd_origin': origin, 'seatd_origin_manifest_sha256': sha256(original / 'build-info.json'), 'scope': 'Shared scoped runtime and private seatd, separate from a game/graphics probe; no device/GPU acceptance'})
+    write_json(stage / 'build-info.json', {'schema': 1, 'kind': KIND, 'target': profile['target'], 'cpu': 'cortex-a53', 'profile_id': profile['id'], 'features': [], 'capabilities': [X11_CAPABILITY, SURFACE_CAPABILITY, MOUNT_NET_CAPABILITY, CLEANUP_CAPABILITY, MEMORY_CAPABILITY, GAME_CAPABILITY, GAME_STARTUP_CAPABILITY, CONTROLS_CAPABILITY, AUDIO_ROUTE_CAPABILITY, THREAD_BINDING_CAPABILITY, PERFORMANCE_CAPABILITY, PERFORMANCE_DIAGNOSTICS_CAPABILITY, REUSE_RELEASE_PROVENANCE_CAPABILITY, PGO_TRAINING_CAPABILITY, COMPRESSED_GAME_CAPABILITY, FIXED_TIE_DIAGNOSTIC_CAPABILITY, FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY, FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY, FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY, FIXED_TIE_CLIP_DEPTH_CAPABILITY, FIXED_TIE_MIP_CAPABILITY, PROP_SIMPLIFY_CAPABILITY], 'source_sha256': sha256(run / 'source.json'), 'profile_sha256': sha256(run / 'profile.json'), 'files': files, 'seatd_source_commit': seatd.COMMIT, 'seatd_source_archive_sha256': seatd.SOURCE_SHA256, 'seatd_origin': origin, 'seatd_origin_manifest_sha256': sha256(original / 'build-info.json'), 'prop_simplifier_variant': variant, 'planet_policy': validate_planet_policy(PLANET_POLICY_DEFAULT), 'scope': 'Shared scoped runtime and private seatd, separate from a game/graphics probe; no device/GPU acceptance'})
     runtime = json.loads((REPO / profile['pins']['runtime_rootfs']['path']).read_text())
-    errors = audit(stage / 'seatd.aarch64', runtime, run / 'seatd-elf-closure', dynamic=(cleanup,))
+    errors = audit(stage / 'seatd.aarch64', runtime, run / 'seatd-elf-closure', dynamic=(cleanup, meshopt))
     status = run_logged(a53_command(stage / 'seatd.aarch64', run / 'scratch-version', ['-v']), run / 'seatd-version.log', timeout=15, env=target_environment())
     if status or (run / 'seatd-version.log').read_text().strip() != 'seatd version 0.8.0':
         errors.append('Runtime candidate seatd target startup failed')
@@ -183,8 +607,25 @@ def build(run, profile, private_seatd):
     return errors
 
 
+def check_compressed_game_evidence(request, controller, image):
+    if request.get('game_image') is None:
+        return []
+    game_loop, game_cleanup = image.get('lease', {}), image.get('loop_cleanup', {})
+    if (controller.get('game_image_clean') is not True or image.get('passed') is not True
+            or image.get('error') is not None or game_loop.get('image') != request['game_image']
+            or game_loop.get('sha256') != request.get('game_image_sha256')
+            or game_cleanup.get('released') is not True or game_cleanup.get('owned_when_closing') is not True
+            or game_cleanup.get('error') is not None or not readonly_loop_flags(game_cleanup.get('observed_flags'))
+            or game_cleanup.get('observed_flags') != game_loop.get('flags')
+            or (game_cleanup.get('owned_image_device'), game_cleanup.get('owned_image_inode')) != (game_loop.get('device_id'), game_loop.get('inode'))):
+        return ['Compressed game image ownership or cleanup is incomplete']
+    return []
+
+
 def check_runtime_result(root):
     errors, reports = [], {}
+    request_path = root / 'launch-request.json'
+    request = json.loads(request_path.read_text()) if request_path.is_file() else {}
     for name in ['controller-result', 'namespace', 'client-exit', 'server-exit', 'seatd-exit', 'foreground-lease', 'foreground-cleanup', 'loop-lease']:
         path = root / (name + '.json')
         reports[name] = json.loads(path.read_text()) if path.is_file() else {}
@@ -209,9 +650,11 @@ def check_runtime_result(root):
     cleanup = json.loads(path.read_text()) if re.fullmatch(r'loop-cleanup-[0-7]\.json', name) and path.is_file() else {}
     if cleanup.get('released') is not True or cleanup.get('owned_when_closing') is not True or cleanup.get('error') is not None or not readonly_loop_flags(cleanup.get('observed_flags')) or cleanup.get('observed_flags') != loop.get('flags') or (cleanup.get('owned_image_device'), cleanup.get('owned_image_inode')) != (loop.get('device_id'), loop.get('inode')):
         errors.append('Presentation owned loop cleanup is incomplete')
+    if request.get('game_image') is not None:
+        path = root / 'game-image-result.json'
+        image = json.loads(path.read_text()) if path.is_file() else {}
+        errors.extend(check_compressed_game_evidence(request, controller, image))
     if controller.get('memory_limited') is True:
-        path = root / 'launch-request.json'
-        request = json.loads(path.read_text()) if path.is_file() else {}
         receipts = {}
         for key, filename in [('lease', 'memory-lease.json'), ('joined', 'memory-joined.json'), ('cleanup', 'memory-cleanup.json')]:
             path = root / filename
@@ -327,33 +770,58 @@ def verify_runtime(run, profile, reference):
     return errors
 
 
-def verify_client_diagnostics_delta(run, profile, candidate, reference):
-    """Qualify a client-only diagnostic variant against a proven ARM runtime."""
+def verify_client_diagnostics_delta(run, profile, candidate, reference, *, performance=None, legacy_variable_off=False, level=None):
+    """Qualify reviewed, narrowly scoped runtime changes against a proven ARM runtime."""
     candidate, new = validate(candidate, profile)
     reference = Path(reference).resolve(strict=True)
     base, old = validate(reference / 'launch-runtime', profile)
-    unchanged = set(old['files']) - {'runtime/client.py'}
+    compressed = COMPRESSED_GAME_CAPABILITY in new.get('capabilities', [])
+    added = {'runtime/game_image.py'} if compressed else set()
+    if PROP_SIMPLIFY_CAPABILITY in new.get('capabilities', []):
+        added.update((PROP_SIMPLIFY_LIBRARY, PROP_SIMPLIFY_LICENSE))
+    allowed = {'runtime/client.py', 'runtime/launch.py', 'runtime/squashfs.py'} | (added - {PROP_SIMPLIFY_LIBRARY, PROP_SIMPLIFY_LICENSE})
+    unchanged = set(old['files']) - allowed - {PROP_SIMPLIFY_LIBRARY, PROP_SIMPLIFY_LICENSE}
     errors = []
-    if set(new['files']) != set(old['files']) or any(new['files'][name] != old['files'][name] for name in unchanged):
-        errors.append('Diagnostic runtime changed a file outside runtime/client.py')
-    if (set(new['capabilities']) != set(old['capabilities']) | {PERFORMANCE_DIAGNOSTICS_CAPABILITY}
+    if set(new['files']) != set(old['files']) | added or any(new['files'][name] != old['files'][name] for name in unchanged):
+        errors.append('Diagnostic runtime changed a file outside the reviewed runtime delta')
+    added_caps = {COMPRESSED_GAME_CAPABILITY} if compressed else set()
+    if PROP_SIMPLIFY_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(PROP_SIMPLIFY_CAPABILITY)
+        if sha256(candidate / PROP_SIMPLIFY_LICENSE) != sha256(REPO / 'vendor/meshoptimizer/LICENSE.md'):
+            errors.append('Prop simplifier license differs from the vendored source')
+    if FIXED_TIE_DIAGNOSTIC_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(FIXED_TIE_DIAGNOSTIC_CAPABILITY)
+    if FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY)
+    if FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY)
+    if FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY)
+    if FIXED_TIE_CLIP_DEPTH_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(FIXED_TIE_CLIP_DEPTH_CAPABILITY)
+    if FIXED_TIE_MIP_CAPABILITY in new.get('capabilities', []):
+        added_caps.add(FIXED_TIE_MIP_CAPABILITY)
+    if (set(new['capabilities']) != set(old['capabilities']) | {PERFORMANCE_DIAGNOSTICS_CAPABILITY, REUSE_RELEASE_PROVENANCE_CAPABILITY, PGO_TRAINING_CAPABILITY} | added_caps
             or any(new.get(key) != old.get(key) for key in
                    ['target', 'cpu', 'profile_id', 'features', 'seatd_source_commit',
                     'seatd_source_archive_sha256', 'seatd_origin', 'seatd_origin_manifest_sha256'])):
         errors.append('Diagnostic runtime metadata differs beyond the client capability')
-    client = candidate / 'runtime/client.py'
-    if sha256(client) != sha256(REPO / 'crates/rc-engine/handheld/client.py'):
-        errors.append('Frozen diagnostic client differs from the reviewed source')
-    try:
-        compile(client.read_text(), str(client), 'exec')
-    except SyntaxError:
-        errors.append('Frozen diagnostic client has invalid Python syntax')
+    for name in sorted(allowed):
+        path = candidate / name
+        compatible = (compatible_game_client(path, performance, legacy_variable_off=legacy_variable_off, level=level) if name == 'runtime/client.py'
+                      else sha256(path) == sha256(REPO / 'crates/rc-engine/handheld' / Path(name).name))
+        if not compatible:
+            errors.append('Frozen runtime differs from the reviewed source: ' + name)
+        try:
+            compile(path.read_text(), str(path), 'exec')
+        except SyntaxError:
+            errors.append('Frozen runtime has invalid Python syntax: ' + name)
     write_json(run / 'client-delta.json', {'passed': not errors, 'errors': errors,
                'baseline_runtime': str(base), 'candidate_runtime': str(candidate),
                'baseline_manifest_sha256': sha256(base / 'build-info.json'),
                'candidate_manifest_sha256': sha256(candidate / 'build-info.json'),
-               'changed_file': 'runtime/client.py',
-               'scope': 'Exploratory typed performance environment only; prior ARM lifecycle evidence applies to unchanged runtime files'})
+               'changed_files': sorted(name for name in allowed | added if new['files'].get(name) != old['files'].get(name)),
+               'scope': 'Reviewed client and recorded-release reuse changes; prior ARM lifecycle evidence applies to unchanged runtime files'})
     return errors
 
 
@@ -458,14 +926,71 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
     probe_kind = workload
     probe = engine if workload == 'game' else egl if workload == 'egl' else surface
     candidate = Path(candidate).resolve()
-    info = validate_candidate(candidate, profile, kinds=('handheld-engine-candidate' if workload == 'game' else probe.KIND,))
+    kinds = ('handheld-engine-candidate', 'handheld-engine-squashfs-candidate') if workload == 'game' else (probe.KIND,)
+    info = validate_candidate(candidate, profile, kinds=kinds)
     runtime_candidate, runtime_info = validate(runtime_candidate, profile)
+    if workload == 'game' and performance is not None and 'planet_policy' in performance:
+        validate_planet_policy(performance['planet_policy'])
+        if PLANET_POLICY_CAPABILITY not in info.get('capabilities', []):
+            return ['Planet policy requires a compatible game candidate; no device writes attempted']
+    compressed = workload == 'game' and info.get('kind') == 'handheld-engine-squashfs-candidate'
+    if compressed and performance is not None and any(performance.get(name) for name in ('suppress_tie_raster', 'suppress_tie_vertices', 'position_only_tie', 'clip_tie_depth', 'fixed_tie_mip', 'approx_tie_fog')):
+        return ['Fixed-tie raster suppression currently requires an uncompressed game release; no device writes attempted']
+    abi_candidate = candidate
+    if compressed:
+        if COMPRESSED_GAME_CAPABILITY not in runtime_info.get('capabilities', []):
+            return ['Compressed game requires a runtime with owned image lifecycle support']
+        origin = info.get('original_candidate')
+        if not isinstance(origin, str):
+            raise ValueError('Compressed game has no original candidate provenance')
+        abi_candidate = (REPO / origin).resolve(strict=True)
+        if not abi_candidate.is_relative_to(REPO / 'work/handheld'):
+            raise ValueError('Compressed game origin must be an owned handheld candidate')
+        original = json.loads((abi_candidate / 'build-info.json').read_text())
+        if (original.get('kind') != 'handheld-engine-candidate' or original.get('profile_id') != profile['id']
+                or original.get('files', {}).get('rerac.aarch64') != info.get('original_executable')
+                or sha256(abi_candidate / 'build-info.json') != info.get('original_manifest_sha256')
+                or info.get('image_entrypoint') != 'rerac.aarch64' or info.get('compression') != 'gzip'):
+            raise ValueError('Compressed game origin or entrypoint differs from its frozen candidate')
+    if workload == 'game' and REUSE_RELEASE_PROVENANCE_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Game input reuse requires a runtime with recorded-release reuse support; no device writes attempted']
+    if performance is not None and performance.get('suppress_tie_raster') and FIXED_TIE_DIAGNOSTIC_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Fixed-tie raster suppression requires its private shader-overlay runtime; no device writes attempted']
+    if performance is not None and performance.get('suppress_tie_vertices') and FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Fixed-tie vertex suppression requires its private shader-overlay runtime; no device writes attempted']
+    if performance is not None and performance.get('approx_tie_fog') and FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Fixed-tie fog diagnostic requires its private shader-overlay runtime; no device writes attempted']
+    if performance is not None and performance.get('position_only_tie') and FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Fixed-tie position diagnostic requires its private shader-overlay runtime; no device writes attempted']
+    if performance is not None and performance.get('clip_tie_depth') and FIXED_TIE_CLIP_DEPTH_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Fixed-tie clip-depth diagnostic requires its private shader-overlay runtime; no device writes attempted']
+    if performance is not None and performance.get('fixed_tie_mip') and FIXED_TIE_MIP_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Fixed-tie mip diagnostic requires its private shader-overlay runtime; no device writes attempted']
+    if performance is not None and performance.get('prop_simplify') and PROP_SIMPLIFY_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Prop simplification requires a runtime with the optional library; no device writes attempted']
+    if workload == 'game' and level == 6 and performance is not None and performance.get('prop_simplify') and 'nebula-prop-simplify-v1' not in info.get('capabilities', []):
+        return ['Nebula prop simplification requires a supporting game candidate; no device writes attempted']
+    if performance is not None and (performance.get('three_tick_budget') or performance.get('recover_frame_debt') or performance.get('recover_gentle') or performance.get('sparse_attach_palette') or performance.get('moby_translucent_prewarm')) and PERFORMANCE_DIAGNOSTICS_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Requested experimental option requires the client-capable runtime; no device writes attempted']
+    if performance is not None and (performance.get('pipeline_trace') or performance.get('gl_shader_trace') or performance.get('moby_prewarm') or performance.get('async_pipelines')) and PERFORMANCE_DIAGNOSTICS_CAPABILITY not in runtime_info.get('capabilities', []):
+        return ['Pipeline tracing/prewarm requires the diagnostic-capable runtime; no device writes attempted']
+    if performance is not None and performance.get('pgo_training'):
+        if PGO_TRAINING_CAPABILITY not in runtime_info.get('capabilities', []) or info.get('optimization', {}).get('pgo', {}).get('mode') != 'generate':
+            return ['PGO training requires the instrumented game and tmpfs capture runtime; no device writes attempted']
     if performance is not None and (workload != 'game' or PERFORMANCE_CAPABILITY not in info.get('capabilities', []) or PERFORMANCE_CAPABILITY not in runtime_info.get('capabilities', [])):
         return ['Normal-clock performance requires rebuilt engine and runtime candidates; no writes attempted']
-    if performance is not None and (performance.get('cpu_diagnostics') or performance.get('disable_water') or performance.get('disable_moby_metal') or performance.get('direct_present') or performance.get('whole_system_timings') or performance.get('minimal_detail') or performance.get('terrain_lod1') or performance.get('omit_shrubs')) and PERFORMANCE_DIAGNOSTICS_CAPABILITY not in runtime_info.get('capabilities', []):
+    if performance is not None and (performance.get('cpu_diagnostics') or performance.get('disable_water') or performance.get('disable_moby_metal') or performance.get('disable_actor_arrays') or performance.get('direct_present') or performance.get('whole_system_timings') or performance.get('minimal_detail') or performance.get('terrain_lod1') or performance.get('omit_shrubs') or performance.get('omit_sea') or performance.get('simple_sea') or performance.get('no_light') or performance.get('reuse_mesh_vertices') or performance.get('reuse_mesh_indices') or performance.get('reduce_distant_sparks') or performance.get('reduce_kalebo_traffic') or performance.get('fast_effects') or performance.get('dense_dynamic_palette') or performance.get('dense_dynamic_palette_auto') or performance.get('disable_gizmos') or performance.get('trim_postprocess') or performance.get('skip_hidden_hero_palette') or performance.get('large_retained_fx') or performance.get('sky_batch') or performance.get('audio') or performance.get('audio_linear') or performance.get('audio_profile') or performance.get('extract_profile') or performance.get('extract_single_thread') or performance.get('moby_prefetch') or performance.get('parallel_poses')) and PERFORMANCE_DIAGNOSTICS_CAPABILITY not in runtime_info.get('capabilities', []):
         return ['Typed CPU/water/metal diagnostics require a client-capable runtime; no writes attempted']
     if performance is not None and performance.get('disable_water') and engine.WATER_DISABLE_CAPABILITY not in info.get('capabilities', []):
         return ['Water-off performance requires the engine with conditional draw diagnostics; no writes attempted']
+    if performance is not None and performance.get('dense_dynamic_palette') and 'dense-dynamic-palette-v1' not in info.get('capabilities', []):
+        return ['Dense dynamic palette requires a supporting game candidate; no device writes attempted']
+    if performance is not None and performance.get('dense_dynamic_palette_auto') and 'dense-dynamic-palette-auto-v1' not in info.get('capabilities', []):
+        return ['Automatic dense dynamic palette requires a supporting game candidate; no device writes attempted']
+    if performance is not None and performance.get('dense_dynamic_palette_variable') and 'dense-dynamic-palette-variable-v1' not in info.get('capabilities', []):
+        return ['Class-sized dense dynamic palette requires a supporting game candidate; no device writes attempted']
+    if performance is not None and performance.get('dense_dynamic_palette_variable_auto') and 'dense-dynamic-palette-variable-auto-v1' not in info.get('capabilities', []):
+        return ['Automatic class-sized dynamic palette requires a supporting game candidate; no device writes attempted']
     if workload == 'game' and (info.get('features') != ['rc-engine/vertex-data-textures'] or 'global-egl-loader-v1' not in info.get('capabilities', []) or not {GAME_CAPABILITY, MEMORY_CAPABILITY, CLEANUP_CAPABILITY, MOUNT_NET_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
         return ['Game requires the texture renderer, global EGL, read-only capture and memory-capable runtime; no device writes attempted']
     if probe_kind == 'surface' and ('x11-selection-v1' not in info.get('capabilities', []) or not {X11_CAPABILITY, SURFACE_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
@@ -496,7 +1021,7 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
         return ['Device must have the idle stock frontend on its built-in display; no upload or execution attempted']
     abi = run / 'abi'
     abi.mkdir()
-    errors = [] if workload == 'game' and reuse_engine_abi(abi, profile, candidate) else probe.abi(abi, profile, candidate)
+    errors = [] if workload == 'game' and reuse_engine_abi(abi, profile, abi_candidate) else probe.abi(abi, profile, abi_candidate)
     if errors:
         return errors
     deployed = {}
@@ -599,7 +1124,11 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
     errors += muos_app.check_handoff(output)
     if workload == 'game':
         import game_device
-        errors += game_device.check_capture(run, output, dataset, level, performance=performance, exploratory_session=exploratory_session)
+        game_caps = info.get('capabilities', [])
+        legacy_variable_off = ('dense-dynamic-palette-variable-v1' in game_caps and
+                               'dense-dynamic-palette-variable-auto-v1' not in game_caps)
+        errors += game_device.check_capture(run, output, dataset, level, performance=performance,
+                                            exploratory_session=exploratory_session, legacy_variable_off=legacy_variable_off)
         if result.get('passed') is not True or result.get('exit_code') != 0 or result.get('error') is not None:
             errors.append('Device full-game runtime did not pass')
         write_json(run / 'game-scope.json', {'passed': not errors, 'errors': errors, 'exploratory': exploratory_session is not None,

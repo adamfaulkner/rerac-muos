@@ -108,6 +108,7 @@ impl Timing {
 
     /// `ticks(n)` 0x220e30: `cvt.w.s((0.25 + 0.25) + (f32)n · scale)` (`adda.s`, `madd.s`).
     pub fn ticks(&self, n: i32) -> i32 {
+        if self.timer_scale.0 == 0x3f80_0000 && (n as u32) <= 65_535 { return n; }
         let acc = Pf::b(0x3e80_0000) + Pf::b(0x3e80_0000);
         (acc + Pf::from_i32(n) * self.timer_scale).to_i32()
     }
@@ -842,6 +843,8 @@ pub struct Services {
     /// `0x1b0930[i]`: the level's splines (first point's w is used as a counter by the ammo-crate init), as
     /// raw words.
     pub splines: Vec<Vec<[u32; 4]>>,
+    /// Endpoint-validated direction cache for Kalebo's background traffic.
+    pub kalebo_traffic_directions: crate::path::DirectionCache,
     /// Snapshot frames of the mobys' blends (`0x1aabc0` slots), by moby index.
     pub snapshots: Vec<Option<MobyFrame>>,
     /// `0x1abcc0`: the moby groups (the active-list builder and the crates' group iteration read them).
@@ -990,6 +993,7 @@ impl Services {
             break_sound_tick: 0,
             break_fx_tick: 0,
             splines: Vec::new(),
+            kalebo_traffic_directions: crate::path::DirectionCache::default(),
             snapshots: Vec::new(),
             groups: Groups::default(),
             grid: Arc::new(MobyGrid::new()),
@@ -1888,10 +1892,30 @@ impl<'a> World<'a> {
     /// class's joint list or animation data the joint is the moby origin. Native `f32`.
     pub fn joint_point(&self, id: MobyId, list: usize) -> [f32; 4] {
         let q = self.joint_local(id, list);
+        self.joint_world_point(id, q)
+    }
+
+    fn joint_world_point(&self, id: MobyId, q: [f32; 4]) -> [f32; 4] {
         let m = &self.table.mobys[id];
         let r = &m.rows;
         let v: [f32; 4] = std::array::from_fn(|l| r[0][l] * q[0] + r[1][l] * q[1] + r[2][l] * q[2] + if l == 3 { q[3] } else { 0.0 });
         [v[0] + m.position[0], v[1] + m.position[1], v[2] + m.position[2], v[3]]
+    }
+
+    /// The same points as separate `joint_point` calls, sharing chain work
+    /// only when the evaluator proves that doing so preserves their semantics.
+    pub fn joint_points<const N: usize>(&self, id: MobyId, lists: [usize; N]) -> [[f32; 4]; N] {
+        let m = &self.table.mobys[id];
+        let Some(class) = self.classes.anim(m.o_class) else { return lists.map(|j| self.joint_point(id, j)); };
+        let chains: [&[u8]; N] = lists.map(|j|
+            self.svc.joint_lists.get(&m.o_class).and_then(|l| l.get(j)).map(Vec::as_slice).unwrap_or(&[]));
+        let snap = self.svc.snapshots.get(id).and_then(|s| s.as_ref());
+        let poses = rc_formats::moby_anim::evaluate_independent_chains_posed(class, &m.anim, snap, &chains, &[], &m.joint_mods);
+        let k = m.scale * (1.0 / 1024.0);
+        std::array::from_fn(|i| {
+            let t = poses[i][3];
+            self.joint_world_point(id, [t[0] * k, t[1] * k, t[2] * k, t[3]])
+        })
     }
 
     /// The first half of [`World::joint_point`]: the joint's translation in the moby's frame, `P.r3.xyz · (scale /
@@ -1951,6 +1975,22 @@ impl<'a> World<'a> {
     /// turned by the moby's rows, row 3 its point: `rc_formats::moby_anim::attach_matrix`). Without the class's joint
     /// list or animation data: the moby's rows and position.
     pub fn joint_matrix(&self, id: MobyId, list: usize) -> [[f32; 4]; 4] { self.joint_matrix_with(id, list, None) }
+
+    /// The same world matrices as separate `joint_matrix` calls, sharing
+    /// animation work when each chain is independently safe to batch.
+    pub fn joint_matrices<const N: usize>(&self, id: MobyId, lists: [usize; N]) -> [[[f32; 4]; 4]; N] {
+        let m = &self.table.mobys[id];
+        let Some(class) = self.classes.anim(m.o_class) else { return lists.map(|j| self.joint_matrix(id, j)); };
+        let chains = lists.map(|j| self.svc.joint_lists.get(&m.o_class)
+            .and_then(|l| l.get(j)).filter(|c| !c.is_empty()).map(Vec::as_slice));
+        if chains.iter().any(Option::is_none) { return lists.map(|j| self.joint_matrix(id, j)); }
+        let chains = chains.map(Option::unwrap);
+        let snap = self.svc.snapshots.get(id).and_then(|s| s.as_ref());
+        let poses = rc_formats::moby_anim::evaluate_independent_chains_posed(class, &m.anim, snap, &chains, &[], &m.joint_mods);
+        let rows = [m.rows[0], m.rows[1], m.rows[2]].map(|r| r.map(f32::to_bits));
+        std::array::from_fn(|i| rc_formats::moby_anim::attach_matrix(
+            &poses[i], &rows, [m.position[0], m.position[1], m.position[2]], m.scale))
+    }
 
     /// [`World::joint_matrix`] on the animation class `anim` when given (a scene actor's: its class with the scene's
     /// streamed sequence in the slot its +0x52 / +0x53 name), else the class table's.

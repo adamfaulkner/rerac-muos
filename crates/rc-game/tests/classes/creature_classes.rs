@@ -476,6 +476,52 @@ fn the_suck_cannon_takes_the_fleets_crew() { sucked_and_let_go(17, 1382, react::
 fn the_suck_cannon_takes_veldins_hopper() { sucked_and_let_go(18, 1906, react::Table::Veldin1906, 0xd0, 7, 2); }
 
 #[test]
+fn veldin_hopper_batched_joint_points_match_individual_calls() {
+    let Some(mut lv) = load(18) else { eprintln!("skipped: no extracted level 18"); return };
+    let ids = lv.of_class(1906);
+    assert!(!ids.is_empty());
+    let hero = hero_at([0.0, 0.0, 0.0]);
+    lv.load_pass(&hero);
+    for _ in 0..16 {
+        {
+            let w = lv.world(&hero);
+            for &id in &ids {
+                for lists in [[2, 3, 4], [2, 3, 99]] {
+                    let batch = w.joint_points(id, lists);
+                    let separate = lists.map(|j| w.joint_point(id, j));
+                    assert_eq!(batch.map(|p| p.map(f32::to_bits)), separate.map(|p| p.map(f32::to_bits)));
+                }
+            }
+        }
+        lv.tick(&hero);
+    }
+    eprintln!("hopper joint batching: {} actors, 16 ticks, including missing-list fallback", ids.len());
+}
+
+#[test]
+fn kalebo_trooper_batched_joint_matrices_match_individual_calls() {
+    let Some(mut lv) = load(16) else { eprintln!("skipped: no extracted level 16"); return };
+    let ids = lv.of_class(638);
+    assert!(!ids.is_empty());
+    let hero = hero_at([0.0, 0.0, 0.0]);
+    lv.load_pass(&hero);
+    for _ in 0..16 {
+        {
+            let w = lv.world(&hero);
+            for &id in &ids {
+                for lists in [[4, 5], [4, 99]] {
+                    let batch = w.joint_matrices(id, lists);
+                    let separate = lists.map(|j| w.joint_matrix(id, j));
+                    assert_eq!(batch.map(|m| m.map(|r| r.map(f32::to_bits))),
+                        separate.map(|m| m.map(|r| r.map(f32::to_bits))));
+                }
+            }
+        }
+        lv.tick(&hero);
+    }
+}
+
+#[test]
 fn a_knocked_horny_toad_presses_its_floor_switch() {
     let Some(mut lv) = load(18) else { eprintln!("skipped"); return };
     let c = 388;

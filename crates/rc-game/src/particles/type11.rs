@@ -47,6 +47,7 @@ const K10: F = 0x4120_0000;
 const K98: F = 0x411c_cccd;
 const K0075: F = 0x3d99_999a;
 const K16: F = 0x3fcc_cccd;
+const CAMERA_AXIS_GUARD: F = 0x4180_0000; // 16.0, safely larger than the 10-unit cutoff
 const K2: F = 0x4000_0000;
 /// The smoke colour (alpha 0x0f) a normal-blend spark fades to, and the flare colour.
 const SMOKE: u32 = 0x0f2f_3f3f;
@@ -54,6 +55,21 @@ const FLARE: u32 = 0x0fff_ffff;
 
 fn qw(r: &super::Record, o: usize) -> V4 { [0, 4, 8, 12].map(|k| Pf(rec::f(r, o + k))) }
 fn set_qw(r: &mut super::Record, o: usize, v: V4) { for (k, x) in v.iter().enumerate() { rec::set_f(r, o + 4 * k, x.0); } }
+
+/// Return the original PS2 distance only when the near-camera size adjustment
+/// applies. A component of magnitude at least 16 cannot produce length <10:
+/// its square is >=256 and the other squared terms cannot reduce the sum.
+#[inline]
+fn near_camera_distance(r: &super::Record, camera: [F; 3]) -> Option<F> {
+    let dx = ps2v::sub(rec::f(r, 0x10), camera[0]);
+    if dx & !ps2v::SIGN >= CAMERA_AXIS_GUARD { return None; }
+    let dy = ps2v::sub(rec::f(r, 0x14), camera[1]);
+    if dy & !ps2v::SIGN >= CAMERA_AXIS_GUARD { return None; }
+    let dz = ps2v::sub(rec::f(r, 0x18), camera[2]);
+    if dz & !ps2v::SIGN >= CAMERA_AXIS_GUARD { return None; }
+    let d = ph::len3([Pf(dx), Pf(dy), Pf(dz), Pf::ZERO]);
+    (d < Pf(K10)).then_some(d.0)
+}
 
 /// The frame-load throttle of [`spawn`] on the loads `[0x15f5d0, 0x15f5d4]`: false (drop the spawn) on a 0 draw.
 pub fn throttle(load: [F; 2], rng: &mut Rng) -> bool {
@@ -102,6 +118,7 @@ pub fn spawn(sys: &mut Particles, rng: &mut Rng, size: F, speed: F, pos: [F; 4],
 /// The spark-phase size (0x27fd4c..0x27fdf8): with S = +0x3c, N = +0x3b and T the timer,
 /// B = (8N − 3N·S)/(8S·S + 8S), A = (3N + 8B·S)/(−8S), and the larger root of A·x² + B·x + (N − T) = 0
 /// (`vsqrt` of the discriminant). It rises from 0 at T = N.
+#[cfg(test)]
 fn curve_size(s: F, n: F, t: F) -> F {
     use ps2v::{add, div, mul, sub};
     let f4 = mul(s, K8);
@@ -118,6 +135,44 @@ fn curve_size(s: F, n: F, t: F) -> F {
     let a2 = add(a, a);
     let r1 = div(sub(nb, root), a2);
     let r2 = div(add(nb, root), a2);
+    if lt(r1, r2) { r2 } else { r1 }
+}
+
+/// Per pool slot, retain only values independent of the changing timer. Raw
+/// S/N keys also make reuse of a killed particle's slot safe.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CurveCache {
+    size: F,
+    life: u8,
+    valid: bool,
+    n: F,
+    b_squared: F,
+    a_times_four: F,
+    negative_b: F,
+    twice_a: F,
+}
+
+#[inline]
+fn cached_curve_size(cache: &mut CurveCache, s: F, life: u8, t: F) -> F {
+    use ps2v::{add, div, mul, sub};
+    if !cache.valid || cache.size != s || cache.life != life {
+        let n = ps2v::itof0(life as i32);
+        let f4 = mul(s, K8);
+        let f21 = mul(n, K3);
+        let f20 = mul(n, K8);
+        let f0 = add(mul(f4, s), f4);
+        let f2 = mul(f21, s);
+        let f3 = mul(s, K8 | ps2v::SIGN);
+        let b = div(sub(f20, f2), f0);
+        let a = div(add(f21, mul(mul(b, K8), s)), f3);
+        *cache = CurveCache { size: s, life, valid: true, n,
+            b_squared: mul(b, b), a_times_four: mul(a, K4),
+            negative_b: b ^ ps2v::SIGN, twice_a: add(a, a) };
+    }
+    let disc = sub(cache.b_squared, mul(cache.a_times_four, sub(cache.n, t)));
+    let root = add(0, ps2v::sqrt(disc));
+    let r1 = div(sub(cache.negative_b, root), cache.twice_a);
+    let r2 = div(add(cache.negative_b, root), cache.twice_a);
     if lt(r1, r2) { r2 } else { r1 }
 }
 
@@ -154,11 +209,10 @@ pub fn update(sys: &mut Particles, i: usize, rng: &mut Rng) {
     }
     let r = &mut sys.pool.recs[i];
     if r[0x39] & 4 == 0 {
-        let size = curve_size(rec::f(r, 0x3c), ps2v::itof0(r[0x3b] as i32), ps2v::itof0(rec::i16(r, 0xa) as i32));
+        let size = cached_curve_size(&mut sys.type11_curves[i], rec::f(r, 0x3c), r[0x3b], ps2v::itof0(rec::i16(r, 0xa) as i32));
         rec::set_f(r, 0xc, size);
-        let d = ph::len3(ph::vsub(qw(r, 0x10), [Pf(cam[0]), Pf(cam[1]), Pf(cam[2]), Pf::ZERO]));
-        if d < Pf(K10) {
-            rec::set_f(r, 0xc, ps2v::mul(rec::f(r, 0xc), ps2v::add(ps2v::mul(d.0, K0075), K025)));
+        if let Some(d) = near_camera_distance(r, cam) {
+            rec::set_f(r, 0xc, ps2v::mul(rec::f(r, 0xc), ps2v::add(ps2v::mul(d, K0075), K025)));
         }
     }
     let f = ps2v::div(ps2v::itof0(rec::i16(r, 0xa) as i32), ps2v::itof0(r[0x3b] as i32));
@@ -197,9 +251,7 @@ pub fn update(sys: &mut Particles, i: usize, rng: &mut Rng) {
 /// the frame load 0x15f5d0 is above 1.
 fn smoke(sys: &mut Particles, i: usize, dt2: F, load0: F) {
     let r = &mut sys.pool.recs[i];
-    let n = ps2v::itof0(r[0x3b] as i32);
-    let s0 = ps2v::ftoi0(ps2v::mul(n, K075)) + 1;
-    let s1 = ps2v::ftoi0(ps2v::mul(n, K025)) + 1;
+    let (s0, s1) = smoke_thresholds(r[0x3b]);
     rec::set_f(r, 0x28, ps2v::add(rec::f(r, 0x28), ps2v::mul(dt2, K3)));
     set_qw(r, 0x10, ph::vadd(qw(r, 0x10), qw(r, 0x20)));
     set_qw(r, 0x20, ph::vscale(qw(r, 0x20), Pf(K098)));
@@ -217,12 +269,88 @@ fn smoke(sys: &mut Particles, i: usize, dt2: F, load0: F) {
     if fast_dec_timer(r, 0xa) != 0 { sys.kill_part(i); }
 }
 
+/// Byte-sized N times 3/4 or 1/4 is exactly representable in PS2 arithmetic;
+/// truncation therefore matches integer division after widening.
+#[inline]
+fn smoke_thresholds(life: u8) -> (i32, i32) {
+    let n = i32::from(life);
+    (3 * n / 4 + 1, n / 4 + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const C1: u32 = 0x4f00_8fff;
     const C2: u32 = 0x2f00_5f7f;
+
+    #[test]
+    fn smoke_thresholds_match_ps2_for_every_life_byte() {
+        for life in u8::MIN..=u8::MAX {
+            let n = ps2v::itof0(i32::from(life));
+            assert_eq!(smoke_thresholds(life),
+                (ps2v::ftoi0(ps2v::mul(n, K075)) + 1, ps2v::ftoi0(ps2v::mul(n, K025)) + 1));
+        }
+    }
+
+    #[test]
+    fn cached_curve_matches_original_across_reuse_and_raw_ps2_inputs() {
+        let mut cache = CurveCache::default();
+        let special = [0, ps2v::SIGN, 1, 0x007f_ffff, 0x0080_0000,
+            1.0f32.to_bits(), (-1.0f32).to_bits(), 0x7f7f_ffff, 0x7f80_0000,
+            0x7fff_ffff, 0xff80_0000, 0xffff_ffff];
+        for &size in &special {
+            for life in [0, 1, 2, 15, 127, 255] {
+                for &t in &special {
+                    assert_eq!(cached_curve_size(&mut cache, size, life, t),
+                        curve_size(size, ps2v::itof0(life as i32), t));
+                }
+            }
+        }
+        let mut state = 0x781a_5e2du32;
+        let mut next = || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
+        for _ in 0..40_000 {
+            let size = next();
+            let life = next() as u8;
+            // The first call changes this slot's key; following calls reuse it.
+            for _ in 0..3 {
+                let t = next();
+                assert_eq!(cached_curve_size(&mut cache, size, life, t),
+                    curve_size(size, ps2v::itof0(life as i32), t));
+            }
+        }
+    }
+
+    #[test]
+    fn camera_distance_guard_matches_original_ps2_arithmetic() {
+        let mut r = [0u8; super::super::RECORD_SIZE];
+        let check = |r: &super::super::Record, cam: [F; 3]| {
+            let d = ph::len3(ph::vsub(qw(r, 0x10), [Pf(cam[0]), Pf(cam[1]), Pf(cam[2]), Pf::ZERO]));
+            assert_eq!(near_camera_distance(r, cam), (d < Pf(K10)).then_some(d.0));
+        };
+        let boundaries = [0u32, ps2v::SIGN, 1, 0x007f_ffff, 0x0080_0000,
+            K10 - 1, K10, K10 + 1, CAMERA_AXIS_GUARD - 1, CAMERA_AXIS_GUARD, CAMERA_AXIS_GUARD + 1,
+            (-16.0f32).to_bits(), 0x7f7f_ffff, 0x7f80_0000, 0x7fff_ffff, 0xff80_0000, 0xffff_ffff];
+        for &x in &boundaries {
+            for &y in &boundaries {
+                rec::set_f(&mut r, 0x10, x); rec::set_f(&mut r, 0x14, y); rec::set_f(&mut r, 0x18, 0);
+                check(&r, [0; 3]);
+                check(&r, [y, x, x]);
+            }
+        }
+        for values in [[6.0f32, 6.0, 0.0], [6.0, 6.0, 6.0], [-6.0, 6.0, 0.0]] {
+            for (offset, value) in [0x10, 0x14, 0x18].into_iter().zip(values) {
+                rec::set_f(&mut r, offset, value.to_bits());
+            }
+            check(&r, [0; 3]);
+        }
+        let mut state = 0x8a4f_56c1u32;
+        let mut next = || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
+        for _ in 0..40_000 {
+            for offset in [0x10, 0x14, 0x18] { rec::set_f(&mut r, offset, next()); }
+            check(&r, [next(), next(), next()]);
+        }
+    }
 
     /// A crate spark as `CrateBreakFx` spawns it (size 400000, speed 8.5·dt, life 18, t1 27, t2 = t3 = 0), up
     /// the z axis from (100, 200, 30), the camera 50 units away.
@@ -237,6 +365,30 @@ mod tests {
     fn crate_spark(s: &mut Particles, rng: &mut Rng, life: i32) -> usize {
         let pos = [100f32, 200.0, 30.0, 0.0].map(f32::to_bits);
         spawn(s, rng, 0x48c3_5000, (8.5f32 / 60.0).to_bits(), pos, [0; 4], C1, C2, life, 27, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn cached_curve_follows_reused_particle_slots_and_level_reset() {
+        let (mut sys, mut rng) = system();
+        let run = |sys: &mut Particles, rng: &mut Rng, index: usize, size: F| {
+            let r = &mut sys.pool.recs[index];
+            rec::set_f(r, 0x3c, size);
+            rec::set_i16(r, 0xa, 9);
+            r[0x3a] = 2; // prevent child spawning during this test
+            let expected = curve_size(size, ps2v::itof0(18), ps2v::itof0(9));
+            update(sys, index, rng);
+            assert_eq!(rec::f(&sys.pool.recs[index], 0xc), expected);
+        };
+        let index = crate_spark(&mut sys, &mut rng, 18);
+        run(&mut sys, &mut rng, index, 100_000.0f32.to_bits());
+        sys.kill_part(index);
+        let reused = crate_spark(&mut sys, &mut rng, 18);
+        assert_eq!(reused, index);
+        run(&mut sys, &mut rng, reused, 400_000.0f32.to_bits());
+        sys.pool.level_init();
+        let reset = crate_spark(&mut sys, &mut rng, 18);
+        assert_eq!(reset, index);
+        run(&mut sys, &mut rng, reset, 200_000.0f32.to_bits());
     }
 
     fn draws(seed: u32, after: u32) -> usize {

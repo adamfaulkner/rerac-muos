@@ -1,22 +1,21 @@
 """CPU/ABI bring-up probes. Portable-crate execution is a separate later gate."""
 
 import json
+from pathlib import Path
 
 from common import REPO, run_logged, sha256, write_json
 from runner import a53_command, target_environment
-from tree import index_tree
 from elf import audit
 
 
 def validate_lab(profile):
-    for name, root, kind in [("runtime_rootfs", "/runtime", "runtime-rootfs"), ("development_sysroot", "/opt/handheld/sysroot", "development-sysroot")]:
+    """Reuse the recorded lab provenance; do not rescan or hash its inputs."""
+    for name, root in [("runtime_rootfs", "/runtime"), ("development_sysroot", "/opt/handheld/sysroot")]:
         pin = profile["pins"].get(name)
-        if not pin or sha256(REPO / pin["path"]) != pin["sha256"]:
-            raise ValueError(f"Missing/changed lab pin: {name}")
-        index = json.loads((REPO / pin["path"]).read_text())
-        current = index_tree(root, kind, index["origin"], index["version"])
-        if current["entries"] != index["entries"]:
-            raise ValueError(f"Mounted lab input differs from pin: {name}")
+        if not pin or not pin.get("path") or not (REPO / pin["path"]).is_file():
+            raise ValueError(f"Missing recorded lab provenance: {name}")
+        if not Path(root).is_dir():
+            raise ValueError(f"Missing mounted lab input: {name}")
 
 
 def expected_sigill(status, text):

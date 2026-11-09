@@ -44,10 +44,38 @@ struct Window {
     screenshot: PathBuf,
     ready: Option<Instant>,
     start: Option<(Instant, u64)>,
-    simulation_start: Option<u64>,
+    simulation: CounterContinuity,
     previous: Option<Instant>,
     intervals: Vec<f64>,
     done: bool,
+}
+
+/// Only certify endpoint subtraction when the existing frame samples have
+/// not observed the game counter going backwards or disappearing.
+#[derive(Default)]
+struct CounterContinuity {
+    start: Option<u64>,
+    previous: Option<u64>,
+    discontinuous: bool,
+}
+
+impl CounterContinuity {
+    fn begin(&mut self, value: Option<u64>) {
+        self.start = value;
+        self.previous = value;
+        self.discontinuous = value.is_none();
+    }
+
+    fn observe(&mut self, value: Option<u64>) {
+        if !matches!((self.previous, value), (Some(a), Some(b)) if b >= a) {
+            self.discontinuous = true;
+        }
+        self.previous = value;
+    }
+
+    fn ticks(&self) -> Option<u64> {
+        if self.discontinuous { None } else { Some(self.previous?.checked_sub(self.start?)?) }
+    }
 }
 
 impl Plugin for PerformancePlugin {
@@ -58,7 +86,7 @@ impl Plugin for PerformancePlugin {
         assert!((10..=1800).contains(&seconds), "RC_PERF_SECONDS must be 10..1800");
         let report = std::env::var_os("RC_PERF_REPORT").expect("RC_PERF_REPORT is required").into();
         let screenshot = std::env::var_os("RC_SCREENSHOT").expect("RC_SCREENSHOT is required").into();
-        app.insert_resource(Window { seconds, report, screenshot, ready: None, start: None, simulation_start: None, previous: None, intervals: Vec::new(), done: false })
+        app.insert_resource(Window { seconds, report, screenshot, ready: None, start: None, simulation: CounterContinuity::default(), previous: None, intervals: Vec::new(), done: false })
             .add_systems(Last, measure)
             .add_systems(Update, report_window_policy);
         let diagnostics = diagnostics_enabled();
@@ -170,11 +198,11 @@ fn record(stages: &mut Stages, boundary: usize, names: &[&str], label: &str) {
 struct MainStages(Stages);
 
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
-enum MainMark { Begin, AfterFirst, AfterInput, AfterFixed, AfterUpdate, AfterPost, End }
+enum MainMark { Begin, AfterFirst, AfterInput, AfterFixed, AfterUpdate, AfterSpawn, AfterPost, End }
 
 fn main_mark<const N: usize>(mut stages: ResMut<MainStages>) {
-    record(&mut stages.0, N, &["first", "input", "state_and_fixed", "update", "spawn_and_post", "last"], "main");
-    if N == 6 { system_timings::frame_end(); }
+    record(&mut stages.0, N, &["first", "input", "state_and_fixed", "update", "spawn_scene", "post_update", "last"], "main");
+    if N == 7 { system_timings::frame_end(); }
 }
 
 /// Inclusive system times: nested scopes must not be added to their parent.
@@ -241,12 +269,13 @@ fn install_main_timings(app: &mut App) {
         .add_systems(MainMark::AfterInput, main_mark::<2>)
         .add_systems(MainMark::AfterFixed, main_mark::<3>)
         .add_systems(MainMark::AfterUpdate, main_mark::<4>)
-        .add_systems(MainMark::AfterPost, main_mark::<5>)
-        .add_systems(MainMark::End, main_mark::<6>);
+        .add_systems(MainMark::AfterSpawn, main_mark::<5>)
+        .add_systems(MainMark::AfterPost, main_mark::<6>)
+        .add_systems(MainMark::End, main_mark::<7>);
     // A marker has no parallel work. Run it directly to avoid task dispatch
     // overhead and keep main-loop CPU boundaries on their calling thread.
     for label in [MainMark::Begin, MainMark::AfterFirst, MainMark::AfterInput,
-        MainMark::AfterFixed, MainMark::AfterUpdate, MainMark::AfterPost, MainMark::End]
+        MainMark::AfterFixed, MainMark::AfterUpdate, MainMark::AfterSpawn, MainMark::AfterPost, MainMark::End]
     {
         app.world_mut().schedule_scope(label, |_world, schedule| {
             schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
@@ -258,6 +287,7 @@ fn install_main_timings(app: &mut App) {
     order.insert_after(PreUpdate, MainMark::AfterInput);
     order.insert_after(bevy::app::RunFixedMainLoop, MainMark::AfterFixed);
     order.insert_after(Update, MainMark::AfterUpdate);
+    order.insert_after(bevy::app::SpawnScene, MainMark::AfterSpawn);
     order.insert_after(PostUpdate, MainMark::AfterPost);
     order.insert_after(Last, MainMark::End);
 }
@@ -306,6 +336,9 @@ fn percentile(sorted: &[f64], percent: usize) -> f64 {
     sorted[(sorted.len() * percent).div_ceil(100).saturating_sub(1).min(sorted.len() - 1)]
 }
 
+#[cfg(any(test, all(feature = "gles", not(target_arch = "wasm32"))))]
+fn draw_finish_profile_requested(value: Option<&str>) -> bool { value == Some("1") }
+
 fn measure(
     mut window: ResMut<Window>,
     pipelines: Res<crate::determinism::PipelineStatus>,
@@ -322,11 +355,12 @@ fn measure(
         let ready = *window.ready.get_or_insert(now);
         if now.duration_since(ready) < Duration::from_secs(5) { return; }
         window.start = Some((now, ticks.0));
-        window.simulation_start = play.as_ref().map(|play| play.game.counter);
+        window.simulation.begin(play.as_ref().map(|play| play.game.counter));
         window.previous = Some(now);
         println!("performance window: {} seconds begin after pipeline readiness and 5-second warmup; normal game time", window.seconds);
         return;
     }
+    window.simulation.observe(play.as_ref().map(|play| play.game.counter));
     let last = window.previous.replace(now).unwrap();
     window.intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
     let (start, first_tick) = window.start.unwrap();
@@ -337,9 +371,10 @@ fn measure(
     let mut sorted = window.intervals.clone();
     sorted.sort_unstable_by(f64::total_cmp);
     let game_ticks = ticks.0.saturating_sub(first_tick);
-    if let Some((first, play)) = window.simulation_start.zip(play.as_ref()) {
-        let actual = play.game.counter.saturating_sub(first);
+    if let Some(actual) = window.simulation.ticks() {
         println!("performance simulation: {actual} Game::counter ticks / {elapsed:.6}s = {:.3} Hz; fixed-schedule ticks {game_ticks}; world pauses are excluded from Game::counter", actual as f64 / elapsed);
+    } else {
+        println!("performance simulation: unavailable Game::counter discontinuity / {elapsed:.6}s; fixed-schedule ticks {game_ticks};");
     }
     let report = format!(concat!(
         "{{\"schema\":1,\"kind\":\"rerac-normal-clock-performance\",",
@@ -356,10 +391,10 @@ fn measure(
         return;
     }
     println!("performance complete: {:.2} FPS, p95 {:.2} ms, {:.2} game ticks/s, report {}", frames as f64 / elapsed, percentile(&sorted, 95), game_ticks as f64 / elapsed, window.report.display());
-    // This runs only after the immutable timing report. Synchronized draws
-    // diagnose driver/GPU waits and must never enter the measured FPS window.
+    // Synchronized draw profiling is separate from ordinary present counts.
+    // It is opt-in because glFinish changes scheduling and can interrupt audio.
     #[cfg(all(feature = "gles", not(target_arch = "wasm32")))]
-    if std::env::var_os("WGPU_GLES_TIMINGS").is_some() {
+    if draw_finish_profile_requested(std::env::var("RC_DRAW_FINISH_PROFILE").ok().as_deref()) {
         wgpu::hal::gles::request_draw_finish_profile();
     }
     let path = window.screenshot.clone();
@@ -376,6 +411,32 @@ fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulation_counter_discontinuity_invalidates_rate() {
+        let mut c = CounterContinuity::default();
+        c.begin(Some(100));
+        for v in [110, 110, 5, 150] { c.observe(Some(v)); }
+        assert_eq!(c.ticks(), None);
+        c.begin(Some(100));
+        c.observe(Some(110));
+        c.observe(Some(110));
+        assert_eq!(c.ticks(), Some(10));
+        c.observe(Some(0));
+        assert_eq!(c.ticks(), None);
+        c.begin(Some(100));
+        c.observe(None);
+        assert_eq!(c.ticks(), None);
+    }
+
+    #[test]
+    fn draw_finish_profile_is_explicitly_opt_in() {
+        assert!(!draw_finish_profile_requested(None));
+        for value in ["", "0", "true", "false", "2"] {
+            assert!(!draw_finish_profile_requested(Some(value)));
+        }
+        assert!(draw_finish_profile_requested(Some("1")));
+    }
 
     #[test]
     fn frame_percentiles_retain_stalls_and_handle_short_windows() {

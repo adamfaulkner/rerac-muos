@@ -18,8 +18,11 @@ use std::sync::{Arc, LazyLock, Mutex, Weak, atomic::{AtomicU64, Ordering}};
 use std::ops::Range;
 
 const UPLOAD_POOL_MIN: usize = 16 * 1024;
-const UPLOAD_POOL_BYTES: usize = 2 * 1024 * 1024;
-const UPLOAD_POOL_ENTRIES: usize = 8;
+// Dense scenes can rotate several large texture-upload buffers per frame. A
+// small pool churns through allocations even though those buffers are reused
+// almost immediately; retain a bounded working set instead.
+const UPLOAD_POOL_BYTES: usize = 8 * 1024 * 1024;
+const UPLOAD_POOL_ENTRIES: usize = 16;
 
 #[derive(Default)]
 struct UploadPool {
@@ -207,7 +210,7 @@ impl VertexDataBuffer {
     }
 }
 
-const SNAPSHOT_LIMIT: usize = 1024 * 1024;
+const SNAPSHOT_LIMIT: usize = 2 * 1024 * 1024;
 static SPARSE_FULL_BYTES: AtomicU64 = AtomicU64::new(0);
 static SPARSE_WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 static SPARSE_UPDATES: AtomicU64 = AtomicU64::new(0);
@@ -222,7 +225,7 @@ static SPARSE_HINT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 const RECYCLE_MIN: usize = 256 * 1024;
 const RECYCLE_CHUNK: usize = 1024;
 const RECYCLE_LIMIT: usize = 2;
-const RECYCLE_BYTES_LIMIT: u64 = 2 * 1024 * 1024;
+const RECYCLE_BYTES_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 struct SnapshotRecycle {
@@ -834,6 +837,29 @@ mod tests {
         buffers.insert(&handle, replacement).unwrap();
         assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &third_bytes, &[16..32], &mut token));
         assert_eq!(buffers.get(&handle).unwrap().source_bytes(), Some(third_bytes.as_slice()), "replacement falls back to full comparison");
+
+        // A dynamic-moby palette can exceed 1 MiB. Changed slots must retain
+        // untouched slots and tails, including when render extraction skips a
+        // publication and has to compare against an older snapshot.
+        let mut large = vec![0x5au8; 256 * 94 * 64];
+        let mut asset = ShaderBuffer::new(&large, RenderAssetUsages::default());
+        asset.enable_sparse_texture_updates();
+        let old = asset.streamed.as_ref().unwrap().clone();
+        let handle = buffers.add(asset);
+        let mut token = buffers.get(&handle).unwrap().snapshot_token();
+        let first_slot = 4 * 94 * 64;
+        large[first_slot..first_slot + 128].fill(0x13);
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &large,
+            &[first_slot..first_slot + 128], &mut token));
+        let second_slot = 190 * 94 * 64;
+        large[second_slot..second_slot + 64].fill(0x37);
+        assert!(crate::asset_write::set_buffer_with_dirty_ranges(&mut buffers, &handle, &large,
+            &[second_slot..second_slot + 64], &mut token));
+        let current = buffers.get(&handle).unwrap().streamed.as_ref().unwrap();
+        let regions = snapshot_changed_rows(&old, current, 2048).unwrap();
+        let mut reconstructed = old.0.clone();
+        for range in regions { reconstructed[range.clone()].copy_from_slice(&current.0[range]); }
+        assert_eq!(reconstructed, large);
     }
 
     #[test]

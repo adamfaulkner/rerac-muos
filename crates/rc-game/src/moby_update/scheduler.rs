@@ -339,9 +339,35 @@ struct ActivityCache {
 }
 thread_local! { static ACTIVITY_CACHE: RefCell<ActivityCache> = RefCell::new(ActivityCache::default()); }
 
+fn prefetch_mobys() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_MOBY_PREFETCH").as_deref() == Ok("1"));
+    *ON
+}
+
+/// Hint only: the record and its state field are both reached through a safe
+/// in-bounds reference, and the actual scheduler reads still happen in order.
+#[inline(always)]
+fn prefetch_state(mobys: &[Moby], index: usize) {
+    let Some(moby) = mobys.get(index.saturating_add(8)) else { return };
+    let address = std::ptr::addr_of!(moby.state);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{address}]", address = in(reg) address,
+            options(readonly, nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{std::arch::x86_64::_MM_HINT_T0}>(address.cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
+}
+
 /// `fun_0020d868` 0x265548: `(run list, target list)` for the camera at `cam` (0x167240).
 pub fn build_active_list(table: &MobyTable, cam: V4, groups: &Groups) -> (Vec<MobyId>, Vec<MobyId>) {
-    build_active_list_matching::<false, false>(table, cam, groups, |_| true)
+    if prefetch_mobys() { build_active_list_matching::<false, false, true>(table, cam, groups, |_| true) }
+    else { build_active_list_matching::<false, false, false>(table, cam, groups, |_| true) }
 }
 
 /// A fresh run-list projection for searches that only use a few moby kinds.
@@ -350,7 +376,8 @@ pub fn build_active_list(table: &MobyTable, cam: V4, groups: &Groups) -> (Vec<Mo
 pub fn build_active_list_filtered(
     table: &MobyTable, cam: V4, groups: &Groups, include: impl Fn(&Moby) -> bool,
 ) -> Vec<MobyId> {
-    build_active_list_matching::<true, false>(table, cam, groups, include).0
+    if prefetch_mobys() { build_active_list_matching::<true, false, true>(table, cam, groups, include).0 }
+    else { build_active_list_matching::<true, false, false>(table, cam, groups, include).0 }
 }
 
 /// Pure gameplay projections can skip groups without matching members.
@@ -358,10 +385,11 @@ pub fn build_active_list_filtered(
 pub fn build_active_list_projected(
     table: &MobyTable, cam: V4, groups: &Groups, projection: crate::tick::RunListProjection,
 ) -> Vec<MobyId> {
-    build_active_list_matching::<true, true>(table, cam, groups, |m| projection.includes(m)).0
+    if prefetch_mobys() { build_active_list_matching::<true, true, true>(table, cam, groups, |m| projection.includes(m)).0 }
+    else { build_active_list_matching::<true, true, false>(table, cam, groups, |m| projection.includes(m)).0 }
 }
 
-fn build_active_list_matching<const FILTERED: bool, const PRUNE_GROUPS: bool>(
+fn build_active_list_matching<const FILTERED: bool, const PRUNE_GROUPS: bool, const PREFETCH: bool>(
     table: &MobyTable, cam: V4, groups: &Groups, include: impl Fn(&Moby) -> bool,
 ) -> (Vec<MobyId>, Vec<MobyId>) {
     let diagnostics = scheduler_diagnostics();
@@ -389,6 +417,7 @@ fn build_active_list_matching<const FILTERED: bool, const PRUNE_GROUPS: bool>(
         if cache.rows.len() < table.mobys.len() { cache.rows.resize(table.mobys.len(), None); }
         let camera = [cam[0].0, cam[1].0, cam[2].0];
         for (id, m) in table.mobys.iter().enumerate() {
+            if PREFETCH { prefetch_state(&table.mobys, id); }
             if m.state == state::END { break; }
             if m.state >= 0x80 || m.mode & mode::NO_UPDATE != 0 { continue; }
             if m.group < 0 {
@@ -490,6 +519,44 @@ fn activity_definitely_far_x(m: &Moby, cam: V4) -> bool {
 #[cfg(test)]
 mod activity_broad_tests {
     use super::*;
+
+    #[test]
+    fn prefetched_lists_match_live_order_and_mutations() {
+        let mut mobys = Vec::new();
+        for id in 0..24 {
+            let mut m = Moby::zeroed();
+            m.group = -1;
+            m.class_slot = (id % 5) as u8;
+            m.visible = 1;
+            m.position[0] = id as f32;
+            if id % 3 == 0 { m.mode |= mode::TARGETABLE; }
+            mobys.push(m);
+        }
+        mobys[1].group = 3;
+        mobys[2].group = 3;
+        mobys[2].mode |= mode::NO_UPDATE;
+        mobys[20].state = state::END;
+        let mut table = MobyTable::new(mobys, 0);
+        let groups = Groups { lists: vec![None, None, None, Some(vec![2, 2, 1])] };
+        let cam = [Pf::ZERO; 4];
+        for change in 0..4 {
+            match change {
+                1 => table.mobys[2].mode |= mode::TARGETABLE,
+                2 => table.mobys[1].state = 0x80,
+                3 => table.mobys[10].state = state::END,
+                _ => {}
+            }
+            let normal = build_active_list_matching::<false, false, false>(&table, cam, &groups, |_| true);
+            let prefetch = build_active_list_matching::<false, false, true>(&table, cam, &groups, |_| true);
+            assert_eq!(prefetch, normal);
+            for projection in [crate::tick::RunListProjection::HeroTargets, crate::tick::RunListProjection::Targetable] {
+                let normal = build_active_list_matching::<true, true, false>(&table, cam, &groups, |m| projection.includes(m));
+                let prefetch = build_active_list_matching::<true, true, true>(&table, cam, &groups, |m| projection.includes(m));
+                assert_eq!(prefetch, normal);
+            }
+        }
+        prefetch_state(&[], usize::MAX);
+    }
 
     #[test]
     fn visible_and_unlimited_distance_bypass_cached_far_rejection() {

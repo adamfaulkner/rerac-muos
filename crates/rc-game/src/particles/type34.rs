@@ -82,6 +82,17 @@ fn wrap(a: f32) -> f32 {
     x
 }
 
+fn camera_side(sys: &mut Particles) -> (f32, f32) {
+    let yaw = sys.cam_yaw.to_bits();
+    if let Some((key, cosine, sine)) = sys.bubble_side {
+        if key == yaw { return (f32::from_bits(cosine), f32::from_bits(sine)); }
+    }
+    let side = wrap(sys.cam_yaw + std::f32::consts::FRAC_PI_2);
+    let (cosine, sine) = (side.cos(), side.sin());
+    sys.bubble_side = Some((yaw, cosine.to_bits(), sine.to_bits()));
+    (cosine, sine)
+}
+
 /// Update 0x2842e0: killed on the timer; above its level it stops rising and gets at most `ticks(14) − 2` to live;
 /// within 0.87 under it each tick `randi(20) == 0` cuts its life the same way (the one draw of the update); in its
 /// last `ticks(14)` the alpha fades (`A·t / ticks(14)`); the size grows 840 a tick up to its cap; the horizontal
@@ -91,7 +102,6 @@ fn wrap(a: f32) -> f32 {
 pub fn update(sys: &mut Particles, i: usize, rng: &mut Rng) {
     let speed = f32::from_bits(sys.time.speed);
     let t14 = sys.time.ticks(14);
-    let cam_yaw = sys.cam_yaw;
     let r = &mut sys.pool.recs[i];
     if fast_dec_timer(r, 0xa) != 0 {
         sys.kill_part(i);
@@ -127,15 +137,31 @@ pub fn update(sys: &mut Particles, i: usize, rng: &mut Rng) {
     set(r, 0x28, vz);
     let angle = wrap(f(r, 0x34) + f(r, 0x38));
     set(r, 0x34, angle);
-    let side = wrap(cam_yaw + std::f32::consts::FRAC_PI_2);
     let d = angle.sin() * f(r, 0x3c);
-    set(r, 0x10, f(r, 0x10) + side.cos() * d);
-    set(r, 0x14, f(r, 0x14) + side.sin() * d);
+    let (cosine, sine) = camera_side(sys);
+    let r = &mut sys.pool.recs[i];
+    set(r, 0x10, f(r, 0x10) + cosine * d);
+    set(r, 0x14, f(r, 0x14) + sine * d);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bubble_camera_side_cache_preserves_bits_and_invalidates_on_yaw_change() {
+        let mut sys = Particles::new(None, Vec::new());
+        for yaw in [0.0f32, -0.0, 0.3, -2.5, std::f32::consts::PI, 8.0, 0.3] {
+            sys.cam_yaw = yaw;
+            let side = wrap(yaw + std::f32::consts::FRAC_PI_2);
+            let expected = (side.cos().to_bits(), side.sin().to_bits());
+            let actual = camera_side(&mut sys);
+            assert_eq!((actual.0.to_bits(), actual.1.to_bits()), expected);
+            assert_eq!(sys.bubble_side.unwrap().0, yaw.to_bits());
+            let cached = camera_side(&mut sys);
+            assert_eq!((cached.0.to_bits(), cached.1.to_bits()), expected);
+        }
+    }
 
     /// A bubble deep under the surface rises (its vertical speed reaching 1.3 u/s), grows to its cap and draws
     /// nothing; one above its level stops rising and pops within `ticks(14) − 2` ticks.

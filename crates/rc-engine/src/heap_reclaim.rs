@@ -9,6 +9,20 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 
 use crate::level_switch::LevelGeneration;
 
+/// The experimental late-batch policy retains reclamation through the first
+/// fully-ready batch of each level. Later startup assets may still arrive.
+#[derive(Resource)]
+struct PipelineReclaimPolicy {
+    defer_late: bool,
+    settled_generation: Option<u64>,
+}
+
+impl PipelineReclaimPolicy {
+    fn defer(&self, generation: u64) -> bool {
+        self.defer_late && self.settled_generation == Some(generation)
+    }
+}
+
 /// Keep glibc's initial large-allocation threshold fixed for this constrained
 /// renderer. Dynamic threshold growth otherwise puts later temporary buffers
 /// into arenas, where smaller live objects can prevent returning their pages.
@@ -30,6 +44,10 @@ pub fn configure_allocator() -> anyhow::Result<()> {
 pub fn install(app: &mut App) {
     app.add_plugins(ExtractResourcePlugin::<LevelGeneration>::default());
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.insert_resource(PipelineReclaimPolicy {
+            defer_late: std::env::var("RC_DEFER_LATE_PIPELINE_TRIMS").as_deref() == Ok("1"),
+            settled_generation: None,
+        });
         render.add_systems(Render, (
             before_pipeline_compilation.after(RenderSystems::Prepare).before(RenderSystems::Render),
             after_pipeline_preparation.in_set(RenderSystems::Cleanup),
@@ -46,6 +64,7 @@ fn before_pipeline_compilation(
     generation: Res<LevelGeneration>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
+    policy: Res<PipelineReclaimPolicy>,
     mut previous: Local<Option<(u64, usize)>>,
 ) {
     let storage_limit = device.limits().max_storage_buffers_per_shader_stage;
@@ -55,6 +74,10 @@ fn before_pipeline_compilation(
     let batch = (generation.0, active);
     if active == 0 || *previous == Some(batch) { return; }
     *previous = Some(batch);
+    if policy.defer(generation.0) {
+        println!("heap reclaim: deferred late render preparation batch of {active} pipelines");
+        return;
+    }
     release_unused_pages("render preparation", generation.0);
 }
 
@@ -67,6 +90,7 @@ fn after_pipeline_preparation(
     generation: Res<LevelGeneration>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
+    mut policy: ResMut<PipelineReclaimPolicy>,
     mut previous: Local<Option<(u64, usize)>>,
 ) {
     let storage_limit = device.limits().max_storage_buffers_per_shader_stage;
@@ -80,7 +104,28 @@ fn after_pipeline_preparation(
     let batch = (generation.0, active);
     if active == 0 || *previous == Some(batch) { return; }
     *previous = Some(batch);
+    if policy.defer(generation.0) {
+        println!("heap reclaim: deferred late ready batch of {active} pipelines");
+        return;
+    }
     release_unused_pages("render pipelines", generation.0);
+    policy.settled_generation = Some(generation.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PipelineReclaimPolicy;
+
+    #[test]
+    fn late_deferral_keeps_initial_reclaim_and_resets_for_next_level() {
+        let mut policy = PipelineReclaimPolicy { defer_late: true, settled_generation: None };
+        assert!(!policy.defer(7));
+        policy.settled_generation = Some(7);
+        assert!(policy.defer(7));
+        assert!(!policy.defer(8));
+        policy.defer_late = false;
+        assert!(!policy.defer(7));
+    }
 }
 
 pub fn release_unused_pages(phase: &str, generation: u64) {

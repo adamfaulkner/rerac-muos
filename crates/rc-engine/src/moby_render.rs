@@ -315,6 +315,21 @@ fn part_pass(part: &Part, p: GsPass) -> GsPass {
     }
 }
 
+fn append_fade_prewarm_passes(passes: &mut Vec<GsPass>, part: &Part, texel: AlphaRange) {
+    for base in MobyBlend::Fading.passes(texel, part.mult_alpha) {
+        let late = part_pass(part, base);
+        if part.caster && caster_pass(base) != base && !passes.contains(&base) { passes.push(base); }
+        if !passes.contains(&late) { passes.push(late); }
+    }
+}
+
+fn append_translucent_prewarm_passes(passes: &mut Vec<GsPass>, part: &Part, texel: AlphaRange) {
+    for pass in MobyBlend::Translucent.passes(texel, part.mult_alpha) {
+        if matches!(pass, GsPass::EffectTested { aref: 0x60 } | GsPass::EffectLowAlpha { aref: 0x60 })
+            && !passes.contains(&pass) { passes.push(pass); }
+    }
+}
+
 /// A draw of an ordered moby ([`ExtraMobys::set_ordered`]): its display-blend version, so the whole moby is drawn in
 /// the effect pass in its band.
 fn ordered_pass(p: GsPass) -> GsPass {
@@ -745,6 +760,11 @@ impl Plugin for MobyRenderPlugin {
 
             // After moby_attach's PostUpdate upload of the extra records (read here).
             .add_systems(Last, update_extra_metal);
+        if reduce_kalebo_traffic() {
+            app.add_systems(PostUpdate, hide_kalebo_traffic_meshes
+                .after(update_moby_occlusion)
+                .before(VisibilitySystems::VisibilityPropagate));
+        }
     }
 }
 
@@ -863,6 +883,26 @@ fn part_texture(class: &LevelMobyClass, texture: i32) -> Option<usize> {
     }
 }
 
+/// Geometry counts for a diagnostic only; identical texture acceptance to the
+/// mesh builder, without creating GPU assets or reading the game data again.
+#[cfg(feature = "vertex-data-textures")]
+pub(crate) fn diagnostic_lod_indices(class: &LevelMobyClass) -> (usize, usize, u8) {
+    let count = |parts: &[MobySubmesh]| parts.iter().flat_map(|part| &part.triangles)
+        .filter(|triangle| part_texture(class, triangle.texture).is_some()).count() * 3;
+    let max_low_joint = if class.class.header.low_lod_joint_count == 0 { 0 } else {
+        class.class.low_lod.iter().flat_map(|part| &part.vertices)
+            .map(|vertex| *vertex.skin.joints[..vertex.skin.count.max(1) as usize].iter().max().unwrap())
+            .max().unwrap_or(0)
+    };
+    (count(&class.class.high_lod), count(&class.class.low_lod), max_low_joint)
+}
+
+#[cfg(feature = "vertex-data-textures")]
+pub(crate) fn dynamic_low_eligible(high: usize, low: usize, max_joint: u8, palette_slots: u32, pose_slots: u32, identity: bool) -> bool {
+    low > 0 && low < high && u32::from(max_joint) < palette_slots
+        && (identity || u32::from(max_joint) < pose_slots)
+}
+
 /// The first glow packet of a class's high or low packet list: class byte 0xa / 0xb (`lbu v1, 0xa(class + lod)`,
 /// level01 0x26b8b0); a value at or past the list's end means no glow packets (0xff on most classes).
 fn glow_from(class: &LevelMobyClass, low: bool) -> usize {
@@ -898,6 +938,22 @@ fn build_render_parts(class: &LevelMobyClass, lod: &[MobySubmesh], identity: boo
     #[cfg(not(feature = "vertex-data-textures"))]
     let atlas: Option<crate::world_atlas::WorldAtlas> = { let _ = (level, images); None };
     build_parts_with_atlas(class, lod, identity, glow_from, meshes, atlas.as_ref())
+}
+
+/// Time first-use dynamic class creation only when investigating frame hitches.
+fn build_extra_render_parts(class: &LevelMobyClass, low: bool, level: &LoadedLevel,
+    meshes: &mut Assets<Mesh>, images: &mut Assets<Image>) -> Vec<Part>
+{
+    let trace = std::env::var("RC_MOBY_BUILD_TRACE").as_deref() == Ok("1");
+    let start = trace.then(std::time::Instant::now);
+    let lod = if low { &class.class.low_lod } else { &class.class.high_lod };
+    let identity = low && class.class.header.low_lod_joint_count == 0;
+    let parts = build_render_parts(class, lod, identity, glow_from(class, low), level, meshes, images).0;
+    if let Some(start) = start {
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        println!("moby build trace: class={} low={} parts={} elapsed_ms={:.3} unix={unix:.3}", class.o_class, low, parts.len(), start.elapsed().as_secs_f64() * 1000.0);
+    }
+    parts
 }
 
 fn build_parts_with_atlas(class: &LevelMobyClass, lod: &[MobySubmesh], identity: bool, glow_from: usize,
@@ -1038,6 +1094,30 @@ fn write_record(out: &mut Vec<u8>, model: &Mat4, g: &GpuLights, misc: [u32; 4]) 
 }
 const RECORD_SIZE: usize = 208;
 
+fn spatial_palette_policy(level: u32, option: Option<&str>, planet_preset: bool) -> bool {
+    level == 9 && match option {
+        Some("1") => true,
+        Some(_) => false,
+        None => planet_preset,
+    }
+}
+
+/// Place nearby actors' palette ranges together without changing gameplay or
+/// draw order. The record's first misc word and animation base must agree.
+fn spatial_palette_layout(anims: &mut [AnimInstance], records: &mut [u8], placed: &mut [(usize, usize, [f32; 3])]) {
+    // The game's first two position axes are horizontal; one cell is eight
+    // game units. The original record index makes ties deterministic.
+    placed.sort_by_key(|&(record, _, p)| ((p[0] / 8.0).floor() as i32, (p[1] / 8.0).floor() as i32, record));
+    let mut base = 0u32;
+    for &(record, animation, _) in placed.iter() {
+        let anim = &mut anims[animation];
+        anim.base = base;
+        let at = record * RECORD_SIZE + 192;
+        records[at..at + 4].copy_from_slice(&base.to_le_bytes());
+        base += anim.slots;
+    }
+}
+
 /// A class texture scroll on a record (`misc.w`: s | t << 16, s16 each in 1/4096 of the texture: the offset
 /// `FUN_00263d90(class, s, t)` has added to every vertex ST of the class's packets; the Pyrocitor's pilot flame 179).
 pub fn set_uv_scroll(rec: &mut [u8], s: i16, t: i16) {
@@ -1137,6 +1217,26 @@ fn spawn_mobys(
         parts.insert(ci, (high, low, metal));
     }
 
+    // Optional startup-only experiment: derive the exact fade passes for the
+    // already-built bolt class without creating another mesh or texture atlas.
+    if level.particles.level == 7 && crate::moby_prewarm::fade_prewarm_enabled(7) {
+        let mut passes = Vec::new();
+        if let Some(&ci) = class_ix.get(&13) {
+            if let Some((high, low, _)) = parts.get(&ci) {
+                for part in high.0.iter().chain(low) {
+                    let texel = part.atlas.as_ref().map(|(_, alpha)| *alpha).unwrap_or_else(|| {
+                        level.textures.iter().find(|texture| texture.table == TextureTable::Moby && texture.index == part.texture)
+                            .map(|texture| AlphaRange::of(texture.texture.rgba.iter().skip(3).step_by(4)
+                                .map(|&a| if a == 0xff { 0x80 } else { a / 2 })))
+                            .unwrap_or(AlphaRange::OPAQUE)
+                    });
+                    append_fade_prewarm_passes(&mut passes, part, texel);
+                }
+            }
+        }
+        commands.insert_resource(crate::moby_prewarm::FadePasses(passes));
+    }
+
     // CPU colour table: every colour set flattened (packet by packet), when computed.
     let mut cpu_bytes = Vec::new();
     let set_base: Vec<u32> = m
@@ -1157,6 +1257,10 @@ fn spawn_mobys(
     let mut anims = Vec::new();
     let mut anim_index = vec![None; m.instances.len()];
     let mut palette_len = 0u32;
+    let override_ = std::env::var("RC_SPATIAL_MOBY_PALETTE").ok();
+    let spatial_palette = spatial_palette_policy(level.particles.level, override_.as_deref(),
+        std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"));
+    let mut palette_placements = Vec::new();
     for (ii, (inst, p)) in m.instances.iter().zip(&m.placed).enumerate() {
         let Some(p) = p else { write_record(&mut rec, &Mat4::ZERO, &GpuLights::default(), [0; 4]); continue };
         let r = Mat3::from_cols(Vec3::from(p.rows[0]), Vec3::from(p.rows[1]), Vec3::from(p.rows[2]));
@@ -1182,8 +1286,13 @@ fn spawn_mobys(
         if ac.sequence(0).is_none() && ac.joint_count > 0 { st.no_seq0 += 1; }
         if state.speed == 0.0 { st.static_ += 1; } else { st.animated += 1; }
         anim_index[ii] = Some(anims.len());
+        if spatial_palette { palette_placements.push((ii, anims.len(), inst.position)); }
         anims.push(AnimInstance { class: p.class, base: palette_len, slots, state, visible: true });
         palette_len += slots;
+    }
+    if spatial_palette {
+        spatial_palette_layout(&mut anims, &mut rec, &mut palette_placements);
+        println!("experimental: spatial placed-moby palette layout active");
     }
     st.palette = palette_len;
     // MAIN_WORLD too: the scheduler-driven instances' records are rewritten per tick (MobyOcclusion::drive).
@@ -1533,6 +1642,65 @@ fn coarse_distance_fades() -> bool {
     *ENABLED
 }
 
+/// Cosmetic Kalebo traffic reduction. Logical visibility remains unchanged so
+/// movement, exhaust, sound and the game's random stream keep their behavior.
+fn omit_kalebo_traffic(level: u32, class: i32, instance: usize, enabled: bool) -> bool {
+    enabled && level == rc_game::moby_update::classes::units::kalebo_traffic::REFERENCE_LEVEL
+        && (1667..=1671).contains(&class)
+        && (instance as u32).wrapping_mul(0x9e37_79b9) >> 31 != 0
+}
+
+fn reduce_kalebo_traffic() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let enabled = std::env::var("RC_REDUCE_KALEBO_TRAFFIC").as_deref() == Ok("1");
+        if enabled { println!("moby render: reduced Kalebo traffic meshes; logical visibility unchanged"); }
+        enabled
+    });
+    *ENABLED
+}
+
+#[derive(Default)]
+struct TrafficMeshSelection {
+    generation: Option<u64>,
+    instances: Vec<usize>,
+}
+
+/// Hide only physical meshes after logical culling and its deferred spawns.
+/// `shown`, animation state and gameplay's visibility feedback stay intact.
+fn hide_kalebo_traffic_meshes(
+    level: Res<crate::Level>,
+    generation: Res<crate::level_switch::LevelGeneration>,
+    state: Option<Res<MobyOcclusion>>,
+    mut selection: Local<TrafficMeshSelection>,
+    mut visibility: Query<&mut Visibility, Without<Camera3d>>,
+) {
+    let Some(state) = state.filter(|_| crate::level_load::level_index() == 16) else {
+        selection.generation = None;
+        selection.instances.clear();
+        return;
+    };
+    let classes = &level.0.mobys.classes;
+    if selection.generation != Some(generation.0) {
+        selection.instances.clear();
+        selection.instances.extend(state.draws.iter().enumerate().filter_map(|(ii, d)| {
+            let eligible = std::iter::once(d.class).chain(d.other.iter().map(|other| other.class))
+                .any(|class| classes.get(class).is_some_and(|c| omit_kalebo_traffic(16, c.o_class, ii, true)));
+            eligible.then_some(ii)
+        }));
+        selection.generation = Some(generation.0);
+    }
+    for &ii in &selection.instances {
+        let d = &state.draws[ii];
+        if !classes.get(d.class).is_some_and(|c| omit_kalebo_traffic(16, c.o_class, ii, true)) { continue; }
+        let Some(shown) = state.shown[ii] else { continue };
+        let group = d.groups.get(&shown.group).into_iter().flatten().copied();
+        let metal = d.metal.iter().copied().filter(|_| shown.metal);
+        for entity in group.chain(metal) {
+            if let Ok(mut vis) = visibility.get_mut(entity) { vis.set_if_neq(Visibility::Hidden); }
+        }
+    }
+}
+
 /// `MobyProc` for every placed instance (module doc): the occlusion test (after the "dead" check, which no
 /// static instance fails in the port), then crate::moby_lod, then the GS state ([`MobyBlend`], from moby+0x23 /
 /// +0x34 and the fade). Changes `Visibility` only when an instance's pick changes (spawning a group the first time
@@ -1550,6 +1718,7 @@ pub fn update_moby_occlusion(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<MobyMaterial>>,
     mut ents_q: Query<(&mut Visibility, &mut Transform), Without<Camera3d>>,
+    spawn_hidden: Query<(), With<crate::moby_spawn::SpawnHidden>>,
     time: Res<Time<Real>>,
     point_lights: Res<PointLightFrame>,
 ) {
@@ -1559,6 +1728,7 @@ pub fn update_moby_occlusion(
     let mask = occl.as_ref().map(|o| o.mask);
     let tans = crate::game_camera::projection_tans(cams.iter().next().and_then(|(_, p)| p));
     let prepared_view = moby_lod::prepare_view(tans);
+    let skip_hidden_hero = std::env::var("RC_SKIP_HIDDEN_HERO_PALETTE").as_deref() == Ok("1");
     let cam = cams.iter().next().map(|(t, _)| {
         let [fwd, left, up] = crate::game_camera::game_rows(t);
         (crate::game_camera::game_eye(t), moby_lod::camera_rows(fwd, left, up))
@@ -1606,6 +1776,9 @@ pub fn update_moby_occlusion(
                 }
                 Ok(p) => {
                     let p = if coarse_distance_fades() { moby_lod::coarse_opaque_fade(p, inp.alpha, mode) } else { p };
+                    let p = if p.low_lod {
+                        moby_lod::require_low_geometry(p, s.class_parts.get(&d.class).is_some_and(|parts| !parts[1].is_empty()))
+                    } else { p };
                     let group = GroupKey { low: p.low_lod, blend: MobyBlend::pick(mode, p.fading, p.alpha) };
                     let hidden = k.zip(anim.as_ref()).is_some_and(|(k, a)| a.hidden[k]);
                     let metal = s.metal_on && p.shine > 0 && !d.metal.is_empty() && !hidden;
@@ -1677,7 +1850,14 @@ pub fn update_moby_occlusion(
             // still skins, so retain its palette even with a rigid base mesh.
             // Do this before the unchanged-pick fast path and independently
             // of visibility/animation advancement.
-            let required = want.is_some_and(|w| w.metal || !w.group.low
+            // The gameplay hero is drawn by a separate extra instance. Its
+            // generic group can skip skinning only when every selected base
+            // entity is already SpawnHidden; newly spawned or untagged groups
+            // and the independent metal pass retain the original behavior.
+            let hidden_hero_base = skip_hidden_hero && a.gameplay_hero_index == Some(k)
+                && want.is_some_and(|w| !w.metal && d.groups.get(&w.group)
+                    .is_some_and(|ents| ents.iter().all(|&e| spawn_hidden.contains(e))));
+            let required = !hidden_hero_base && want.is_some_and(|w| w.metal || !w.group.low
                 || level.0.mobys.classes[d.class].class.header.low_lod_joint_count != 0);
             a.require_palette(k, required);
             if want.is_some() { a.note_visible(k, required); }
@@ -1757,6 +1937,93 @@ pub fn update_moby_occlusion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_palette_policy_scopes_preset_and_explicit_override() {
+        assert!(spatial_palette_policy(9, None, true));
+        assert!(!spatial_palette_policy(9, None, false));
+        assert!(spatial_palette_policy(9, Some("1"), false));
+        assert!(!spatial_palette_policy(9, Some("0"), true));
+        assert!(!spatial_palette_policy(4, None, true));
+        assert!(!spatial_palette_policy(4, Some("1"), true));
+    }
+
+    #[test]
+    fn spatial_palette_preserves_ranges_and_record_ownership() {
+        let state = AnimState { seq_a: 0, frame_a: 0, seq_b: 0, frame_b: 0, t: 0.0, speed: 1.0, rate: 1.0, flags: 0, trigger_count: 0, skip_advance: false };
+        let mut anims = vec![
+            AnimInstance { class: 7, base: 0, slots: 4, state, visible: true },
+            AnimInstance { class: 8, base: 4, slots: 2, state, visible: true },
+            AnimInstance { class: 9, base: 6, slots: 3, state, visible: false },
+        ];
+        let mut records = vec![0xa5; RECORD_SIZE * 4];
+        let mut placed = vec![(0, 0, [10.0, 0.0, 0.0]), (2, 1, [-1.0, 0.0, 0.0]), (3, 2, [10.0, -1.0, 0.0])];
+        spatial_palette_layout(&mut anims, &mut records, &mut placed);
+        assert_eq!(anims.iter().map(|a| (a.class, a.base, a.slots, a.visible)).collect::<Vec<_>>(),
+            [(7, 5, 4, true), (8, 0, 2, true), (9, 2, 3, false)]);
+        for (record, expected) in [(0, 5u32), (2, 0), (3, 2)] {
+            let at = record * RECORD_SIZE + 192;
+            assert_eq!(&records[at..at + 4], &expected.to_le_bytes());
+            assert!(records[record * RECORD_SIZE..at].iter().all(|v| *v == 0xa5));
+            assert!(records[at + 4..(record + 1) * RECORD_SIZE].iter().all(|v| *v == 0xa5));
+        }
+        assert!(records[RECORD_SIZE..2 * RECORD_SIZE].iter().all(|v| *v == 0xa5));
+    }
+
+    #[test]
+    fn fade_prewarm_passes_match_glow_and_caster_draws() {
+        let part = |glow, caster| Part { texture: 0, atlas: None, glow, mesh: Handle::default(),
+            mult_alpha: AlphaRange::OPAQUE, triangles: 1, caster };
+        let texel = AlphaRange { min: 0, max: 0x80 };
+        let mut glow = Vec::new();
+        append_fade_prewarm_passes(&mut glow, &part(true, false), texel);
+        assert_eq!(glow, [GsPass::OpaqueTested { aref: 8 }, GsPass::EffectLowAlpha { aref: 8 }]);
+        let mut caster = Vec::new();
+        append_fade_prewarm_passes(&mut caster, &part(false, true), texel);
+        assert_eq!(caster, [GsPass::OpaqueTested { aref: 8 }, GsPass::LateTested { aref: 8 },
+            GsPass::ColorOnlyLowAlpha { aref: 8 }]);
+        append_fade_prewarm_passes(&mut caster, &part(false, true), texel);
+        assert_eq!(caster.len(), 3, "equivalent parts do not create duplicate prewarm passes");
+    }
+
+    #[test]
+    fn translucent_prewarm_passes_are_deduplicated_and_limited_to_tested_variants() {
+        let part = Part { texture: 0, atlas: None, glow: false, mesh: Handle::default(),
+            mult_alpha: AlphaRange::OPAQUE, triangles: 1, caster: false };
+        let texel = AlphaRange { min: 0, max: 0x80 };
+        let mut passes = Vec::new();
+        append_translucent_prewarm_passes(&mut passes, &part, texel);
+        assert_eq!(passes, [GsPass::EffectTested { aref: 0x60 }, GsPass::EffectLowAlpha { aref: 0x60 }]);
+        append_translucent_prewarm_passes(&mut passes, &part, texel);
+        assert_eq!(passes.len(), 2);
+    }
+
+    #[test]
+    fn kalebo_traffic_reduction_is_stable_and_limited_to_cosmetic_classes() {
+        let selected = (0..1000).filter(|&i| omit_kalebo_traffic(16, 1667, i, true)).count();
+        assert!((480..=520).contains(&selected));
+        for i in 0..1000 {
+            let expected = omit_kalebo_traffic(16, 1667, i, true);
+            assert_eq!(omit_kalebo_traffic(16, 1671, i, true), expected);
+            assert!(!omit_kalebo_traffic(16, 1666, i, true));
+            assert!(!omit_kalebo_traffic(16, 1672, i, true));
+            assert!(!omit_kalebo_traffic(15, 1667, i, true));
+            assert!(!omit_kalebo_traffic(16, 1667, i, false));
+        }
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn dynamic_low_lod_requires_cheaper_geometry_and_a_valid_palette() {
+        assert!(dynamic_low_eligible(300, 90, 7, 8, 8, false));
+        assert!(!dynamic_low_eligible(300, 0, 0, 8, 8, false));
+        assert!(!dynamic_low_eligible(300, 300, 0, 8, 8, false));
+        assert!(!dynamic_low_eligible(300, 400, 0, 8, 8, false));
+        assert!(!dynamic_low_eligible(300, 90, 8, 8, 9, false));
+        assert!(!dynamic_low_eligible(300, 90, 0, 0, 8, false));
+        assert!(!dynamic_low_eligible(300, 90, 7, 8, 7, false));
+        assert!(dynamic_low_eligible(300, 90, 0, 8, 0, true));
+    }
 
     #[test]
     fn deferred_driven_record_matches_eager_lighting_and_preserves_misc() {
@@ -2093,11 +2360,13 @@ pub struct ExtraMobys {
     metal_images: HashMap<i32, (Handle<Image>, AlphaRange)>,
     /// High-LOD parts per class (`o_class`), built on first use.
     parts: HashMap<i32, Vec<Part>>,
+    /// Low-LOD dynamic parts, kept separate from the high-LOD/afterimage cache.
+    low_parts: HashMap<i32, Vec<Part>>,
     /// Metal parts per class (`o_class`), built on first use.
     metal_parts: HashMap<i32, Vec<MetalPart>>,
     /// [`ExtraMobys::show_slot`]: entities per (slot, class, blend), spawned on first use, and what each slot shows.
-    slot_ents: HashMap<(u32, i32, MobyBlend), Vec<Entity>>,
-    slot_shown: HashMap<u32, ((i32, MobyBlend), Vec3)>,
+    slot_ents: HashMap<(u32, i32, MobyBlend, bool), Vec<Entity>>,
+    slot_shown: HashMap<u32, ((i32, MobyBlend, bool), Vec3)>,
     /// [`ExtraMobys::show_slot`]: metal entities per (slot, class), spawned on first use, and the class whose metal a
     /// slot shows.
     slot_metal: HashMap<(u32, i32), Vec<Entity>>,
@@ -2132,6 +2401,8 @@ pub struct SlotLook {
     pub e: [[f32; 3]; 3],
     /// Deferred by `MobyProc` ([`MobyLook::late`]): a caster's draws after the shadow pass.
     pub late: bool,
+    /// Request the already-validated low-detail mesh for this dynamic slot.
+    pub low_lod: bool,
 }
 
 /// A metal entity of an extra instance: where update_extra_metal reads its placement and writes its shine.
@@ -2167,6 +2438,7 @@ impl ExtraMobys {
             cache: MatCache::new(proto),
             metal_images: HashMap::new(),
             parts: HashMap::new(),
+            low_parts: HashMap::new(),
             metal_parts: HashMap::new(),
             slot_ents: HashMap::new(),
             slot_shown: HashMap::new(),
@@ -2265,6 +2537,25 @@ impl ExtraMobys {
 }
 
 impl ExtraMobys {
+    /// Reuse this level's static high-LOD assets for an extra instance, when
+    /// they already exist. Materials and per-instance buffers remain separate.
+    pub(crate) fn seed_static_high(&mut self, occlusion: &MobyOcclusion, class_index: usize, class: &LevelMobyClass) -> bool {
+        let Some(parts) = occlusion.class_parts.get(&class_index).map(|lods| &lods[0]).filter(|parts| !parts.is_empty()) else { return false };
+        if self.parts.contains_key(&class.o_class) { return false; }
+        self.parts.insert(class.o_class, parts.clone());
+        true
+    }
+
+    /// Confirm a high-LOD slot actually uses the shared meshes and images.
+    pub(crate) fn uses_static_high(&self, occlusion: &MobyOcclusion, class_index: usize, o_class: i32) -> bool {
+        let Some(static_parts) = occlusion.class_parts.get(&class_index).map(|lods| &lods[0]) else { return false };
+        let Some(extra_parts) = self.parts.get(&o_class) else { return false };
+        !static_parts.is_empty() && static_parts.len() == extra_parts.len()
+            && static_parts.iter().zip(extra_parts).all(|(a, b)| a.mesh.id() == b.mesh.id()
+                && a.atlas.as_ref().map(|(image, _)| image.id()) == b.atlas.as_ref().map(|(image, _)| image.id()))
+            && self.slot_ents.keys().any(|(_, class, _, low)| *class == o_class && !low)
+    }
+
     /// Takes slot `slot` off the glow list (its glow packets drawn lit), for a moby the game's glow overwrite does not
     /// reach (docs/plan/moby_skinning_lighting.md §10). Two ways, per caller:
     /// * its mode bits lose 0x10 after `InitMobyInstance`: the page menus' widget mobys (+0x34 = 0 / 4, crate::menu_models);
@@ -2371,7 +2662,7 @@ impl ExtraMobys {
     }
 
     /// Shows slot `slot` of this record set as `class` (None: nothing) with the blend its [`SlotLook`] asks for
-    /// ([`MobyBlend`]): the entities of that (class, blend) are spawned on first use (high LOD) and shown, the slot's
+    /// ([`MobyBlend`]): the entities of that (class, blend, LOD) are spawned on first use and shown, the slot's
     /// other entities hidden; the class's metal entities are shown while the look's shine alpha is above 0 (spawned on
     /// first use); the entities follow the model's translation (the blended phase's sort key) and the slot's `MobyLod`
     /// record (vertex alpha, shine alpha and basis, glow word) is written. The record and palette are the caller's.
@@ -2387,12 +2678,12 @@ impl ExtraMobys {
         materials: &mut Assets<MobyMaterial>,
         buffers: &mut Assets<ShaderBuffer>,
     ) {
-        let want = view.map(|(c, l)| ((c.o_class, MobyBlend::pick(l.mode, l.fading, l.alpha)), l.model.w_axis.truncate()));
+        let want = view.map(|(c, l)| ((c.o_class, MobyBlend::pick(l.mode, l.fading, l.alpha), l.low_lod), l.model.w_axis.truncate()));
         let was = self.slot_shown.get(&slot).copied();
         let (want_key, was_key) = (want.map(|w| w.0), was.map(|w| w.0));
         if want_key != was_key {
             if let Some(k) = was_key {
-                for &e in self.slot_ents.get(&(slot, k.0, k.1)).into_iter().flatten() { commands.entity(e).insert(Visibility::Hidden); }
+                for &e in self.slot_ents.get(&(slot, k.0, k.1, k.2)).into_iter().flatten() { commands.entity(e).insert(Visibility::Hidden); }
             }
         }
         // The metal pass: MobyProc's shine gate (moby+0x73; crate::moby_lod).
@@ -2403,21 +2694,25 @@ impl ExtraMobys {
                 for &e in self.slot_metal.get(&(slot, k)).into_iter().flatten() { commands.entity(e).insert(Visibility::Hidden); }
             }
         }
-        let Some(((oc, blend), at)) = want else {
+        let Some(((oc, blend, low), at)) = want else {
             self.slot_shown.remove(&slot);
             self.slot_metal_shown.remove(&slot);
             return;
         };
         let (class, look) = view.unwrap();
         let t = Transform::from_translation(at);
-        let key = (slot, oc, blend);
+        let key = (slot, oc, blend, low);
         if let Some(ents) = self.slot_ents.get(&key) {
             if want_key != was_key || was.is_none_or(|w| w.1 != at) {
                 for &e in ents { commands.entity(e).insert((Visibility::Inherited, t)); }
             }
             if want_key != was_key || self.slot_late.get(&slot) != Some(&look.late) { queue_late(commands, ents.clone(), look.late); }
         } else {
-            let parts = self.parts.entry(oc).or_insert_with(|| build_render_parts(class, &class.class.high_lod, false, glow_from(class, false), level, meshes, images).0).clone();
+            let parts = if low {
+                self.low_parts.entry(oc).or_insert_with(|| build_extra_render_parts(class, true, level, meshes, images)).clone()
+            } else {
+                self.parts.entry(oc).or_insert_with(|| build_extra_render_parts(class, false, level, meshes, images)).clone()
+            };
             let name = format!("dynamic moby slot {slot} class {oc} {blend:?}");
             let ents = self.cache.spawn(commands, level, &parts, blend, look.late, t, slot, Visibility::Inherited, &name, images, materials);
             self.slot_ents.insert(key, ents);
@@ -2437,7 +2732,7 @@ impl ExtraMobys {
         } else {
             self.slot_metal_shown.remove(&slot);
         }
-        self.slot_shown.insert(slot, ((oc, blend), at));
+        self.slot_shown.insert(slot, ((oc, blend, low), at));
         let mut rec = [0u8; moby_lod::LOD_RECORD_SIZE];
         let shine = if want_metal.is_some() { look.shine } else { 0 };
         moby_lod::write_lod_record(&mut rec, look.alpha, 0, shine, moby_lod::glow_word(look.mode, look.glow), &look.e);
@@ -2510,6 +2805,31 @@ fn update_extra_metal(
 }
 
 impl MobyOcclusion {
+    /// Derive the possible fade passes from already-built class parts, without
+    /// loading or rescanning textures. Missing alpha metadata is conservative.
+    pub(crate) fn built_fade_passes(&self) -> Vec<GsPass> {
+        self.built_prewarm_passes(append_fade_prewarm_passes)
+    }
+
+    pub(crate) fn built_translucent_prewarm_passes(&self) -> Vec<GsPass> {
+        self.built_prewarm_passes(append_translucent_prewarm_passes)
+    }
+
+    fn built_prewarm_passes(&self, append: fn(&mut Vec<GsPass>, &Part, AlphaRange)) -> Vec<GsPass> {
+        let mut classes: Vec<_> = self.class_parts.iter().collect();
+        classes.sort_unstable_by_key(|(class, _)| **class);
+        let mut passes = Vec::new();
+        for (_, lods) in classes {
+            for part in lods.iter().flatten() {
+                let alpha = part.atlas.as_ref().map(|(_, range)| *range)
+                    .or_else(|| self.cache.images.get(&part.texture).map(|(_, range)| *range))
+                    .unwrap_or(AlphaRange { min: 0, max: u8::MAX });
+                append(&mut passes, part, alpha);
+            }
+        }
+        passes
+    }
+
     /// Reset directional-light provenance when the game rebuilds its table on
     /// death; the next driven publication will supply each new instance state.
     pub fn reset_driven_lights(&mut self) { self.driven_light_keys.fill(None); }

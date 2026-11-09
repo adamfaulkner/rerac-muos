@@ -204,10 +204,14 @@ var<private> point_list: u32 = 0xffffu;
 
 struct TfragVertex {
     @location(0) position: vec3<f32>,
+#ifdef RERAC_PACKED_TFRAG
+    @location(1) packed: u32,
+#else
     // (global vertex-info index, tfrag index | strip list << 16 | TEX1 K (s12, 1/16 units) << 18)
     @location(1) tref: vec2<u32>,
 #ifdef RERAC_VERTEX_DATA_TEXTURES
     @location(2) texture_meta: u32,
+#endif
 #endif
 #ifdef RERAC_BAKED_TFRAG
     @location(3) baked_uv: vec2<f32>,
@@ -327,9 +331,14 @@ fn vertex(v: TfragVertex) -> TfragVertexOutput {
     let fog = read_fog();
     let f = max(min(depth * fog.params.x + fog.params.y, fog.params.w), fog.params.z);
     out.fog = trunc(f) / 255.0;
+#ifdef RERAC_PACKED_TFRAG
+    out.k = f32(bitcast<i32>(v.packed << 2u) >> 20u) / 16.0;
+    out.texture_meta = v.packed & 0x8003ffffu;
+#else
     out.k = f32(bitcast<i32>(v.tref.y << 2u) >> 20u) / 16.0;
 #ifdef RERAC_VERTEX_DATA_TEXTURES
     out.texture_meta = v.texture_meta;
+#endif
 #endif
 #ifdef RERAC_GLES
     // Cancel perspective interpolation for the GS screen-space attributes.

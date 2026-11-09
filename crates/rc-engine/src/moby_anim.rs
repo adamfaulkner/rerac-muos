@@ -122,6 +122,8 @@ pub struct MobyAnim {
     /// Whether any selected mesh pass actually reads this instance's bones.
     /// Independent of visibility: rigid low LODs still advance their state.
     palette_required: Vec<bool>,
+    /// Generic hero instance replaced by a separately rendered gameplay model.
+    pub(crate) gameplay_hero_index: Option<usize>,
     /// Only immutable class/frame poses; snapshots and joint modifiers bypass
     /// this cross-frame cache. Cleared on level unload with the resource.
     cached_poses: HashMap<PoseKey, Arc<[u8]>>,
@@ -153,6 +155,7 @@ impl MobyAnim {
             identity: matrix_bytes(&IDENTITY), written: vec![false; n],
             active_indices: (0..n).collect(), written_indices: Vec::new(),
             palette_required: vec![true; n],
+            gameplay_hero_index: None,
             cached_poses: HashMap::new(), cached_pose_bytes: 0,
             pose_stats: PoseStats::default(),
         }
@@ -297,6 +300,17 @@ fn upload_palette(anim: Option<ResMut<MobyAnim>>, level: Res<crate::Level>, mut 
         { a.last_palette_snapshot = None; }
     }
     a.dirty_ranges.clear();
+    if crate::performance::diagnostics_enabled() && a.evals.is_multiple_of(120) {
+        if let Some(k) = a.gameplay_hero_index.filter(|&k| k < a.instances.len()) {
+            let i = &a.instances[k];
+            let s = &i.state;
+            let private = s.seq_a == moby_anim::SNAPSHOT_SEQ || !a.mods[k].is_empty();
+            let key = (i.class, s.seq_a, s.frame_a, s.seq_b, s.frame_b, s.t.to_bits(), private.then_some(k));
+            let active = a.active_indices.binary_search(&k).is_ok() && i.visible && !a.hidden[k] && a.palette_required[k];
+            println!("hidden hero palette diagnostic: active={active} private={private} cached={} joints={}",
+                !private && a.cached_poses.contains_key(&key), level.0.mobys.anim[i.class].joint_count);
+        }
+    }
     let changed = if a.enabled {
         let (changed, poses) = evaluate_all(a, &level.0.mobys.anim);
         a.eval_time += t0.elapsed();
@@ -332,10 +346,18 @@ type PoseKey = (usize, u8, u8, u8, u8, u32, Option<usize>);
 /// not hidden instances, which hold their pose (in instance order, so a later instance wins an overlap).
 /// Returns whether any byte changed and the number of distinct poses evaluated.
 fn evaluate_all(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (bool, usize) {
-    static PARALLEL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
-        std::env::var("RC_PARALLEL_POSES").as_deref() == Ok("1"));
-    if *PARALLEL { evaluate_all_parallel(anim, classes) }
+    static PARALLEL: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(||
+        std::env::var("RC_PARALLEL_POSES").ok());
+    if parallel_pose_policy(PARALLEL.as_deref(), crate::level_load::level_index()) { evaluate_all_parallel(anim, classes) }
     else { evaluate_all_serial(anim, classes) }
+}
+
+fn parallel_pose_policy(option: Option<&str>, level: u32) -> bool {
+    match option {
+        Some("1") => true,
+        Some("auto") => level == 18,
+        _ => false,
+    }
 }
 
 fn remember_pose(
@@ -514,7 +536,55 @@ fn evaluate_all_parallel(anim: &mut MobyAnim, classes: &[MobyAnimClass]) -> (boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn planet_parallel_pose_policy_follows_level_and_override() {
+        assert!(super::parallel_pose_policy(Some("auto"), 18));
+        assert!(!super::parallel_pose_policy(Some("auto"), 9));
+        assert!(!super::parallel_pose_policy(Some("0"), 18));
+        assert!(super::parallel_pose_policy(Some("1"), 9));
+        assert!(!super::parallel_pose_policy(None, 18));
+    }
     use super::*;
+
+
+    #[test]
+    fn driven_snapshots_follow_live_sequence_and_clear_on_reveal() {
+        let mut state = AnimState { seq_a: 0, frame_a: 0, seq_b: 0, frame_b: 0, t: 0.0,
+            speed: 1.0, rate: 1.0, flags: 0, trigger_count: 0, skip_advance: false };
+        let instance = AnimInstance { class: 0, base: 0, slots: 1, state, visible: true };
+        let mut anim = MobyAnim::new(true, vec![instance], Handle::default(), 1);
+        let frame = |byte| MobyFrame { header: rc_formats::moby_anim::MobyFrameHeader::default(),
+            quats: Vec::new(), scales: Vec::new(), trans: Vec::new(), payload: vec![byte; 16] };
+        let first = frame(1);
+        let second = frame(2);
+        let mods = [moby_anim::JointModifier { joint: 0, mode: 0, weight: 1.0,
+            quat: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3], trans: [1.0, 0.0, 0.0] }];
+        anim.pending[0] = Some(PendingChange { spawn: SpawnState { hidden: false, deleted: false,
+            sequence: 0, frame: 0, blend_ticks: None, change_at: None, speed: None,
+            mode_bits: 0, mode_clear: 0, position: None, runs_load_pass: true },
+            position: Vec3::ZERO, update_distance: 0 });
+        anim.hidden[0] = true;
+        anim.drive(0, state, Some(&first), &mods);
+        state.skip_advance = true;
+        assert_eq!(anim.instances[0].state, state);
+        assert!(anim.snapshots[0].is_none());
+        assert_eq!(anim.mods[0], mods);
+        assert!(anim.pending[0].is_none());
+        assert!(!anim.hidden[0]);
+
+        state.seq_a = moby_anim::SNAPSHOT_SEQ;
+        anim.drive(0, state, Some(&first), &mods);
+        assert_eq!(anim.snapshots[0].as_ref(), Some(&first));
+        anim.drive(0, state, Some(&second), &mods);
+        assert_eq!(anim.snapshots[0].as_ref(), Some(&second));
+        anim.drive(0, state, None, &mods);
+        assert!(anim.snapshots[0].is_none());
+        anim.drive(0, state, Some(&first), &mods);
+        state.seq_a = 0;
+        anim.drive(0, state, Some(&second), &[]);
+        assert!(anim.snapshots[0].is_none(), "ordinary sequence must discard a stale snapshot");
+        assert!(anim.mods[0].is_empty());
+    }
 
     #[test]
     fn parallel_pose_batches_preserve_serial_bytes_with_live_inputs_and_overlaps() {

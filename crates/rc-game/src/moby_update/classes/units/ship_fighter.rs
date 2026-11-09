@@ -127,8 +127,16 @@ fn pi(w: &World, id: MobyId, o: usize) -> i32 { c::pi32(w, id, o) }
 fn seti(w: &mut World, id: MobyId, o: usize, v: i32) { c::set_pi32(w, id, o, v) }
 
 /// Path `i` of the level (empty for −1 / missing).
-fn path(w: &World, i: i32) -> Vec<[f32; 4]> {
-    usize::try_from(i).ok().and_then(|i| w.svc.splines.get(i)).map_or(Vec::new(), |p| p.iter().map(|q| q.map(f32::from_bits)).collect())
+fn path<'a>(w: &'a World<'_>, i: i32) -> &'a [[u32; 4]] {
+    usize::try_from(i).ok().and_then(|i| w.svc.splines.get(i)).map_or(&[], Vec::as_slice)
+}
+
+/// Convert only the three points the fighter reads, keeping their original bits.
+fn path_points(pts: &[[u32; 4]], point: i32) -> Option<[[f32; 4]; 3]> {
+    let n = pts.len();
+    if n == 0 { return None; }
+    let i = (point.max(0) as usize) % n;
+    Some([pts[i].map(f32::from_bits), pts[(i + 1) % n].map(f32::from_bits), pts[(i + 2) % n].map(f32::from_bits)])
 }
 
 /// The rows (forward, left, up) of Euler `e` (`fun_001fa030` / `fun_001fa050`).
@@ -365,11 +373,7 @@ fn hits(w: &mut World, id: MobyId) {
 
 /// Level11 `0x31a438`: the step along the path (module doc).
 fn path_step(w: &mut World, id: MobyId) {
-    let pts = path(w, pi(w, id, pvo::PATH));
-    let n = pts.len();
-    if n == 0 { return; }
-    let i = (pi(w, id, pvo::POINT).max(0) as usize) % n;
-    let (p0, p1, p2) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n]);
+    let Some([p0, p1, p2]) = path_points(path(w, pi(w, id, pvo::PATH)), pi(w, id, pvo::POINT)) else { return };
     let t = pf(w, id, pvo::T);
     let y01 = atan(p0[0] - p1[0], p0[1] - p1[1]);
     let y12 = atan(p1[0] - p2[0], p1[1] - p2[1]);
@@ -491,4 +495,25 @@ pub fn launch(w: &mut World, g: i32, class: i16) -> Option<MobyId> {
         return Some(m);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_points;
+
+    #[test]
+    fn borrowed_path_points_match_full_conversion_and_wrapping() {
+        for n in [0, 1, 2, 3, 11] {
+            let path: Vec<[u32; 4]> = (0..n).map(|i| [i as u32, 0x8000_0000, 0x7fc1_2345, 0x3f80_0000 + i as u32]).collect();
+            for point in [i32::MIN, -1, 0, 1, 2, 12, i32::MAX] {
+                let converted: Vec<[f32; 4]> = path.iter().map(|p| p.map(f32::from_bits)).collect();
+                let expected = if converted.is_empty() { None } else {
+                    let i = point.max(0) as usize % converted.len();
+                    Some([converted[i], converted[(i + 1) % n], converted[(i + 2) % n]].map(|p| p.map(f32::to_bits)))
+                };
+                assert_eq!(path_points(&path, point).map(|points| points.map(|p| p.map(f32::to_bits))), expected);
+            }
+        }
+    }
+
 }

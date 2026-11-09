@@ -12,6 +12,8 @@ working hardware procedures and observed inventory are in the
 
 ## Current position and task queue
 
+**Current user requirement, 2026-11-03:** Optimize all sampled scenes toward at least 30 FPS with appropriate game ticks; 60 FPS remains the longer-term target. Playable measurements must have audio enabled. Reduced audio quality, reduced graphics detail and omitted shrubs are acceptable. The earlier audio-off planet sweep is diagnostic only. Start with Pokitaru’s sustained performance and track the separate Umbris hitch. This supersedes the older instruction below to defer audio bring-up.
+
 **2026-10-20 06:10 UTC: first physical >30 FPS feasibility milestone passes.**
 Strict full-byte 45-second and same-candidate 90-second runs average
 **30.789563 / 30.467341 FPS**, actual game clocks58.202494/57.735778Hz, fixed

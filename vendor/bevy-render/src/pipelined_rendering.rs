@@ -10,6 +10,23 @@ use bevy_tasks::ComputeTaskPool;
 
 use crate::RenderApp;
 
+#[derive(Default)]
+struct ExtractProfile {
+    frames: u32,
+    receive_ns: u128,
+    extract_ns: u128,
+}
+
+std::thread_local! {
+    static EXTRACT_PROFILE: std::cell::RefCell<ExtractProfile> = std::cell::RefCell::new(ExtractProfile::default());
+}
+
+fn extract_profile_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_EXTRACT_PROFILE").as_deref() == Ok("1"));
+    *ENABLED
+}
+
 /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
 ///
 /// The Main schedule of this app can be used to run logic after the render schedule starts, but
@@ -182,18 +199,36 @@ impl Plugin for PipelinedRenderingPlugin {
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
+    let profiling = extract_profile_enabled();
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
-            if let Some(mut render_app) = ComputeTaskPool::get()
+            let receive_started = profiling.then(std::time::Instant::now);
+            let app = ComputeTaskPool::get()
                 .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
                     s.spawn(async { render_channels.recv().await });
                 })
                 .pop()
-                .unwrap()
-            {
+                .unwrap();
+            let receive_ns = receive_started.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+            if let Some(mut render_app) = app {
+                let extract_started = profiling.then(std::time::Instant::now);
                 render_app.extract(world);
+                if let Some(started) = extract_started {
+                    EXTRACT_PROFILE.with(|p| {
+                        let mut p = p.borrow_mut();
+                        p.frames += 1;
+                        p.receive_ns += receive_ns;
+                        p.extract_ns += started.elapsed().as_nanos();
+                        if p.frames == 120 {
+                            println!("extract work: {} frames, receive/executor {:.3}ms/frame, extract {:.3}ms/frame (wall)",
+                                p.frames, p.receive_ns as f64 / p.frames as f64 / 1e6,
+                                p.extract_ns as f64 / p.frames as f64 / 1e6);
+                            *p = ExtractProfile::default();
+                        }
+                    });
+                }
 
                 render_channels.send_blocking(render_app);
             } else {

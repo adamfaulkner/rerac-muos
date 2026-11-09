@@ -6,6 +6,170 @@ use bevy::ecs::system::SystemState;
 use bevy::render::renderer::WgpuWrapper;
 
 #[test]
+#[ignore = "requires actual native GLES 3.2; run as a focused xtask test"]
+fn mesh_vertex_reuse_preserves_updates_and_index_changes() {
+    use bevy::mesh::{Indices, MeshVertexBufferLayouts, PrimitiveTopology};
+    use bevy::render::mesh::{allocator::{allocate_and_free_meshes, ElementClass, MeshAllocationKey, MeshAllocator, MeshAllocatorSettings}, RenderMesh};
+    use bevy::render::render_asset::ExtractedAssets;
+    use bevy::render::renderer::RenderAdapter;
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::GL;
+    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
+    assert!(adapter.get_info().driver_info.starts_with("OpenGL ES 3.2"));
+    let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: adapter.limits(), ..Default::default()
+    })).unwrap();
+    let mut world = World::new();
+    world.insert_resource(RenderAdapter(Arc::new(WgpuWrapper::new(adapter))));
+    world.insert_resource(RenderDevice::from(device.clone()));
+    world.insert_resource(RenderQueue(Arc::new(WgpuWrapper::new(queue.clone()))));
+    let mut settings = MeshAllocatorSettings::default();
+    settings.large_threshold = 0; // match the handheld's dedicated allocations
+    world.insert_resource(settings);
+    world.init_resource::<MeshVertexBufferLayouts>();
+    world.init_resource::<MeshAllocator>();
+    world.init_resource::<ExtractedAssets<RenderMesh>>();
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mesh reuse test"),
+        source: wgpu::ShaderSource::Wgsl(r#"
+            @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4(p, 1.0); }
+            @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0, 0.0, 0.0, 1.0); }
+        "#.into()),
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("mesh reuse test"), layout: None,
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 }] }] },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+        primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+    });
+    let target = device.create_texture(&wgpu::TextureDescriptor { label: None,
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+        dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+    let view = target.create_view(&Default::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut assets = Assets::<Mesh>::default();
+    let handle = assets.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+    let id = handle.id();
+    let previous = std::env::var_os("RC_MESH_REUSE_VERTEX");
+    let previous_index = std::env::var_os("RC_MESH_REUSE_INDEX");
+    std::env::set_var("RC_MESH_REUSE_VERTEX", "1");
+    std::env::set_var("RC_MESH_REUSE_INDEX", "1");
+    let allocator_system = world.register_system(allocate_and_free_meshes);
+    let mut original_buffer = None;
+    let mut previous_index_buffer = None;
+    for (frame, (move_first, outside_indices, expected_red)) in
+        [(false, false, true), (false, false, false), (false, false, true), (true, false, false), (false, true, false), (false, false, true)].into_iter().enumerate()
+    {
+        let shift = if move_first { 4.0 } else { 0.0 };
+        let vertices = vec![[-1.0 + shift, -1.0, 0.0], [1.0 + shift, -1.0, 0.0], [shift, 1.0, 0.0],
+                            [3.0, 3.0, 0.0], [4.0, 3.0, 0.0], [3.0, 4.0, 0.0]];
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vertices);
+        mesh.insert_indices(Indices::U32(if outside_indices { vec![3, 4, 5] } else { vec![0, 1, 2] }));
+        let mut extracted = ExtractedAssets::<RenderMesh>::default();
+        extracted.added.insert(id);
+        if frame != 0 { extracted.modified.insert(id); }
+        extracted.extracted.push((id, mesh));
+        world.insert_resource(extracted);
+        world.run_system(allocator_system).unwrap();
+        let allocator = world.resource::<MeshAllocator>();
+        let vertex = allocator.mesh_vertex_slice(&id).unwrap();
+        let index = allocator.mesh_index_slice(&id).unwrap();
+        let buffer_id = vertex.buffer.id();
+        let index_id = index.buffer.id();
+        if let Some(previous) = previous_index_buffer {
+            if frame == 1 || frame == 3 { assert_eq!(index_id, previous, "unchanged indices were replaced"); }
+            else { assert_ne!(index_id, previous, "changed indices reused their old buffer"); }
+        }
+        previous_index_buffer = Some(index_id);
+        if let Some(original) = original_buffer { assert_eq!(buffer_id, original, "vertex buffer changed at frame {frame}"); }
+        else { original_buffer = Some(buffer_id); }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                ..Default::default() });
+            pass.set_pipeline(&pipeline);
+            let vertex_buffer: &wgpu::Buffer = vertex.buffer;
+            let index_buffer: &wgpu::Buffer = index.buffer;
+            pass.set_vertex_buffer(0, vertex_buffer.slice(u64::from(vertex.range.start) * 12..));
+            pass.set_index_buffer(index_buffer.slice(u64::from(index.range.start) * 4..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..3, 0, 0..1);
+        }
+        encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo {
+            buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None },
+        }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        let submission = queue.submit([encoder.finish()]);
+        let (send, receive) = mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| send.send(result).unwrap());
+        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(Duration::from_secs(10)) }).unwrap();
+        receive.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let bytes = readback.slice(..).get_mapped_range();
+        assert_eq!(bytes[0] > 200, expected_red, "frame {frame}, pixel {:?}", &bytes[..4]);
+        drop(bytes);
+        readback.unmap();
+        if frame == 0 {
+            // The visibility system can compact indices in the same buffer. An
+            // unchanged mesh must preserve these GPU contents rather than
+            // replacing them with the original source data.
+            let allocator = world.resource::<MeshAllocator>();
+            let compacted = allocator.mesh_index_slice(&id).unwrap();
+            queue.write_buffer(compacted.buffer, 0, bytemuck::cast_slice(&[3u32, 4, 5]));
+        }
+        if frame == 1 {
+            // Simulate another system replacing the index allocation with a
+            // smaller compacted buffer while source mesh indices stay the same.
+            let render_device = world.resource::<RenderDevice>().clone();
+            let render_queue = world.resource::<RenderQueue>().clone();
+            let mut allocator = world.resource_mut::<MeshAllocator>();
+            let key = MeshAllocationKey::new(id, ElementClass::Index);
+            let layout = *allocator.slabs[&allocator.key_to_slab[&key]].element_layout();
+            let mut stage = allocator.stage_allocation();
+            stage.allocate_large(&key, layout);
+            stage.commit(&render_device, &render_queue);
+            allocator.copy_element_data(&key, 4, |mut target| target.copy_from_slice(&3u32.to_le_bytes()),
+                &render_device, &render_queue);
+            previous_index_buffer = Some(allocator.mesh_index_slice(&id).unwrap().buffer.id());
+        }
+    }
+    // Resizing must fall back to a new allocation, and a subsequent empty
+    // mesh must release it instead of preserving stale vertices.
+    let mut resized = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    resized.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 7]);
+    let mut extracted = ExtractedAssets::<RenderMesh>::default();
+    extracted.added.insert(id);
+    extracted.modified.insert(id);
+    extracted.extracted.push((id, resized));
+    world.insert_resource(extracted);
+    world.run_system(allocator_system).unwrap();
+    let allocator = world.resource::<MeshAllocator>();
+    let resized = allocator.mesh_vertex_slice(&id).unwrap();
+    assert_ne!(Some(resized.buffer.id()), original_buffer, "resize reused an undersized buffer");
+    assert_eq!(resized.range.end - resized.range.start, 7);
+    let mut empty = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    empty.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
+    let mut extracted = ExtractedAssets::<RenderMesh>::default();
+    extracted.added.insert(id);
+    extracted.modified.insert(id);
+    extracted.extracted.push((id, empty));
+    world.insert_resource(extracted);
+    world.run_system(allocator_system).unwrap();
+    assert!(world.resource::<MeshAllocator>().mesh_vertex_slice(&id).is_none(), "empty mesh retained stale vertices");
+    match previous { Some(value) => std::env::set_var("RC_MESH_REUSE_VERTEX", value), None => std::env::remove_var("RC_MESH_REUSE_VERTEX") }
+    match previous_index { Some(value) => std::env::set_var("RC_MESH_REUSE_INDEX", value), None => std::env::remove_var("RC_MESH_REUSE_INDEX") }
+}
+
+#[test]
 #[ignore = "requires actual native GLES 3.2; cargo xtask test-handheld vertex-data-gpu"]
 fn retained_hud_float_target_preserves_updates_and_clears_exactly() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();

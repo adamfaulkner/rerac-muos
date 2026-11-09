@@ -75,7 +75,10 @@ def unpack_payload(output, files, stream, *, validator=validate_files):
 
 def volatile_delta_root(wire_bytes):
     """Use bounded, unswapped RAM for disposable delta members when available."""
-    if wire_bytes > 16 * 1024 * 1024:
+    # This is the validated sum of extracted delta-member sizes, not the
+    # compressed archive size. Existing free-space and memory guards below
+    # still decide whether the bounded staging area actually fits.
+    if wire_bytes > 64 * 1024 * 1024:
         return None, 'delta exceeds RAM staging limit'
     root = Path('/dev/shm')
     try:

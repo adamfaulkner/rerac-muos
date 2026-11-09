@@ -1,10 +1,12 @@
 """Read-only owned loop leases, including Linux 4.9's non-atomic setup.
 
-The controller uses a unique run-owned image copy. A detached watcher holds the
-exact image/device descriptors before SET_FD and releases only that inode after
-the controller's pipe closes. Runtime workers must not inherit the pipe writer.
-Never use a shared installed image directly: the unique inode is the ownership
-proof even if setup dies before AUTOCLEAR can be enabled.
+The runtime image is a unique run-owned copy. An optional compressed game image
+is restricted to its exact immutable SD2 lab release and held under an exclusive
+advisory lock; callers must also hold the normal single-run lock and reuse its
+publication receipt. A detached watcher holds the exact image/device descriptors
+before SET_FD and releases only that inode after the controller's pipe closes.
+Runtime workers must not inherit the pipe writer. Never use a shared installed
+OS image directly.
 """
 
 import errno
@@ -76,6 +78,16 @@ def same_attachment(device, image):
         os.close(fd)
 
 
+def game_lease_paths(image, output, release_id):
+    if not isinstance(release_id, str) or not re.fullmatch(r'[a-f0-9]{64}', release_id):
+        return False
+    image, output = Path(image), Path(output)
+    expected = Path('/mnt/sdcard/rerac/lab/releases') / ('sha256-' + release_id) / 'game.squashfs'
+    runs = Path('/mnt/sdcard/rerac/lab/runs')
+    return (image == expected and output.name == 'game-lease' and output.parent.parent == runs
+            and bool(re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+', output.parent.name)))
+
+
 def watcher(reader, acknowledgement, device_fd, image_fd, output_fd, device, image):
     result = {'schema': 1, 'device': device, 'watcher_pid': os.getpid(), 'owned_image_device': image.st_dev, 'owned_image_inode': image.st_ino, 'released': False, 'error': None}
     try:
@@ -120,9 +132,11 @@ def watcher(reader, acknowledgement, device_fd, image_fd, output_fd, device, ima
 
 
 class LoopLease:
-    def __init__(self, image, expected_sha256, output):
+    def __init__(self, image, expected_sha256, output, *, verify_content=True, game_release_id=None):
         self.image, self.output = Path(image), Path(output)
         self.expected = expected_sha256
+        self.verify_content = verify_content
+        self.game_release_id = game_release_id
         self.writer = self.watcher = self.device_fd = None
         self.device = None
         self.cleanup_path = None
@@ -132,20 +146,35 @@ class LoopLease:
             raise RuntimeError('Create loop leases in the controller before entering the owned PID namespace')
         if sys.byteorder != 'little' or INFO.size != 232:
             raise RuntimeError('Unsupported loop_info64 ABI')
-        if not self.image.is_absolute() or self.image.parent != self.output or any(path.is_symlink() for path in [self.image, *self.image.parents]):
-            raise ValueError('Loop image must be a unique regular copy directly inside its owned run')
+        if not self.image.is_absolute() or any(path.is_symlink() for path in [self.image, *self.image.parents]):
+            raise ValueError('Loop image must be an absolute, unlinked path')
+        if self.game_release_id is None:
+            if self.image.parent != self.output:
+                raise ValueError('Runtime image must be directly inside its owned run')
+        else:
+            if (not game_lease_paths(self.image, self.output, self.game_release_id) or not self.output.is_dir()
+                    or any(path.is_symlink() for path in [self.output, *self.output.parents])):
+                raise ValueError('Compressed game image and lease must use their exact SD2 lab paths')
         image_fd = os.open(self.image, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
             image = os.fstat(image_fd)
             if not stat.S_ISREG(image.st_mode) or image.st_nlink != 1:
                 raise ValueError('Loop image must have a unique regular-file inode')
-            digest = hashlib.sha256()
-            with os.fdopen(os.dup(image_fd), 'rb') as source:
-                magic = source.read(4)
-                digest.update(magic)
-                for block in iter(lambda: source.read(1024 * 1024), b''):
-                    digest.update(block)
-            if magic != b'hsqs' or digest.hexdigest() != self.expected:
+            if self.game_release_id is not None:
+                try:
+                    fcntl.flock(image_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ValueError('Compressed game image is already leased') from None
+                if any((entry[0], entry[1]) == (image.st_dev, image.st_ino) for entry in attachments().values()):
+                    raise ValueError('Compressed game image is already attached to a loop device')
+            magic = os.pread(image_fd, 4, 0)
+            digest = None
+            if self.verify_content:
+                digest = hashlib.sha256()
+                with os.fdopen(os.dup(image_fd), 'rb') as source:
+                    for block in iter(lambda: source.read(1024 * 1024), b''):
+                        digest.update(block)
+            if magic != b'hsqs' or digest is not None and digest.hexdigest() != self.expected:
                 raise ValueError('Runtime squashfs magic/hash differs from its pin')
             control = os.open('/dev/loop-control', os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
             try:
@@ -168,7 +197,7 @@ class LoopLease:
                     if not owns(values, image) or values[8] & (READ_ONLY | AUTOCLEAR) != READ_ONLY | AUTOCLEAR or values[3] or values[4]:
                         raise RuntimeError('Owned loop is not whole-image read-only/autoclear')
                     with (self.output / 'loop-lease.json').open('x') as receipt:
-                        json.dump({'device': self.device, 'image': str(self.image), 'sha256': self.expected, 'device_id': image.st_dev, 'inode': image.st_ino, 'flags': values[8], 'watcher_pid': self.watcher, 'cleanup': self.cleanup_path.name}, receipt)
+                        json.dump({'device': self.device, 'image': str(self.image), 'sha256': self.expected, 'content_reverified': self.verify_content, 'device_id': image.st_dev, 'inode': image.st_ino, 'flags': values[8], 'watcher_pid': self.watcher, 'cleanup': self.cleanup_path.name}, receipt)
                     return self
                 raise RuntimeError('No loop device was available after bounded allocation retries')
             finally:

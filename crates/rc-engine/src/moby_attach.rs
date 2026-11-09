@@ -399,6 +399,14 @@ fn build(
     }
     let records = vec![0u8; items.len() * moby_render::EXTRA_RECORD_SIZE];
     let extra = ExtraMobys::new(level, records.clone(), crate::moby_anim::identity_palette(palette_len), buffers);
+    #[cfg(feature = "vertex-data-textures")]
+    if std::env::var("RC_SPARSE_ATTACH_PALETTE").as_deref() == Ok("1") {
+        if let Some(mut buffer) = buffers.get_mut(&extra.palette) {
+            buffer.enable_sparse_texture_updates();
+            println!("experimental: attachment palette sparse uploads {}, {} bytes",
+                if buffer.sparse_updates() { "enabled" } else { "unavailable" }, palette_len as usize * 64);
+        }
+    }
     let mut a = MobyAttach {
         host_k, host_class: placed.class, chains,
         host_rows: crate::moby_light::instance_rows(inst), host_pos: inst.position, host_scale: placed.scale,

@@ -209,7 +209,11 @@ def vertex_data_native(run):
     expected = ["handheld_release_diagnostics_have_real_system_names", "oversized_data_fails_before_allocation",
                 "raw_bits_survive_header_padding_and_row_boundaries", "integer_texture_reader_compiles_for_real_gles_320",
                 "upload_pool_reuses_allocations_and_bounds_total_capacity",
-                "actor_normal_uniform_preserves_source_bytes_and_render_only_usage"]
+                "actor_normal_uniform_preserves_source_bytes_and_render_only_usage",
+                "sparse_row_spans_match_previous_exact_boundaries_and_fallbacks",
+                "sparse_texture_rows_reconstruct_full_uploads_and_reject_unsafe_bases",
+                "hinted_palette_snapshots_handle_skips_overlaps_and_replacement",
+                "retired_palette_repairs_all_intervening_changes_and_keeps_clones_independent"]
     passed = (status == 0 and counts is not None and tuple(map(int, counts.groups())) == (len(expected), 0, 0)
               and all(f"test vertex_data::tests::{name} ... ok" in text for name in expected))
     write_json(run / "counts.json", {"exit_code": status, "counts": list(map(int, counts.groups())) if counts else None, "log_sha256": sha256(run / "vertex-data-tests.log")})
@@ -299,6 +303,23 @@ def vertex_data_gpu(run):
     return [] if status == 0 and all(marker in text for marker in markers) else ["Native integer vertex/slab readback failed; inspect gpu-tests.log"]
 
 
+def select_harness_tests(suite, filters):
+    """Select the union of repeatable name filters, keeping discovery order."""
+    if not filters:
+        return suite
+    if any(not value for value in filters):
+        raise ValueError('Harness filters must not be empty')
+
+    def selected(group):
+        for test in group:
+            if isinstance(test, unittest.TestSuite):
+                yield from selected(test)
+            elif any(value in test.id() for value in filters):
+                yield test
+
+    return unittest.TestSuite(selected(suite))
+
+
 def main(argv=None, *, result_runs=None):
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
@@ -306,7 +327,7 @@ def main(argv=None, *, result_runs=None):
     signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("lane", choices='inventory fetch-runtime target fixtures baseline harness index image runtime cpu-probe cpu native-compare compare device-gles device-platform device-status device-inventory device-recover device-session device-app device-memory device-audio-route device-data device-data-stage device-game build abi vertex-data-native prop-lod-native vertex-data-gpu vertex-data-render storage-render render-compare deploy deploy-stage delta-verify build-probe probe-abi device-vertex-data surface-native build-surface surface-abi bridge-scope bridge-abi bridge-start vm-prepare bridge-vm build-seatd egl-native egl-fault build-egl egl-abi build-bridge-runtime device-egl device-surface verify-runtime native-software-prepare'.split())
-    parser.add_argument('--harness-filter', help='harness only: run synthetic tests whose full names contain this string')
+    parser.add_argument('--harness-filter', action='append', help='harness only: run tests whose names contain any supplied filter; repeatable')
     parser.add_argument('--runtime-candidate', type=Path, help='bridge-vm/device-egl/device-surface/device-game: frozen shared runtime from build-bridge-runtime; cannot combine with --seatd-candidate')
     parser.add_argument('--data-reference', type=Path, help='device-game: successful complete device-data publication run')
     parser.add_argument('--vm-inputs', type=Path, help='Preserved vm-prepare run for bridge-vm')
@@ -353,6 +374,7 @@ def main(argv=None, *, result_runs=None):
     parser.add_argument('--threads', type=int, choices=range(5), default=0, help='Native capture or performance: task-pool count, zero keeps Bevy default')
     parser.add_argument("--vertex-data-textures", action="store_true", help="Build the optional zero-vertex-SSBO renderer (build lane only)")
     parser.add_argument("--thin-lto", action="store_true", help="Build lane only: explicit Thin LTO and one code-generation unit; recorded in candidate provenance")
+    parser.add_argument("--pgo-profile", type=Path, help="Build lane only: require and use this explicit PGO profile")
     parser.add_argument("--hud-demo", action="store_true", help="Native HUD-only visual QA: draw the deterministic demo with live game logic disabled")
     parser.add_argument('--hud-text-demo', action='store_true', help='Native --hud-demo only: fixed regular-font text for resolution/readability checks')
     parser.add_argument("--capture-frame", type=int, choices=range(1, 3001), default=180, help="Native visual QA: requested deterministic frame")
@@ -458,6 +480,8 @@ def main(argv=None, *, result_runs=None):
         parser.error("--vertex-data-textures is only for build")
     if args.thin_lto and args.lane != "build":
         parser.error("--thin-lto is only for build")
+    if args.pgo_profile and args.lane != "build":
+        parser.error("--pgo-profile is only for build")
     if (args.window_updates or args.world_lods or args.baked_terrain_lod is not None or args.palette_updates or args.pose_executor or args.transfer_resets or args.gfx_detail or args.hud_demo or args.capture_frame != 180 or args.no_sway or args.keep_storage or args.omit or args.legacy_alpha or args.stable_mask is not None or args.trace_mask) and args.lane not in ("vertex-data-render", "storage-render"):
         parser.error("--no-sway/--keep-storage/--omit are only for native renderer diagnosis")
     if args.lane not in ("inventory", "fetch-runtime"):
@@ -636,7 +660,7 @@ def main(argv=None, *, result_runs=None):
         elif args.lane == "device-platform":
             errors = hardware_device.platform(run, profile, ssh_argv)
         elif args.lane == "build":
-            errors = build.build(run, profile, args.vertex_data_textures, args.thin_lto)
+            errors = build.build(run, profile, args.vertex_data_textures, args.thin_lto, args.pgo_profile)
         elif args.lane == "build-probe":
             errors = probe.build(run, profile)
         elif args.lane == "probe-abi":
@@ -689,14 +713,7 @@ def main(argv=None, *, result_runs=None):
                 write_json(run / "runtime-inputs.json", {"base_index_sha256": sha256(args.base_index), "inventory_sha256": sha256(args.inventory)})
         else:
             suite = unittest.defaultTestLoader.discover(str(REPO / "tools/handheld/tests"))
-            if args.harness_filter:
-                def selected_tests(group):
-                    for test in group:
-                        if isinstance(test, unittest.TestSuite):
-                            yield from selected_tests(test)
-                        elif args.harness_filter in test.id():
-                            yield test
-                suite = unittest.TestSuite(selected_tests(suite))
+            suite = select_harness_tests(suite, args.harness_filter)
             with (run / "harness.log").open("x") as log:
                 result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
             if not result.wasSuccessful() or result.testsRun == 0:

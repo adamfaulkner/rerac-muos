@@ -210,6 +210,13 @@ impl Plugin for RenderCompatPlugin {
             } else {
                 info!("GL render schedules: parallel preparation; backend serializes the shared EGL context");
             }
+            if std::env::var("RC_EXTRACT_SINGLE_THREAD").as_deref() == Ok("1") {
+                let world = app.sub_app_mut(bevy::render::RenderApp).world_mut();
+                world.schedule_scope(bevy::render::ExtractSchedule, |_world, schedule| {
+                    schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+                });
+                info!("GL extraction schedule: single threaded");
+            }
             #[cfg(feature = "vertex-data-textures")]
             crate::handheld_profile::configure_main_schedules(app);
         }

@@ -2,6 +2,7 @@
 
 use alloc::borrow::Cow;
 use bevy_mesh::Indices;
+use bevy_platform::collections::HashSet;
 
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
@@ -9,10 +10,10 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Res, ResMut},
+    system::{Local, Res, ResMut},
     world::{FromWorld, World},
 };
-use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
+use wgpu::{BufferSize, BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
 
 #[cfg(feature = "morph")]
 use bevy_mesh::morph::MorphAttributes;
@@ -238,6 +239,38 @@ impl FromWorld for MeshAllocator {
     }
 }
 
+#[derive(Default)]
+struct ReusableMeshes {
+    vertices: HashSet<AssetId<Mesh>>,
+    indices: HashSet<AssetId<Mesh>>,
+}
+
+// Bounded source snapshots; GPU index contents may have been compacted later.
+#[derive(Default)]
+pub struct IndexSnapshots {
+    entries: std::collections::HashMap<AssetId<Mesh>, (ElementLayout, Vec<u8>, crate::render_resource::BufferId, u32, u32)>,
+    bytes: usize,
+}
+
+impl IndexSnapshots {
+    fn remove(&mut self, id: &AssetId<Mesh>) {
+        if let Some((_, old, _, _, _)) = self.entries.remove(id) { self.bytes -= old.len(); }
+    }
+    fn remember(&mut self, id: AssetId<Mesh>, layout: ElementLayout, data: &[u8],
+        buffer: crate::render_resource::BufferId, start: u32, end: u32) {
+        if let Some((old_layout, old, old_buffer, old_start, old_end)) = self.entries.get_mut(&id) {
+            if *old_layout == layout && old == data {
+                *old_buffer = buffer; *old_start = start; *old_end = end; return;
+            }
+        }
+        self.remove(&id);
+        if data.len() > 65536 { return; }
+        if self.bytes + data.len() > 1048576 { self.entries.clear(); self.bytes = 0; }
+        self.entries.insert(id, (layout, data.to_vec(), buffer, start, end));
+        self.bytes += data.len();
+    }
+}
+
 /// A system that processes newly-extracted or newly-removed meshes and writes
 /// their data into buffers or frees their data as appropriate.
 pub fn allocate_and_free_meshes(
@@ -247,9 +280,66 @@ pub fn allocate_and_free_meshes(
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
+    mut index_snapshots: Local<IndexSnapshots>,
 ) {
+    static REUSE_VERTICES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_MESH_REUSE_VERTEX").as_deref() == Ok("1"));
+    static REUSE_INDICES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_MESH_REUSE_INDEX").as_deref() == Ok("1"));
+    let mut reusable = ReusableMeshes::default();
+    if *REUSE_INDICES {
+        // A removed ID may be reinserted in the same frame. Never use its old snapshot.
+        for id in &extracted_meshes.removed { index_snapshots.remove(id); }
+        let extracted_ids: HashSet<_> = extracted_meshes.extracted.iter().map(|(id, _)| *id).collect();
+        for id in extracted_meshes.modified.iter().chain(extracted_meshes.added.iter()) {
+            if !extracted_ids.contains(id) { index_snapshots.remove(id); }
+        }
+        for (id, mesh) in &extracted_meshes.extracted {
+            let (Some(data), Some(layout)) = (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh)) else {
+                index_snapshots.remove(id); continue;
+            };
+            if mesh.get_vertex_buffer_size() == 0 || data.is_empty() {
+                index_snapshots.remove(id); continue;
+            }
+            let key = MeshAllocationKey::new(*id, ElementClass::Index);
+            let resident = mesh_allocator.key_to_slab.get(&key).and_then(|slab_id| {
+                let slab = mesh_allocator.slabs.get(slab_id)?;
+                if !matches!(slab, Slab::LargeObject(_)) || slab.element_layout() != &layout { return None; }
+                mesh_allocator.slab_allocation_slice(&key, *slab_id)
+            });
+            if extracted_meshes.modified.contains(id) && !extracted_meshes.removed.contains(id)
+                && resident.is_some_and(|slice| {
+                    let capacity = u64::from(slice.range.end - slice.range.start) * layout.size;
+                    capacity >= data.len() as u64 && index_snapshots.entries.get(id)
+                        .is_some_and(|(old_layout, old, old_buffer, start, end)|
+                            *old_layout == layout && old == data && *old_buffer == slice.buffer.id()
+                            && *start == slice.range.start && *end == slice.range.end)
+                }) {
+                reusable.indices.insert(*id);
+            }
+        }
+    }
+    if *REUSE_VERTICES {
+        for (id, mesh) in &extracted_meshes.extracted {
+            let size = mesh.get_vertex_buffer_size() as u64;
+            let key = MeshAllocationKey::new(*id, ElementClass::Vertex);
+            let Some(&slab_id) = mesh_allocator.key_to_slab.get(&key) else { continue };
+            // The handheld uses dedicated vertex buffers. Leave shared slab
+            // allocation and growth on Bevy's existing path.
+            if !matches!(mesh_allocator.slabs.get(&slab_id), Some(Slab::LargeObject(_))) { continue; }
+            let layout = ElementLayout::vertex(&mut mesh_vertex_buffer_layouts, mesh);
+            let same_layout = mesh_allocator.slabs.get(&slab_id).is_some_and(|slab| slab.element_layout() == &layout);
+            let resident_size = mesh_allocator.slab_allocation_slice(&key, slab_id)
+                .map(|slice| u64::from(slice.range.end - slice.range.start) * layout.size);
+            if reusable_vertex(extracted_meshes.modified.contains(id), extracted_meshes.removed.contains(id),
+                size, resident_size, same_layout) {
+                reusable.vertices.insert(*id);
+            }
+        }
+    }
+
     // Process removed or modified meshes.
-    mesh_allocator.free_meshes(&extracted_meshes);
+    mesh_allocator.free_meshes(&extracted_meshes, &reusable);
 
     // Process newly-added or modified meshes.
     mesh_allocator.allocate_meshes(
@@ -258,7 +348,28 @@ pub fn allocate_and_free_meshes(
         &mut mesh_vertex_buffer_layouts,
         &render_device,
         &render_queue,
+        &reusable,
     );
+    if *REUSE_INDICES {
+        // Record the actual allocation only after Bevy has allocated/uploaded it.
+        // A later replacement (including world-index compaction) invalidates it.
+        for (id, mesh) in &extracted_meshes.extracted {
+            let (Some(data), Some(layout), Some(slice)) =
+                (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh), mesh_allocator.mesh_index_slice(id)) else {
+                index_snapshots.remove(id); continue;
+            };
+            if mesh.get_vertex_buffer_size() == 0 || data.is_empty() { index_snapshots.remove(id); continue; }
+            index_snapshots.remember(*id, layout, data, slice.buffer.id(), slice.range.start, slice.range.end);
+        }
+    }
+}
+
+/// An in-place upload must have a live same-layout allocation and a wgpu
+/// aligned, nonempty write; added-only and unused IDs stay on the usual
+/// free/allocate path. A compatible modified replacement is fully overwritten.
+fn reusable_vertex(modified: bool, removed: bool, size: u64, resident_size: Option<u64>, same_layout: bool) -> bool {
+    modified && !removed && size != 0 && size.is_multiple_of(COPY_BUFFER_ALIGNMENT)
+        && same_layout && resident_size == Some(size)
 }
 
 impl MeshAllocator {
@@ -366,6 +477,7 @@ impl MeshAllocator {
         mesh_vertex_buffer_layouts: &mut MeshVertexBufferLayouts,
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
+        reusable: &ReusableMeshes,
     ) {
         let mut allocation_stage = self.slab_allocator.stage_allocation();
 
@@ -379,7 +491,10 @@ impl MeshAllocator {
             // Allocate vertex data. Note that we can only pack mesh vertex data
             // together if the platform supports it.
             let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
-            if self.general_vertex_slabs_supported {
+            if reusable.vertices.contains(mesh_id) {
+                // Keep the resident allocation; its complete contents are
+                // overwritten after any other slab growth is committed.
+            } else if self.general_vertex_slabs_supported {
                 allocation_stage.allocate(
                     &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
                     vertex_buffer_size,
@@ -397,12 +512,12 @@ impl MeshAllocator {
             if let (Some(index_buffer_data), Some(index_element_layout)) =
                 (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh))
             {
-                allocation_stage.allocate(
+                if !reusable.indices.contains(mesh_id) { allocation_stage.allocate(
                     &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
                     index_buffer_data.len() as u64,
                     index_element_layout,
                     mesh_allocator_settings,
-                );
+                ); }
             }
 
             // Allocate morph target data.
@@ -422,8 +537,20 @@ impl MeshAllocator {
 
         // Copy new mesh data in.
         for (mesh_id, mesh) in &extracted_meshes.extracted {
-            self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
-            self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
+            if reusable.vertices.contains(mesh_id) {
+                let slice = self.mesh_vertex_slice(mesh_id).expect("reused mesh allocation disappeared");
+                let len = mesh.get_vertex_buffer_size();
+                let stride = mesh.get_mesh_vertex_buffer_layout(mesh_vertex_buffer_layouts).0.layout().array_stride;
+                let offset = u64::from(slice.range.start) * stride;
+                if let Some(mut target) = render_queue.write_buffer_with(slice.buffer, offset, BufferSize::new(len as u64).expect("nonempty reused mesh")) {
+                    mesh.write_packed_vertex_buffer_data(target.slice(..len));
+                }
+            } else {
+                self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
+            }
+            if !reusable.indices.contains(mesh_id) {
+                self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
+            }
             #[cfg(feature = "morph")]
             self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
         }
@@ -497,11 +624,8 @@ impl MeshAllocator {
 
     /// Frees allocations for meshes that were removed, modified, or re-extracted
     /// this frame.
-    fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
+    fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>, reusable: &ReusableMeshes) {
         let mut deallocation_stage = self.slab_allocator.stage_deallocation();
-
-        // TODO: Consider explicitly reusing allocations for changed meshes of
-        // the same size
 
         // Free every mesh that `allocate_meshes` is about to reallocate. Despite
         // its name, `added` holds every mesh extracted this frame rather than only
@@ -515,8 +639,12 @@ impl MeshAllocator {
             .chain(extracted_meshes.added.iter());
 
         for mesh_id in meshes_to_free {
-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
+            if !reusable.vertices.contains(mesh_id) {
+                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
+            }
+            if !reusable.indices.contains(mesh_id) {
+                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
+            }
             #[cfg(feature = "morph")]
             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
         }
@@ -717,12 +845,13 @@ mod tests {
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
         assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
 
         // Being present in `added` alone must be enough to release the previous
         // allocation.
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -750,12 +879,13 @@ mod tests {
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
         assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
 
         let mut extracted_meshes = ExtractedAssets::<RenderMesh>::default();
         extracted_meshes.modified.insert(mesh_id);
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -781,6 +911,7 @@ mod tests {
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
 
         assert!(has_allocation(
@@ -800,7 +931,7 @@ mod tests {
             ElementClass::MorphTarget
         ));
 
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
 
         assert!(
             mesh_allocator.key_to_slab.is_empty(),
@@ -825,6 +956,7 @@ mod tests {
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
         assert!(has_allocation(
             &mesh_allocator,
@@ -834,13 +966,14 @@ mod tests {
 
         // The same ID comes back as a bare vertex-only mesh.
         let extracted_meshes = extracted_mesh(mesh_id, test_mesh());
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
         mesh_allocator.allocate_meshes(
             &settings,
             &extracted_meshes,
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
 
         assert!(has_allocation(
@@ -875,6 +1008,7 @@ mod tests {
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
         assert_eq!(mesh_allocator.slab_count(), 1);
         let original_slab =
@@ -883,13 +1017,14 @@ mod tests {
         // Adding a normal attribute widens the vertex, which needs a slab with a
         // different element layout.
         let extracted_meshes = extracted_mesh(mesh_id, wider_vertex_mesh());
-        mesh_allocator.free_meshes(&extracted_meshes);
+        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
         mesh_allocator.allocate_meshes(
             &settings,
             &extracted_meshes,
             &mut mesh_vertex_buffer_layouts,
             &render_device,
             &render_queue,
+            &ReusableMeshes::default(),
         );
 
         let new_slab =
@@ -945,13 +1080,14 @@ mod tests {
         let mut baseline = None;
         for _ in 0..rounds {
             let extracted_meshes = build(mesh_id, build_mesh());
-            mesh_allocator.free_meshes(&extracted_meshes);
+            mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
             mesh_allocator.allocate_meshes(
                 &settings,
                 &extracted_meshes,
                 &mut mesh_vertex_buffer_layouts,
                 &render_device,
                 &render_queue,
+                &ReusableMeshes::default(),
             );
 
             let size = mesh_allocator.slabs_size();

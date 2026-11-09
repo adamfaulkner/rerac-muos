@@ -54,6 +54,66 @@ fn lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] { [0, 1, 2, 3].map(|k| a[k
 /// a closed path reads past the path: its callers wrap `t` first), the port wraps it as well [L]. A negative `t`
 /// reads the header before the points in the game; here it is clamped to point 0 [L].
 pub fn pose(pts: &[Point], closed: bool, t: f32, want_rot: bool) -> ([f32; 4], [f32; 4]) {
+    pose_using(pts, closed, t, want_rot, |_, _, a, b| segment_direction(a, b))
+}
+
+/// Cache immutable segment directions for Kalebo's many background vehicles.
+/// Each slot checks the raw endpoint words, so paths may be replaced or edited.
+#[derive(Debug, Default)]
+pub struct DirectionCache {
+    paths: Vec<Vec<Option<DirectionEntry>>>,
+    allocated_slots: usize,
+}
+
+// A clone can rebuild this purely derived data from its own paths.
+impl Clone for DirectionCache {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+#[derive(Clone, Debug)]
+struct DirectionEntry { key: [u32; 6], result: [f32; 2] }
+
+impl DirectionCache {
+    fn direction(&mut self, path: usize, segment: usize, count: usize, a: [f32; 4], b: [f32; 4]) -> [f32; 2] {
+        const MAX_SLOTS: usize = 4096;
+        // Bound both individual paths and total allocated capacity.
+        if path >= 256 || count > 2048 || segment >= count { return segment_direction(a, b); }
+        if self.paths.len() <= path { self.paths.resize_with(path + 1, Vec::new); }
+        let slots = &mut self.paths[path];
+        if slots.len() < count {
+            let old_capacity = slots.capacity();
+            if self.allocated_slots + count.saturating_sub(old_capacity) > MAX_SLOTS
+                || slots.try_reserve_exact(count - slots.len()).is_err() { return segment_direction(a, b); }
+            let new_capacity = slots.capacity();
+            if self.allocated_slots + new_capacity - old_capacity > MAX_SLOTS {
+                *slots = Vec::new();
+                self.allocated_slots -= old_capacity;
+                return segment_direction(a, b);
+            }
+            self.allocated_slots += new_capacity - old_capacity;
+            slots.resize_with(count, || None);
+        }
+        let key = [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), b[0].to_bits(), b[1].to_bits(), b[2].to_bits()];
+        if let Some(entry) = &slots[segment] {
+            if entry.key == key { return entry.result; }
+        }
+        let result = segment_direction(a, b);
+        slots[segment] = Some(DirectionEntry { key, result });
+        result
+    }
+}
+
+fn segment_direction(a: [f32; 4], b: [f32; 4]) -> [f32; 2] {
+    let d = sub(b, a);
+    [atan(d[0], d[1]), atan(len2(d), d[2])]
+}
+
+/// Identical pose evaluation, sharing only endpoint-derived directions.
+pub fn pose_cached(pts: &[Point], closed: bool, t: f32, want_rot: bool, path: usize, cache: &mut DirectionCache) -> ([f32; 4], [f32; 4]) {
+    pose_using(pts, closed, t, want_rot, |segment, count, a, b| cache.direction(path, segment, count, a, b))
+}
+
+fn pose_using(pts: &[Point], closed: bool, t: f32, want_rot: bool, mut direction: impl FnMut(usize, usize, [f32; 4], [f32; 4]) -> [f32; 2]) -> ([f32; 4], [f32; 4]) {
     let n = pts.len() as i32;
     if n == 0 { return ([0.0; 4], [0.0; 4]); }
     let mut i = t as i32;
@@ -74,15 +134,11 @@ pub fn pose(pts: &[Point], closed: bool, t: f32, want_rot: bool) -> ([f32; 4], [
     let (p0, p1) = (pt(pts, idx(i)), pt(pts, idx(i1)));
     let pos = lerp(p0, p1, f);
     if !want_rot { return (pos, [0.0; 4]); }
-    let d = sub(p1, p0);
-    let yaw0 = atan(d[0], d[1]);
-    let pitch0 = atan(len2(d), d[2]);
+    let [yaw0, pitch0] = direction(idx(i), pts.len(), p0, p1);
     let (mut yaw1, mut pitch1, mut roll0, mut roll1) = (yaw0, pitch0, 0.0, 0.0);
     if !clamped {
         let p2 = pt(pts, idx(i2));
-        let e = sub(p2, p1);
-        yaw1 = atan(e[0], e[1]);
-        pitch1 = atan(len2(e), e[2]);
+        [yaw1, pitch1] = direction(idx(i1), pts.len(), p1, p2);
         roll0 = p0[3];
         roll1 = p1[3];
     }
@@ -195,6 +251,45 @@ mod tests {
         xyz.iter().enumerate().map(|(i, p)| [p[0], p[1], p[2], w.get(i).copied().unwrap_or(0.0)].map(f32::to_bits)).collect()
     }
     fn close(a: [f32; 4], b: [f32; 4]) -> bool { (0..3).all(|k| (a[k] - b[k]).abs() < 1e-4) }
+
+    #[test]
+    fn cached_directions_match_pose_across_paths_and_mutations() {
+        let mut cache = DirectionCache::default();
+        let mut pts = path(&[[0.0, -0.0, 0.0], [4.0, 0.0, 1.0], [4.0, 4.0, -2.0], [0.0, 2.0, 3.0]], &[0.0, 0.5, -1.0, 0.0]);
+        let bits = |(p, r): ([f32; 4], [f32; 4])| (p.map(f32::to_bits), r.map(f32::to_bits));
+        for round in 0..3 {
+            if round == 1 { pts[1][0] = (-0.0f32).to_bits(); pts[1][3] = 1.25f32.to_bits(); }
+            if round == 2 { pts[2][1] = f32::from_bits(0x7fc0_1234).to_bits(); }
+            for closed in [false, true] {
+                for t in [-2.0, -0.0, 0.0, 0.5, 1.25, 3.5, 17.0, f32::NAN] {
+                    for want_rot in [false, true] {
+                        for id in [0, 1, 255, 256] {
+                            assert_eq!(bits(pose_cached(&pts, closed, t, want_rot, id, &mut cache)),
+                                bits(pose(&pts, closed, t, want_rot)), "round {round}, closed {closed}, t {t}, path {id}");
+                        }
+                    }
+                }
+            }
+        }
+        for pts in [&[][..], &pts[..1]] {
+            for t in [0.0, 0.5, 3.0] {
+                assert_eq!(bits(pose_cached(pts, false, t, true, 0, &mut cache)), bits(pose(pts, false, t, true)));
+            }
+        }
+        for len in [2, 4] {
+            assert_eq!(bits(pose_cached(&pts[..len], true, 1.5, true, 0, &mut cache)),
+                bits(pose(&pts[..len], true, 1.5, true)));
+        }
+        let mut cloned = cache.clone();
+        assert_eq!(cloned.allocated_slots, 0);
+        assert_eq!(bits(pose_cached(&pts, true, 3.5, true, 0, &mut cloned)), bits(pose(&pts, true, 3.5, true)));
+        let a = [0.0; 4];
+        let b = [1.0; 4];
+        let mut bounded = DirectionCache::default();
+        for id in 0..4 { assert_eq!(bounded.direction(id, 0, 2048, a, b).map(f32::to_bits), segment_direction(a, b).map(f32::to_bits)); }
+        assert!(bounded.allocated_slots <= 4096);
+        assert_eq!(bounded.direction(0, 0, 2049, a, b).map(f32::to_bits), segment_direction(a, b).map(f32::to_bits));
+    }
 
     /// `0x294cb0`: along a row of waypoints the next one toward the target from the nearest one; the target itself when
     /// no waypoint is nearer it than the walker; the nearest one when it is also the one nearest the target.

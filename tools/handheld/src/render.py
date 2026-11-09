@@ -88,7 +88,34 @@ def check_quality(log, options):
     return ['Missing actual native quality evidence: ' + marker for marker in markers if marker not in log]
 
 
+def native_fresh_index_override(environment):
+    value = environment.get('RERAC_NATIVE_WORLD_INDEX_FRESH')
+    if value not in (None, '0', '1'):
+        raise ValueError('Invalid native fresh world-index override')
+    return value
+
+
+def native_planet_policy(environment):
+    value = environment.get('RERAC_NATIVE_PLANET_POLICY')
+    if value is None:
+        return None
+    if environment.get('RERAC_NATIVE_TIE_PLANET_CAPS') != '1' or not re.fullmatch(r'1:[0-9]+:[0-9]+:[0-9]+', value):
+        raise ValueError('Native planet policy requires the preset and a versioned mask')
+    lod1, terrain, props = (int(item) for item in value.split(':')[1:])
+    if any(mask > 0x7ffff for mask in (lod1, terrain, props)) or terrain & ~lod1:
+        raise ValueError('Invalid native planet policy mask')
+    return f'1:{lod1}:{terrain}:{props}'
+
+
+def native_planet_policy_error(policy, log):
+    if policy is not None and f'planet performance policy: {policy}' not in log.splitlines():
+        return 'Native game did not accept the requested planet performance policy'
+    return None
+
+
 def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_storage=False, omit=None, candidate=None, legacy_alpha=False, stable_mask=True, trace_mask=False, sync_pipelines=False, profile_allocations=False, default_slab_nodes=False, software=False, software_runtime=None, hud_demo=False, capture_frame=180, gfx_detail=None, transfer_resets=None, pose_executor=None, palette_updates=None, world_lods=None, window_updates=None, baked_terrain_lod=None, performance=None, cpu_diagnostics=False, whole_system_timings=False, quality=None, hud_text_demo=False, disable_moby_metal=False, disable_water=False):
+    from native_replay import capture_options
+    write_json(run / 'native-input-options.json', {'schema': 1, 'options': capture_options(os.environ)})
     if hud_text_demo and (not hud_demo or performance is not None):
         raise ValueError('Text readability QA needs a deterministic HUD demo')
     if performance is not None or quality is not None:
@@ -126,6 +153,35 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         if errors:
             return errors
         stage = run / "candidate"
+    early_tie = os.environ.get('RERAC_NATIVE_SUPPRESS_TIE_VERTICES') == '1'
+    late_tie = os.environ.get('RERAC_NATIVE_SUPPRESS_TIE_RASTER') == '1'
+    fog_tie = os.environ.get('RERAC_NATIVE_APPROX_TIE_FOG') == '1'
+    position_tie = os.environ.get('RERAC_NATIVE_POSITION_ONLY_TIE') == '1'
+    clip_depth = os.environ.get('RERAC_NATIVE_CLIP_TIE_DEPTH') == '1'
+    fixed_mip = os.environ.get('RERAC_NATIVE_FIXED_TIE_MIP') == '1'
+    if sum((early_tie, late_tie, fog_tie, position_tie, clip_depth, fixed_mip)) > 1:
+        raise ValueError('Choose only one fixed-tie diagnostic')
+    if early_tie or late_tie or fog_tie or position_tie or clip_depth or fixed_mip:
+        if not candidate or not vertex_data_textures:
+            raise ValueError('Fixed-tie diagnostic requires a frozen native vertex-data candidate')
+        import sys
+        sys.path.insert(0, str(REPO / 'crates/rc-engine/handheld'))
+        from client import suppress_fixed_tie_raster
+        derived = run / 'fixed-tie-diagnostic'
+        derived.mkdir()
+        os.link(stage / 'rerac', derived / 'rerac')
+        shutil.copytree(stage / 'assets', derived / 'assets', copy_function=os.link)
+        shader = derived / 'assets/shaders/tie.wgsl'
+        original = shader.read_bytes()
+        shader.unlink()  # The frozen candidate's hard-linked file stays unchanged.
+        shader.write_bytes(suppress_fixed_tie_raster(original, early=early_tie, bank_free=fog_tie, position_only=position_tie, clip_depth=clip_depth, fixed_mip=fixed_mip))
+        write_json(run / 'shader-override.json', {
+            'kind': 'fixed-tie-fixed-mip' if fixed_mip else 'fixed-tie-clip-depth' if clip_depth else 'fixed-tie-position-only' if position_tie else 'fixed-tie-bank-free-fog' if fog_tie else 'fixed-tie-vertex-suppression' if early_tie else 'fixed-tie-raster-suppression', 'base': str(stage),
+            'original_sha256': sha256(stage / 'assets/shaders/tie.wgsl'),
+            'override_sha256': sha256(shader),
+            'scope': 'Local diagnostic only; original candidate remains unchanged',
+        })
+        stage = derived
     binary = stage / "rerac"
     env = dict(os.environ)
     # Each capture owns its workload. Do not inherit unrelated play/debug
@@ -133,13 +189,15 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
     for key in list(env):
         if key.startswith(("RC_", "WGPU_", "MESA_", "LIBGL_", "GALLIUM_")):
             env.pop(key)
+    env.pop('RERAC_VALIDATION_REFRESH', None)
     env.update(
         WGPU_BACKEND="gl", MESA_GL_VERSION_OVERRIDE="3.2", RC_LEVEL=str(level),
         RC_FRONTEND="0", RC_SCENE="0", RC_AUDIO="0", RC_EXTRACTED=str(root), RC_DATA_DIR=str(root),
         RC_SETTINGS_FILE="0", RC_SAVE_DIR="0", RC_CACHE="0", RC_ASPECT="4:3", RC_RESOLUTION="window", RC_FULLSCREEN="1",
         RC_WINDOW_SIZE="640x480", RC_PIPELINE_SYNC="1" if sync_pipelines else "0",
         RC_CAPTURE_WINDOW="1", RC_SCREENSHOT_FRAME=str(capture_frame), RC_SCREENSHOT=str(run / "frame.png"),
-        RC_RENDER_DIAG="1", RC_HUD_DEMO="1" if hud_demo else "0", XDG_RUNTIME_DIR=str(run / "runtime"),
+        # Captures must not silently enable Bevy's per-pass profiler.
+        RC_RENDER_DIAG="0", RC_HUD_DEMO="1" if hud_demo else "0", XDG_RUNTIME_DIR=str(run / "runtime"),
         # Arrival cinematics hide the HUD and can consume its demo trigger
         # ticks. A HUD-only QA run uses the existing static-world play switch.
         RC_PLAY="0" if hud_demo else "1",
@@ -155,12 +213,186 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         RERAC_VALIDATION_LOG=str(run / "weston.log"), RERAC_VALIDATION_WIDTH="640", RERAC_VALIDATION_HEIGHT="480",
         MESA_SHADER_CACHE_DIR=str(run / "shader-cache"), NO_COLOR="1",
     )
+    if os.environ.get('RERAC_NATIVE_OMIT_SHRUBS') == '1':
+        env['RC_NO_SHRUBS'] = '1'
+    # Local upper-bound screen only; the normal device workload keeps sea
+    # rendering enabled, including when its separate RC_WATER path is off.
+    omit_sea = os.environ.get('RERAC_NATIVE_OMIT_SEA', '0')
+    if omit_sea not in ('0', '1'):
+        raise ValueError('Invalid native sea-omission diagnostic')
+    if omit_sea == '1':
+        env['RC_SEA'] = '0'
+    if switch := os.environ.get('RERAC_NATIVE_MSAA_SWITCH'):
+        if not re.fullmatch(r'[0-9]+:(?:0|2|4|8)', switch):
+            raise ValueError('Expected native MSAA switch as frame:0|2|4|8')
+        env['RC_MSAA_SWITCH'] = switch
+    if os.environ.get('RERAC_NATIVE_TRIM_UNUSED_POSTPROCESS') == '1':
+        env['RC_TRIM_UNUSED_POSTPROCESS'] = '1'
+    if os.environ.get('RERAC_NATIVE_TRIM_UNUSED_TEXT') == '1':
+        env['RC_TRIM_UNUSED_TEXT'] = '1'
+    if os.environ.get('RERAC_NATIVE_RECOVER_FRAME_DEBT') == '1':
+        env['RC_RECOVER_FRAME_DEBT'] = '1'
+    if os.environ.get('RERAC_NATIVE_RECOVER_GENTLE') == '1':
+        env['RC_RECOVER_GENTLE'] = '1'
+    if os.environ.get('RERAC_NATIVE_TRIM_UNUSED_SCENE_PLUGINS') == '1':
+        env['RC_TRIM_UNUSED_SCENE_PLUGINS'] = '1'
+    if os.environ.get('RERAC_NATIVE_TIE_PLANET_CAPS') == '1':
+        if (os.environ.get('RERAC_NATIVE_TIE_CAP_120') == '1'
+                or os.environ.get('RERAC_NATIVE_TIE_CAP_200') == '1'
+                or os.environ.get('RERAC_NATIVE_TIE_MAX_DISTANCE')):
+            raise ValueError('Choose only one native static-prop distance cap')
+        env['RC_TIE_MAX_DISTANCE'] = 'planet-performance'
+    elif os.environ.get('RERAC_NATIVE_TIE_CAP_120') == '1':
+        env['RC_TIE_MAX_DISTANCE'] = '120'
+    elif cap := os.environ.get('RERAC_NATIVE_TIE_MAX_DISTANCE'):
+        if not re.fullmatch(r'[0-9]{1,3}', cap) or not 1 <= int(cap) <= 720:
+            raise ValueError('Expected a native static-prop cap from 1 to 720 units')
+        env['RC_TIE_MAX_DISTANCE'] = cap
+    elif os.environ.get('RERAC_NATIVE_TIE_CAP_200') == '1':
+        env['RC_TIE_MAX_DISTANCE'] = '200'
+    if policy := native_planet_policy(os.environ):
+        env['RC_PLANET_PERFORMANCE_POLICY'] = policy
+    if os.environ.get('RERAC_NATIVE_DENSE_DYNAMIC_PALETTE') == '1':
+        env['RC_DENSE_DYNAMIC_PALETTE_SCREEN'] = '1'
+    if os.environ.get('RERAC_NATIVE_DENSE_DYNAMIC_VARIABLE') == '1':
+        env['RC_DENSE_DYNAMIC_VARIABLE_SCREEN'] = '1'
+    if os.environ.get('RERAC_NATIVE_KALEBO_SELECTIVE_PROP_CAP') == '1':
+        if level != 16 or os.environ.get('RERAC_NATIVE_TIE_PLANET_CAPS') == '1':
+            raise ValueError('Selective prop cap screen requires an explicit numeric cap on Kalebo')
+        env['RC_KALEBO_SELECTIVE_PROP_CAP'] = '1'
+    if os.environ.get('RERAC_NATIVE_MESHOPT_UPDATE') == '1':
+        if level not in (6, 9, 15, 16):
+            raise ValueError('Native mesh simplification screen is limited to Nebula, Gaspar, Quartu and Kalebo')
+        env['RC_EXPERIMENTAL_PROP_SIMPLIFY'] = '1'
+        env['RC_PROP_SIMPLIFY_LIBRARY'] = '/workspace/rerac/work/meshopt-prototype/libmeshopt-9e1f07b.so'
+        if os.environ.get('RERAC_NATIVE_MESHOPT_QUARTER') == '1' and os.environ.get('RERAC_NATIVE_MESHOPT_QUARTER_ERROR') == '1':
+            raise ValueError('Choose one quarter-target simplifier')
+        if os.environ.get('RERAC_NATIVE_MESHOPT_QUARTER_ERROR') == '1':
+            env['RC_PROP_SIMPLIFY_LIBRARY'] = '/workspace/rerac/work/meshopt-prototype/libmeshopt-quarter-error.so'
+        elif os.environ.get('RERAC_NATIVE_MESHOPT_QUARTER') == '1':
+            env['RC_PROP_SIMPLIFY_LIBRARY'] = '/workspace/rerac/work/meshopt-prototype/libmeshopt-quarter.so'
+    elif os.environ.get('RERAC_NATIVE_MESHOPT_QUARTER') == '1' or os.environ.get('RERAC_NATIVE_MESHOPT_QUARTER_ERROR') == '1':
+        raise ValueError('Quarter-target variant requires the prop simplifier')
+    if os.environ.get('RERAC_NATIVE_PROP_SIMPLIFY_SPLIT_GROUPS') == '1':
+        if os.environ.get('RERAC_NATIVE_MESHOPT_UPDATE') != '1':
+            raise ValueError('Split prop groups require native prop simplification')
+        env['RC_PROP_SIMPLIFY_SPLIT_GROUPS'] = '1'
+    if os.environ.get('RERAC_NATIVE_GRID_HEIGHT_UNIFORM') in ('0', '1'):
+        env['RC_GRID_HEIGHT_UNIFORM'] = os.environ['RERAC_NATIVE_GRID_HEIGHT_UNIFORM']
+    if os.environ.get('RERAC_NATIVE_WORLD_INDEX_RELEVANT_KEYS') in ('0', '1'):
+        env['RC_WORLD_INDEX_RELEVANT_KEYS'] = os.environ['RERAC_NATIVE_WORLD_INDEX_RELEVANT_KEYS']
+    fresh_indices = native_fresh_index_override(os.environ)
+    if fresh_indices is not None:
+        env['RC_WORLD_INDEX_FRESH'] = fresh_indices
+    if os.environ.get('RERAC_NATIVE_FIXED_PROP_U16_INDICES') == '1':
+        env['RC_FIXED_PROP_U16_INDICES'] = '1'
+    if os.environ.get('RERAC_NATIVE_PROP_SPLIT_U16') in ('0', '1'):
+        env['RC_EXPERIMENTAL_PROP_SPLIT_U16'] = os.environ['RERAC_NATIVE_PROP_SPLIT_U16']
+    if os.environ.get('RERAC_NATIVE_TIE_GUARDED_HOLD') == '1':
+        env['RC_TIE_GUARDED_HOLD'] = '1'
+    if os.environ.get('RERAC_NATIVE_WORLD_LOD_MOTION_HOLD') == '1':
+        env['RC_WORLD_LOD_MOTION_HOLD'] = '1'
+    if os.environ.get('RERAC_NATIVE_SEA_SKIP_POOL_L2') == '1':
+        env['RC_SEA_SKIP_POOL_L2'] = '1'
+    if os.environ.get('RERAC_NATIVE_OCEAN_HOLD') == '1':
+        env['RC_OCEAN_HOLD'] = '1'
+    if os.environ.get('RERAC_NATIVE_POOL_MOTION_BANK') == '1':
+        env['RC_POOL_MOTION_BANK'] = '1'
+    if os.environ.get('RERAC_NATIVE_DISABLE_GIZMOS') == '1':
+        env['RC_DISABLE_GIZMOS'] = '1'
+    if os.environ.get('RERAC_NATIVE_SIMPLE_SEA') == '1':
+        env['RC_SIMPLE_SEA'] = '1'
+    if os.environ.get('RERAC_NATIVE_SKY_BATCH') == '1':
+        env['RC_SKY_BATCH'] = '1'
+    if os.environ.get('RERAC_NATIVE_FAST_EFFECTS') == '1':
+        env['RC_FAST_EFFECTS'] = '1'
+    spatial_palette = os.environ.get('RERAC_NATIVE_SPATIAL_MOBY_PALETTE')
+    if spatial_palette is not None:
+        if spatial_palette not in ('0', '1'):
+            raise ValueError('Native spatial palette switch must be 0 or 1')
+        env['RC_SPATIAL_MOBY_PALETTE'] = spatial_palette
+    if os.environ.get('RERAC_NATIVE_REDUCE_KALEBO_TRAFFIC') == '1':
+        env['RC_REDUCE_KALEBO_TRAFFIC'] = '1'
+    if os.environ.get('RERAC_NATIVE_PLAY_TRACE') == '1':
+        env['RC_PLAY_TRACE'] = '1'
+    if script := os.environ.get('RERAC_NATIVE_PLAY_SCRIPT'):
+        if len(script) > 1024 or '\0' in script:
+            raise ValueError('Native play script exceeds its bounded input size')
+        env['RC_PLAY_SCRIPT'] = script
+    if os.environ.get('RERAC_NATIVE_MOBY_PREFETCH') == '1':
+        env['RC_MOBY_PREFETCH'] = '1'
+    if os.environ.get('RERAC_NATIVE_PIPELINE_TRACE') == '1':
+        env['RC_PIPELINE_TRACE'] = '1'
+    if os.environ.get('RERAC_NATIVE_MOBY_PREWARM') in ('0', '1'):
+        env['RC_MOBY_PREWARM'] = os.environ['RERAC_NATIVE_MOBY_PREWARM']
+    if os.environ.get('RERAC_NATIVE_THREE_TICK_BUDGET') == '1':
+        env['RC_THREE_TICK_BUDGET'] = '1'
+    if os.environ.get('RERAC_NATIVE_MOBY_FADE_PREWARM') in ('0', '1'):
+        env['RC_MOBY_FADE_PREWARM'] = os.environ['RERAC_NATIVE_MOBY_FADE_PREWARM']
+    if os.environ.get('RERAC_NATIVE_MOBY_TRANSLUCENT_PREWARM') in ('0', '1'):
+        env['RC_MOBY_TRANSLUCENT_PREWARM'] = os.environ['RERAC_NATIVE_MOBY_TRANSLUCENT_PREWARM']
+    if os.environ.get('RERAC_NATIVE_MOBY_ORDINARY_PREWARM') == '1':
+        env['RC_MOBY_ORDINARY_PREWARM'] = '1'
+    if os.environ.get('RERAC_NATIVE_DEFER_LATE_PIPELINE_TRIMS') == '1':
+        env['RC_DEFER_LATE_PIPELINE_TRIMS'] = '1'
+    if os.environ.get('RERAC_NATIVE_SPARSE_ATTACH_PALETTE') == '1':
+        env['RC_SPARSE_ATTACH_PALETTE'] = '1'
+    if os.environ.get('RERAC_NATIVE_SEED_UMBRIS_BOLT_PARTS') == '1':
+        env['RC_SEED_UMBRIS_BOLT_PARTS'] = '1'
+    if os.environ.get('RERAC_NATIVE_EXTRACT_PROFILE') == '1':
+        env['RC_EXTRACT_PROFILE'] = '1'
+    if os.environ.get('RERAC_NATIVE_EXTRACT_SINGLE_THREAD') == '1':
+        env['RC_EXTRACT_SINGLE_THREAD'] = '1'
+    # Diagnostic upper bound only: this strips lighting, so it is not a
+    # playable graphics preset or a substitute for selective simplification.
+    if os.environ.get('RERAC_NATIVE_NO_LIGHT') == '1':
+        env['RC_NO_LIGHT'] = '1'
+    if os.environ.get('RERAC_NATIVE_AUDIO_WAV') == '1':
+        env.update(RC_AUDIO='1', RC_AUDIO_WAV=str(run / 'audio.wav'), RC_AUDIO_WAV_SECONDS='10')
+        if os.environ.get('RERAC_NATIVE_AUDIO_LINEAR') == '1':
+            env['RC_AUDIO_LINEAR'] = '1'
+        if os.environ.get('RERAC_NATIVE_AUDIO_ASYNC') == '1':
+            env['RC_AUDIO_ASYNC'] = '1'
+        if os.environ.get('RERAC_NATIVE_AUDIO_ASYNC_PROFILE') == '1':
+            env['RC_AUDIO_ASYNC_PROFILE'] = '1'
+        if os.environ.get('RERAC_NATIVE_AUDIO_PROFILE') == '1':
+            env['RC_AUDIO_PROFILE'] = '1'
+        if os.environ.get('RERAC_NATIVE_AUDIO_TRACE') == '1':
+            env['RC_AUDIO_TRACE'] = '1'
+        if os.environ.get('RERAC_NATIVE_REVERB_OFF') == '1':
+            env['RC_REVERB'] = '0'
+    if os.environ.get('RERAC_NATIVE_MOBY_BUILD_TRACE') == '1':
+        env['RC_MOBY_BUILD_TRACE'] = '1'
+    if os.environ.get('RERAC_NATIVE_LARGE_RETAINED_FX') == '1':
+        env['RC_LARGE_RETAINED_FX'] = '1'
+    if os.environ.get('RERAC_NATIVE_REDUCE_DISTANT_SPARKS') == '1':
+        env['RC_REDUCE_DISTANT_SPARKS'] = '1'
+    if os.environ.get('RERAC_NATIVE_MESH_REUSE_INDEX') == '1':
+        env['RC_MESH_REUSE_INDEX'] = '1'
+    if os.environ.get('RERAC_NATIVE_MESH_REUSE_VERTEX') == '1':
+        env['RC_MESH_REUSE_VERTEX'] = '1'
+    if os.environ.get('RERAC_NATIVE_SKIP_HIDDEN_HERO_PALETTE') == '1':
+        env['RC_SKIP_HIDDEN_HERO_PALETTE'] = '1'
+    # Explicit, local-only in-game viewpoint for checking visual tradeoffs.
+    qa_camera = os.environ.get('RERAC_NATIVE_QA_CAM')
+    qa_hero = os.environ.get('RERAC_NATIVE_QA_HERO')
+    if qa_camera or qa_hero:
+        if not qa_camera or not qa_hero:
+            raise ValueError('Native QA viewpoint needs both camera and hero coordinates')
+        env.update(RC_PLAY_FLY='1', RC_CAM=qa_camera, RC_HERO_AT=qa_hero)
+    particle_stats = os.environ.get('RERAC_NATIVE_PART_STATS', '0')
+    if particle_stats not in ('0', '1'):
+        raise ValueError('Invalid native particle-statistics diagnostic')
+    if particle_stats == '1':
+        env['RC_PART_STATS'] = '1'
     if hud_text_demo:
         env.update(RC_HUD_TEXT='Ratchet & Clank 0123456789', RC_HUD_TEXT_WINDOW='1')
     if gfx_detail is not None:
         if gfx_detail not in {'original', 'far', 'farther', 'maximum', 'reduced', 'minimal'}:
             raise ValueError('Unknown native graphics-detail override')
         env['RC_GFX_DETAIL'] = gfx_detail
+    if os.environ.get('RERAC_NATIVE_MINIMAL_DETAIL') == '1':
+        env['RC_HANDHELD_MINIMAL_DETAIL'] = '1'
     if window_updates is not None:
         if window_updates not in {'default', 'continuous'}:
             raise ValueError('Unknown window update override')
@@ -169,6 +401,19 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
         if world_lods not in {'fresh', 'cached'}:
             raise ValueError('Unknown world LOD override')
         env['RC_CACHE_WORLD_LODS'] = '1' if world_lods == 'cached' else '0'
+    native_terrain_lod1 = os.environ.get('RERAC_NATIVE_TERRAIN_LOD1', '0')
+    if native_terrain_lod1 not in ('0', '1'):
+        raise ValueError('Invalid native terrain LOD1 switch')
+    if native_terrain_lod1 == '1':
+        if baked_terrain_lod is not None:
+            raise ValueError('Choose only one native terrain LOD override')
+        env['RC_TFRAG_FIXED_LOD1'] = '1'
+    if os.environ.get('RERAC_NATIVE_TERRAIN_U16') in ('0', '1'):
+        env['RC_EXPERIMENTAL_TFRAG_U16'] = os.environ['RERAC_NATIVE_TERRAIN_U16']
+    if os.environ.get('RERAC_NATIVE_PACKED_TFRAG') == '1':
+        env['RC_EXPERIMENTAL_PACKED_TFRAG'] = '1'
+    if os.environ.get('RERAC_NATIVE_MESH_SLAB_SHARED') == '1':
+        env['RC_MESH_SLAB_SHARED'] = '1'
     if baked_terrain_lod is not None:
         if baked_terrain_lod not in (0, 1):
             raise ValueError('Unknown baked terrain LOD override')
@@ -196,6 +441,12 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
                    RC_NOVSYNC='1', RC_FRAME_CAP='0', RC_PIPELINE_SYNC='1',
                    RC_RENDER_DIAG='0', WGPU_GLES_TIMINGS='1',
                    RC_CPU_DIAGNOSTICS='1' if cpu_diagnostics else '0', RC_WHOLE_SYSTEM_TIMINGS='1' if whole_system_timings else '0')
+        if os.environ.get('RERAC_NATIVE_ASYNC_PIPELINES') == '1':
+            env['RC_PIPELINE_SYNC'] = '0'
+        if refresh := os.environ.get('RERAC_NATIVE_SIMULATED_REFRESH'):
+            if refresh not in ('25000', '30000', '40000', '50000', '60000'):
+                raise ValueError('Simulated native refresh must be 25000, 30000, 40000, 50000 or 60000 millihertz')
+            env.update(RC_NOVSYNC='0', RERAC_VALIDATION_REFRESH=refresh)
     if software:
         env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='llvmpipe')
     client = [str(binary), '--data-dir', str(root)]
@@ -220,6 +471,8 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
     errors = []
     if status:
         errors.append(f"Native vertex-data renderer exited {status}")
+    if error := native_planet_policy_error(env.get('RC_PLANET_PERFORMANCE_POLICY'), log):
+        errors.append(error)
     if options is not None:
         errors += check_quality(log, options)
     bad = [line for line in log.splitlines() if re.search(r"\bERROR\b|panicked at|shader validation error|device lost|wgpu error|Validation Error", line, re.I)]
@@ -245,7 +498,7 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
             if coverage is None or int(coverage[1]) <= 100 or 'whole.Render.' not in log or 'prepare_assets<rerac::vertex_data::GpuVertexData>' not in log:
                 errors.append('Native whole-system trace did not cover the expected Render systems')
         import game_device
-        errors += game_device.check_performance(run, run, performance, exploratory=True, physical=False, log_name='render.log')
+        errors += game_device.check_performance(run, run, {**performance, 'audio': env['RC_AUDIO'] == '1'}, exploratory=True, physical=False, log_name='render.log')
         for marker in ['performance complete:', 'normal game time', 'performance screenshot saved to ']:
             if marker not in log:
                 errors.append('Missing native performance marker: ' + marker)

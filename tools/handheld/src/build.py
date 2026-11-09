@@ -18,6 +18,45 @@ from runner import a53_command, target_environment
 
 TARGET = "aarch64-unknown-linux-gnu"
 WATER_DISABLE_CAPABILITY = "water-disable-safe-v1"
+PLANET_POLICY_CAPABILITY = "planet-policy-masks-v1"
+
+
+def pgo_build_environment(environment, requested_profile=None):
+    """Apply an explicitly requested ARM PGO mode and describe it in provenance."""
+    env = dict(environment)
+    generate = env.get("RERAC_HANDHELD_PGO_GENERATE", "0")
+    use = env.get("RERAC_HANDHELD_PGO_USE")
+    if requested_profile is not None:
+        requested = str(requested_profile)
+        if generate == "1" or (use and Path(use).resolve() != Path(requested).resolve()):
+            raise ValueError("Explicit PGO profile conflicts with the environment")
+        use = requested
+        env["RERAC_HANDHELD_PGO_USE"] = requested
+    if generate not in ("0", "1") or (generate == "1" and use):
+        raise ValueError("Choose at most one explicit PGO generation or profile-use mode")
+    mode = {"mode": "off"}
+    flags_key = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+    flags = env.get(flags_key, "")
+    if generate == "1" or use:
+        # Cargo gives these variables precedence over target rustflags. A
+        # successful build could otherwise silently ignore the PGO option.
+        if any(name in env for name in ("CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS")):
+            raise ValueError("Global Rust flags shadow the target PGO flags")
+        if re.search(r"(?:^|\s)-C\s*profile-(?:use|generate)(?:=|\s|$)", flags):
+            raise ValueError("Use the explicit PGO mode instead of manual profile flags")
+    if generate == "1":
+        # Runtime training sets LLVM_PROFILE_FILE to an owned scratch path.
+        flags += " -Cprofile-generate=/dev/shm/rerac-pgo"
+        mode = {"mode": "generate", "default_profile_directory": "/dev/shm/rerac-pgo"}
+    elif use:
+        path = Path(use).resolve(strict=True)
+        if not path.is_file() or not path.is_relative_to(REPO.resolve()) or any(c.isspace() for c in str(path)):
+            raise ValueError("PGO profile must be a workspace file without whitespace in its path")
+        flags += f" -Cprofile-use={path} -Cllvm-args=-pgo-warn-missing-function"
+        mode = {"mode": "use", "profile": str(path)}
+    if generate == "1" or use:
+        env[flags_key] = flags.strip()
+    return env, mode
 
 
 def copy_licenses(stage):
@@ -50,8 +89,11 @@ def freeze_source(run):
     write_json(run / "source-archive.json", {"path": str(archive_path), "sha256": sha256(archive_path), "files": len(source["source_sha256"]), "source_manifest_sha256": sha256(run / "source.json")})
 
 
-def build(run, profile, vertex_data_textures=False, thin_lto=False):
+def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=None):
     validate_lab(profile)
+    # Resolve the explicitly requested mode before source freezing, metadata,
+    # and compilation, so a missing or conflicting profile fails immediately.
+    env, pgo = pgo_build_environment(os.environ, pgo_profile)
     if not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", os.environ.get("RERAC_HANDHELD_IMAGE_ID", "")):
         return ["Build provenance needs RERAC_HANDHELD_IMAGE_ID from the actual Podman image inspect result"]
     freeze_source(run)
@@ -76,7 +118,6 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False):
     if ("vertex-data-textures" in selected["features"]) != vertex_data_textures:
         return ["Engine metadata differs from the requested vertex-data renderer"]
     argv = [cargo, "build", "--release", "--locked", "--target", TARGET, "-p", "rc-engine", "--bin", "rerac", "--message-format=json", "--config", "profile.release.debug=1", *feature_args]
-    env = dict(os.environ)
     optimization = {"lto": "default", "codegen_units": "default"}
     if thin_lto:
         argv.extend(["--config", 'profile.release.lto="thin"', "--config", "profile.release.codegen-units=1", "--config", "profile.release.opt-level=3"])
@@ -84,6 +125,7 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False):
         optimization = {"lto": "thin", "codegen_units": 1, "opt_level": 3}
     variables = ["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CC_aarch64_unknown_linux_gnu", "CXX_aarch64_unknown_linux_gnu", "AR_aarch64_unknown_linux_gnu", "CFLAGS_aarch64_unknown_linux_gnu", "CXXFLAGS_aarch64_unknown_linux_gnu", "PKG_CONFIG_aarch64_unknown_linux_gnu", "PKG_CONFIG_SYSROOT_DIR_aarch64_unknown_linux_gnu"]
     variables += ["CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_OPT_LEVEL"]
+    optimization["pgo"] = pgo
     write_json(run / "build-command.json", {"argv": argv, "environment": {key: env.get(key) for key in variables}, "features": features, "optimization": optimization, "configuration": "Default engine graph plus explicitly requested features; no dev; release with separate line-table symbols"})
     if run_logged(argv, run / "build.log", timeout=7200, env=env):
         return ["ARM engine cross-build failed; inspect build.log"]
@@ -126,7 +168,15 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False):
             raise ValueError(f"Unexpected symlink in candidate: {path}")
         if path.is_file():
             files[str(path.relative_to(stage))] = {"sha256": sha256(path), "size": path.stat().st_size}
-    write_json(stage / "build-info.json", {"schema": 1, "kind": "handheld-engine-candidate", "target": TARGET, "cpu": "cortex-a53", "version": version, "features": features, "optimization": optimization, "capabilities": ["global-egl-loader-v1", "normal-clock-performance-v1", WATER_DISABLE_CAPABILITY], "profile_id": profile["id"], "profile_sha256": sha256(run / "profile.json"), "source_sha256": sha256(run / "source.json"), "files": files, "symbols": {"path": str(symbols), "sha256": sha256(symbols)}, "status": "Build candidate only; ABI, graphics and complete package license closure require their own gates"})
+    capabilities = ["global-egl-loader-v1", "normal-clock-performance-v1", WATER_DISABLE_CAPABILITY]
+    if vertex_data_textures:
+        capabilities.append(PLANET_POLICY_CAPABILITY)
+        capabilities.append('dense-dynamic-palette-v1')
+        capabilities.append('dense-dynamic-palette-auto-v1')
+        capabilities.append('dense-dynamic-palette-variable-v1')
+        capabilities.append('dense-dynamic-palette-variable-auto-v1')
+        capabilities.append('nebula-prop-simplify-v1')
+    write_json(stage / "build-info.json", {"schema": 1, "kind": "handheld-engine-candidate", "target": TARGET, "cpu": "cortex-a53", "version": version, "features": features, "optimization": optimization, "capabilities": capabilities, "profile_id": profile["id"], "profile_sha256": sha256(run / "profile.json"), "source_sha256": sha256(run / "source.json"), "files": files, "symbols": {"path": str(symbols), "sha256": sha256(symbols)}, "status": "Build candidate only; ABI, graphics and complete package license closure require their own gates"})
     runtime = json.loads((REPO / profile["pins"]["runtime_rootfs"]["path"]).read_text())
     return audit(product, runtime, run / "elf-closure")
 

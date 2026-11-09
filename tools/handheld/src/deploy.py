@@ -18,6 +18,7 @@ from device_run import stop_group
 
 CANDIDATES = {
     "handheld-engine-candidate": "rerac.aarch64",
+    "handheld-engine-squashfs-candidate": None,
     "handheld-gpu-probe-candidate": "vertex-data-probe.aarch64",
     "handheld-surface-probe-candidate": "surface-probe.aarch64",
     "handheld-egl-probe-candidate": "egl-probe.aarch64",
@@ -40,7 +41,11 @@ def candidate_files(stage, profile):
     stage = Path(stage).resolve()
     info = validate_candidate(stage, profile, kinds=tuple(CANDIDATES))
     executable = CANDIDATES[info["kind"]]
-    if executable not in info["files"]:
+    if executable is None:
+        if (set(info['files']) != {'game.squashfs'} or info.get('image_entrypoint') != 'rerac.aarch64'
+                or info.get('compression') != 'gzip'):
+            raise ValueError('Invalid compressed game candidate descriptor')
+    elif executable not in info["files"]:
         raise ValueError("Candidate kind is missing its exact root executable")
     files = {str(path.relative_to(stage)): {"sha256": sha256(path), "size": path.stat().st_size, "executable": path.relative_to(stage).as_posix() == executable} for path in sorted(stage.rglob("*")) if path.is_file()}
     validate_files(files)
@@ -48,6 +53,9 @@ def candidate_files(stage, profile):
 
 
 def candidate(run, profile, stage, ssh_argv, *, run_id=None, stage_only=False, resume_from=None, staged_archive_run=None, delta_from=None, verify_only=False):
+    host = os.environ.get("RC_HANDHELD_HOST", "").strip()
+    if not host:
+        return ["Set RC_HANDHELD_HOST to the enrolled handheld address before deployment"]
     if verify_only and (not delta_from or stage_only or staged_archive_run):
         raise ValueError('Delta verification requires a base and streamed transport')
     if stage_only and staged_archive_run:
@@ -84,7 +92,6 @@ def candidate(run, profile, stage, ssh_argv, *, run_id=None, stage_only=False, r
     if sha256(REPO / pin["path"]) != pin["sha256"]:
         return ["Device inventory pin changed"]
     inventory = json.loads((REPO / pin["path"]).read_text())
-    host = os.environ.get("RC_HANDHELD_HOST", "192.0.2.11")
     known_hosts = REPO / "work/handheld/access" / (hashlib.sha256(host.encode()).hexdigest()[:24] + ".known_hosts")
     if not known_hosts.is_file() or known_hosts.stat().st_size == 0:
         return ["Enroll and verify the device key with inventory before deployment"]

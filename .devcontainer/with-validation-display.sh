@@ -31,8 +31,13 @@ if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
     gl|pixman) ;;
     *) echo 'Validation renderer must be gl or pixman.' >&2; exit 2 ;;
   esac
+  rerac_validation_refresh=${RERAC_VALIDATION_REFRESH:-60000}
+  case "$rerac_validation_refresh" in
+    25000|30000|40000|50000|60000) ;;
+    *) echo 'Validation refresh must be 25000, 30000, 40000, 50000 or 60000 millihertz.' >&2; exit 2 ;;
+  esac
   weston --backend=headless --renderer="$rerac_validation_renderer" \
-    --width="${RERAC_VALIDATION_WIDTH:-1280}" --height="${RERAC_VALIDATION_HEIGHT:-960}" --refresh-rate=60000 --idle-time=0 \
+    --width="${RERAC_VALIDATION_WIDTH:-1280}" --height="${RERAC_VALIDATION_HEIGHT:-960}" --refresh-rate="$rerac_validation_refresh" --idle-time=0 \
     --socket="$WAYLAND_DISPLAY" --no-config \
     --log="$rerac_validation_log" &
   weston_pid=$!

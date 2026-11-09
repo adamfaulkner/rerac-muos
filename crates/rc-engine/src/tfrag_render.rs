@@ -39,6 +39,162 @@ use rc_formats::tfrag::{tfrag_triangles, TfragAdGifs, TfragMorphTier};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "vertex-data-textures")]
+fn fixed_terrain_lod1(option: Option<&str>, level: u32) -> bool {
+    fixed_terrain_lod1_with_policy(option, level, crate::handheld_profile::planet_policy())
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn fixed_terrain_lod1_with_policy(option: Option<&str>, level: u32, policy: Option<crate::handheld_profile::PlanetPolicy>) -> bool {
+    match option {
+        Some("1") => true,
+        Some("auto") => policy.map_or(matches!(level, 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 16 | 18),
+            |p| crate::handheld_profile::PlanetPolicy::includes(p.lod1, level)),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn fixed_terrain_u16_list(level: u32, option: Option<&str>, preset: bool, medium: bool, all_lod1: bool,
+    policy: Option<crate::handheld_profile::PlanetPolicy>) -> Option<u32> {
+    let requested = match option {
+        Some("1") => true,
+        None => preset,
+        _ => false,
+    };
+    let selected = policy.map_or(matches!(level, 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 16 | 18),
+        |p| crate::handheld_profile::PlanetPolicy::includes(p.terrain_u16, level));
+    if (selected || option == Some("1"))
+        && requested && medium && all_lod1 {
+        Some(1)
+    } else if !medium && matches!(level, 9 | 15 | 16) && requested {
+        Some(0)
+    } else { None }
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn pack_baked_tfrag(metadata: u32, reference: u32) -> Option<u32> {
+    const META: u32 = 0x8003_ffff;
+    const K: u32 = 0x3ffc_0000;
+    (metadata & !META == 0).then_some(metadata | (reference & K))
+}
+
+#[cfg(all(test, feature = "vertex-data-textures"))]
+mod terrain_policy_tests {
+    use super::{fixed_terrain_lod1, fixed_terrain_lod1_with_policy, fixed_terrain_u16_list, compact_fixed_terrain_u16, split_fixed_terrain_u16, pack_baked_tfrag, Batch};
+
+    #[test]
+    fn terrain_u16_planet_policy_respects_overrides_and_fallbacks() {
+        for level in [2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 16, 18] {
+            assert_eq!(fixed_terrain_u16_list(level, None, true, true, true, None), Some(1));
+            assert_eq!(fixed_terrain_u16_list(level, Some("0"), true, true, true, None), None);
+            assert_eq!(fixed_terrain_u16_list(level, None, true, true, false, None), None);
+        }
+        assert_eq!(fixed_terrain_u16_list(10, None, true, true, true, None), None);
+        assert_eq!(fixed_terrain_u16_list(7, Some("1"), false, true, true, None), Some(1));
+        assert_eq!(fixed_terrain_u16_list(11, None, false, true, true, None), None);
+        assert_eq!(fixed_terrain_u16_list(15, None, true, false, false, None), Some(0));
+        assert_eq!(fixed_terrain_u16_list(15, Some("0"), true, false, false, None), None);
+        let policy = crate::handheld_profile::PlanetPolicy { lod1: 1 << 10, terrain_u16: 1 << 10, prop_u16: 0 };
+        assert!(fixed_terrain_lod1_with_policy(Some("auto"), 10, Some(policy)));
+        assert!(!fixed_terrain_lod1_with_policy(Some("auto"), 4, Some(policy)));
+        assert!(!fixed_terrain_lod1_with_policy(Some("0"), 10, Some(policy)));
+        assert_eq!(fixed_terrain_u16_list(10, None, true, true, true, Some(policy)), Some(1));
+        assert_eq!(fixed_terrain_u16_list(10, Some("0"), true, true, true, Some(policy)), None);
+        assert_eq!(fixed_terrain_u16_list(10, None, true, true, false, Some(policy)), None);
+        assert_eq!(fixed_terrain_u16_list(10, None, true, false, true, Some(policy)), None);
+        assert_eq!(fixed_terrain_u16_list(15, None, true, false, false, Some(policy)), Some(0));
+        assert_eq!(fixed_terrain_u16_list(15, Some("0"), true, false, false, Some(policy)), None);
+    }
+
+    #[test]
+    fn terrain_policy_resolves_each_level_and_preserves_overrides() {
+        assert!(fixed_terrain_lod1(Some("auto"), 4));
+        assert!(fixed_terrain_lod1(Some("auto"), 6));
+        assert!(fixed_terrain_lod1(Some("auto"), 9));
+        assert!(fixed_terrain_lod1(Some("auto"), 16));
+        for level in [2, 3, 5, 7, 8, 11, 12, 13, 18] { assert!(fixed_terrain_lod1(Some("auto"), level)); }
+        for level in [1, 15] { assert!(!fixed_terrain_lod1(Some("auto"), level)); }
+        assert!(!fixed_terrain_lod1(Some("0"), 4));
+        assert!(!fixed_terrain_lod1(Some("0"), 9));
+        assert!(!fixed_terrain_lod1(Some("0"), 16));
+        assert!(fixed_terrain_lod1(Some("1"), 9));
+        assert!(!fixed_terrain_lod1(None, 4));
+        assert!(fixed_terrain_lod1(Some("auto"), 4));
+    }
+
+    #[test]
+    fn baked_tfrag_pack_preserves_atlas_and_signed_lod_bits() {
+        let metadata = 0x8003_abcd;
+        for k in [0, 1, 0x7ff, 0x800, 0xfff] {
+            let packed = pack_baked_tfrag(metadata, (k << 18) | 0x12345).unwrap();
+            assert_eq!(packed & 0x8003_ffff, metadata);
+            assert_eq!((packed >> 18) & 0xfff, k);
+        }
+        assert!(pack_baked_tfrag(1 << 18, 0).is_none());
+        assert!(pack_baked_tfrag(1 << 30, 0).is_none());
+    }
+
+    #[test]
+    fn terrain_u16_preserves_selected_triangles_and_attributes() {
+        let mut b = Batch::default();
+        for i in 0..6u32 {
+            b.positions.push([i as f32, 0.0, 0.0]);
+            b.refs.push([i, if i < 3 { 0 } else { 1 << 16 }]);
+            b.meta.push(i + 10);
+            b.uvs.push([i as f32, 1.0]);
+            b.colors.push(i + 20);
+        }
+        b.indices = vec![0, 1, 2, 5, 3, 4, 4, 3, 5];
+        let indices = compact_fixed_terrain_u16(&mut b, 1).unwrap();
+        assert_eq!(indices, [0, 1, 2, 2, 1, 0]);
+        assert_eq!(b.refs.iter().map(|r| r[0]).collect::<Vec<_>>(), [5, 3, 4]);
+        assert_eq!(b.meta, [15, 13, 14]);
+        assert_eq!(b.colors, [25, 23, 24]);
+        assert_eq!(b.positions[0], [5.0, 0.0, 0.0]);
+        assert_eq!(b.uvs[1], [3.0, 1.0]);
+    }
+
+    #[test]
+    fn terrain_u16_overflow_leaves_original_batch_untouched() {
+        let mut b = Batch::default();
+        b.positions = vec![[0.0; 3]; 65_538];
+        b.refs = vec![[0, 1 << 16]; 65_538];
+        b.indices = (0..65_538).collect();
+        assert!(compact_fixed_terrain_u16(&mut b, 1).is_none());
+        assert_eq!(b.positions.len(), 65_538);
+        assert_eq!(b.indices, (0..65_538).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn terrain_u16_can_select_fixed_lod0() {
+        let mut b = Batch::default();
+        b.positions = vec![[0.0; 3]; 6];
+        b.refs = vec![[0, 0], [1, 0], [2, 0], [3, 1 << 16], [4, 1 << 16], [5, 1 << 16]];
+        b.meta = vec![0; 6]; b.uvs = vec![[0.0; 2]; 6]; b.colors = vec![0; 6];
+        b.indices = vec![2, 0, 1, 3, 4, 5];
+        assert_eq!(compact_fixed_terrain_u16(&mut b, 0).unwrap(), [0, 1, 2]);
+        assert_eq!(b.refs.iter().map(|r| r[0]).collect::<Vec<_>>(), [2, 0, 1]);
+    }
+
+    #[test]
+    fn terrain_u16_split_preserves_triangle_order_and_shared_vertices() {
+        let mut b = Batch::default();
+        b.positions = (0..5).map(|i| [i as f32, 0.0, 0.0]).collect();
+        b.refs = (0..5).map(|i| [i, 0]).collect();
+        b.meta = vec![0; 5]; b.uvs = vec![[0.0; 2]; 5]; b.colors = vec![0; 5];
+        b.indices = vec![0, 1, 2, 2, 3, 4];
+        let chunks = split_fixed_terrain_u16(&b, 0, 3).unwrap();
+        assert_eq!(chunks.len(), 2);
+        let originals: Vec<_> = chunks.iter().flat_map(|chunk|
+            chunk.indices.iter().map(|&i| chunk.refs[i as usize][0])).collect();
+        assert_eq!(originals, b.indices);
+        assert_eq!(chunks[0].refs[2], chunks[1].refs[0]);
+        b.indices.extend_from_slice(&[0, 1, 4]);
+        assert!(split_fixed_terrain_u16(&b, 0, 3).is_none());
+    }
+}
+
 /// Game → Bevy coordinates, used by every renderer in this crate.
 ///
 /// The game is right-handed Z-up (docs/formats/tfrag_rac1.md §6); Bevy is right-handed Y-up.
@@ -55,6 +211,8 @@ pub const ATTRIBUTE_TFRAG_REF: MeshVertexAttribute = MeshVertexAttribute::new("T
 const ATTRIBUTE_TFRAG_TEXTURE: MeshVertexAttribute = MeshVertexAttribute::new("TfragTexture", 0x5446_5254, VertexFormat::Uint32);
 #[cfg(feature = "vertex-data-textures")]
 const ATTRIBUTE_TFRAG_COLOR: MeshVertexAttribute = MeshVertexAttribute::new("TfragBakedColor", 0x5446_5243, VertexFormat::Uint32);
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_TFRAG_PACKED: MeshVertexAttribute = MeshVertexAttribute::new("TfragBakedPacked", 0x5446_5250, VertexFormat::Uint32);
 
 /// Tfrag material: texture × vertex colour, GS MODULATE semantics, no lighting; LOD/morph data in storage buffers.
 #[derive(Asset, TypePath, Debug, Clone)]
@@ -140,19 +298,28 @@ impl Material for TfragMaterial {
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize(descriptor);
         // Own position (bounds only) and the (vertex-info, tfrag | list) reference; everything else is in storage.
-        let attributes = vec![
-            Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
-            ATTRIBUTE_TFRAG_REF.at_shader_location(1),
-        ];
+        let attributes = vec![Mesh::ATTRIBUTE_POSITION.at_shader_location(0)];
         #[cfg(feature = "vertex-data-textures")]
         let attributes = {
             let mut attributes = attributes;
-            attributes.push(ATTRIBUTE_TFRAG_TEXTURE.at_shader_location(2));
+            if layout.0.contains(ATTRIBUTE_TFRAG_PACKED) {
+                descriptor.vertex.shader_defs.push("RERAC_PACKED_TFRAG".into());
+                attributes.push(ATTRIBUTE_TFRAG_PACKED.at_shader_location(1));
+            } else {
+                attributes.push(ATTRIBUTE_TFRAG_REF.at_shader_location(1));
+                attributes.push(ATTRIBUTE_TFRAG_TEXTURE.at_shader_location(2));
+            }
             if layout.0.contains(ATTRIBUTE_TFRAG_COLOR) {
                 descriptor.vertex.shader_defs.push("RERAC_BAKED_TFRAG".into());
                 attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(3));
                 attributes.push(ATTRIBUTE_TFRAG_COLOR.at_shader_location(4));
             }
+            attributes
+        };
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let attributes = {
+            let mut attributes = attributes;
+            attributes.push(ATTRIBUTE_TFRAG_REF.at_shader_location(1));
             attributes
         };
         descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
@@ -209,6 +376,83 @@ struct Batch {
     uvs: Vec<[f32; 2]>,
     #[cfg(feature = "vertex-data-textures")]
     colors: Vec<u32>,
+}
+
+/// Keep a fixed terrain LOD's triangles in order and compact their vertex
+/// attributes. Leave the batch untouched if a single U16 mesh cannot fit.
+/// For LOD1 call only when no fragment needs the LOD0 fallback.
+#[cfg(feature = "vertex-data-textures")]
+fn compact_fixed_terrain_u16(batch: &mut Batch, list: u32) -> Option<Vec<u16>> {
+    let mut remap = vec![None; batch.positions.len()];
+    let mut old_vertices = Vec::new();
+    let mut indices = Vec::new();
+    for triangle in batch.indices.chunks_exact(3) {
+        let reference = batch.refs[triangle[0] as usize][1];
+        if (reference >> 16) & 3 != list { continue; }
+        for &index in triangle {
+            let old = index as usize;
+            let mapped = match remap[old] {
+                Some(mapped) => mapped,
+                None => {
+                    let mapped = u16::try_from(old_vertices.len()).ok()?;
+                    remap[old] = Some(mapped);
+                    old_vertices.push(old);
+                    mapped
+                }
+            };
+            indices.push(mapped);
+        }
+    }
+    let positions = old_vertices.iter().map(|&i| batch.positions[i]).collect();
+    let refs = old_vertices.iter().map(|&i| batch.refs[i]).collect();
+    let meta = old_vertices.iter().map(|&i| batch.meta[i]).collect();
+    let uvs = old_vertices.iter().map(|&i| batch.uvs[i]).collect();
+    let colors = old_vertices.iter().map(|&i| batch.colors[i]).collect();
+    batch.positions = positions;
+    batch.refs = refs;
+    batch.meta = meta;
+    batch.uvs = uvs;
+    batch.colors = colors;
+    batch.indices = indices.iter().map(|&i| u32::from(i)).collect();
+    Some(indices)
+}
+
+/// Up to two ordered fixed-LOD meshes. A vertex shared across the boundary is
+/// copied, so each chunk remains independently addressable by U16 indices.
+#[cfg(feature = "vertex-data-textures")]
+fn split_fixed_terrain_u16(batch: &Batch, list: u32, limit: usize) -> Option<Vec<Batch>> {
+    if limit == 0 || limit > 65_536 { return None; }
+    let mut chunks = Vec::new();
+    let mut out = Batch { vertex_alpha: batch.vertex_alpha, ..Default::default() };
+    let mut remap = vec![u32::MAX; batch.positions.len()];
+    for triangle in batch.indices.chunks_exact(3) {
+        if (batch.refs[triangle[0] as usize][1] >> 16) & 3 != list { continue; }
+        let additional = triangle.iter().enumerate().filter(|(i, index)| {
+            remap[**index as usize] == u32::MAX && !triangle[..*i].contains(index)
+        }).count();
+        if out.positions.len() + additional > limit {
+            if out.indices.is_empty() || !chunks.is_empty() { return None; }
+            chunks.push(out);
+            out = Batch { vertex_alpha: batch.vertex_alpha, ..Default::default() };
+            remap.fill(u32::MAX);
+        }
+        for &index in triangle {
+            let source = index as usize;
+            if remap[source] == u32::MAX {
+                if out.positions.len() >= limit { return None; }
+                remap[source] = out.positions.len() as u32;
+                out.positions.push(batch.positions[source]);
+                out.refs.push(batch.refs[source]);
+                out.meta.push(batch.meta[source]);
+                out.uvs.push(batch.uvs[source]);
+                out.colors.push(batch.colors[source]);
+            }
+            out.indices.push(remap[source]);
+        }
+    }
+    if out.indices.is_empty() { return None; }
+    chunks.push(out);
+    Some(chunks)
 }
 
 pub struct TfragSceneStats {
@@ -409,10 +653,19 @@ pub fn spawn_tfrags_on(
     #[cfg(feature = "vertex-data-textures")]
     let baked = atlas.is_some() && std::env::var("RC_TFRAG_BAKED").as_deref() != Ok("0");
     #[cfg(feature = "vertex-data-textures")]
+    let narrow_option = std::env::var("RC_EXPERIMENTAL_TFRAG_U16").ok();
+    #[cfg(feature = "vertex-data-textures")]
+    let narrow_list = if baked {
+        let medium = fixed_terrain_lod1(std::env::var("RC_TFRAG_FIXED_LOD1").ok().as_deref(), level.particles.level);
+        fixed_terrain_u16_list(level.particles.level, narrow_option.as_deref(),
+            std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"),
+            medium, has_lod1.iter().all(|&available| available), crate::handheld_profile::planet_policy())
+    } else { None };
+    #[cfg(feature = "vertex-data-textures")]
     let state = {
         let mut state = state;
         if baked {
-            if std::env::var("RC_TFRAG_FIXED_LOD1").as_deref() == Ok("1") {
+            if fixed_terrain_lod1(std::env::var("RC_TFRAG_FIXED_LOD1").ok().as_deref(), level.particles.level) {
                 let fallback = has_lod1.iter().filter(|&&available| !available).count();
                 state.use_medium_detail(has_lod1);
                 println!("handheld baked terrain: fixed retail LOD1 geometry ({fallback} fragments fall back to LOD0); per-fragment visibility/fog retained; morphing and dynamic terrain point lights omitted");
@@ -445,12 +698,43 @@ pub fn spawn_tfrags_on(
     let mut image_cache: HashMap<(i32, SamplerKey), (Handle<Image>, AlphaRange, u32)> = HashMap::new();
     let mut n_blend = 0usize;
     let mut n_vertices = 0;
-    let n_meshes = batches.len();
+    let mut n_meshes = 0;
     // Match the baked prop/shrub policy: at reduced detail, retain the
     // depth-writing alpha-tested terrain and omit only its low-alpha RGB pass.
     let split_world_alpha = std::env::var("RC_WORLD_ALPHA_SPLIT").as_deref() == Ok("1");
     info!("tfrag low-alpha colour-only pass {split_world_alpha}");
-    for (bi, ((tex_index, skey), b)) in batches.into_iter().enumerate() {
+    for (bi, ((tex_index, skey), mut b)) in batches.into_iter().enumerate() {
+        #[cfg(feature = "vertex-data-textures")]
+        let chunks = if let Some(list) = narrow_list {
+            let before = b.positions.len();
+            let result = compact_fixed_terrain_u16(&mut b, list);
+            if let Some(indices) = &result {
+                println!("experimental: fixed LOD{list} terrain U16 compacted {before} to {} vertices, {} indices", b.positions.len(), indices.len());
+            }
+            if result.is_some() { vec![(b, result)] }
+            else if list == 0 && matches!(level.particles.level, 15 | 16) && !split_world_alpha {
+                match split_fixed_terrain_u16(&b, list, 65_536) {
+                    Some(parts) => {
+                        println!("experimental: fixed LOD{list} terrain split into {} U16 meshes with {} vertices total", parts.len(), parts.iter().map(|p| p.positions.len()).sum::<usize>());
+                        parts.into_iter().map(|part| {
+                            let indices = part.indices.iter().map(|&i| i as u16).collect();
+                            (part, Some(indices))
+                        }).collect()
+                    }
+                    None => {
+                        println!("experimental: fixed LOD{list} terrain exceeds two U16 meshes; retaining original mesh");
+                        vec![(b, None)]
+                    }
+                }
+            } else {
+                println!("experimental: fixed LOD{list} terrain exceeds U16 vertex capacity; retaining original mesh");
+                vec![(b, None)]
+            }
+        } else { vec![(b, None)] };
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let chunks = vec![(b, ())];
+        for (chunk, (b, narrow_indices)) in chunks.into_iter().enumerate() {
+        n_meshes += 1;
         let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
             (atlas.image.clone(), atlas_alpha.unwrap(), 7)
         } else { image_cache
@@ -522,12 +806,39 @@ pub fn spawn_tfrags_on(
             }
             Some((b.indices.clone(), groups))
         } else { None };
+        #[cfg(feature = "vertex-data-textures")]
+        let packed = if baked && std::env::var("RC_EXPERIMENTAL_PACKED_TFRAG").as_deref() == Ok("1") {
+            let values: Option<Vec<_>> = metadata.iter().zip(&b.refs)
+                .map(|(&meta, reference)| pack_baked_tfrag(meta, reference[1])).collect();
+            if values.is_some() { println!("experimental: packed baked terrain vertex layout (28 bytes)"); }
+            else { println!("experimental: packed baked terrain metadata unsupported; retaining original layout"); }
+            values
+        } else { None };
+        #[cfg(feature = "vertex-data-textures")]
+        let mesh_indices = match &narrow_indices {
+            Some(indices) => {
+                // Mesh slab uploads require four-byte alignment. The source
+                // retains the unpadded logical index count for actual draws.
+                let mut padded = indices.clone();
+                if padded.len() % 2 != 0 { padded.push(0); }
+                Indices::U16(padded)
+            }
+            None => Indices::U32(b.indices),
+        };
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let mesh_indices = Indices::U32(b.indices);
         let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, b.positions)
-                .with_inserted_attribute(ATTRIBUTE_TFRAG_REF, VertexAttributeValues::Uint32x2(b.refs))
-                .with_inserted_indices(Indices::U32(b.indices));
+                .with_inserted_indices(mesh_indices);
         #[cfg(feature = "vertex-data-textures")]
-        let mesh = mesh.with_inserted_attribute(ATTRIBUTE_TFRAG_TEXTURE, VertexAttributeValues::Uint32(metadata));
+        let mesh = if let Some(packed) = packed {
+            mesh.with_inserted_attribute(ATTRIBUTE_TFRAG_PACKED, VertexAttributeValues::Uint32(packed))
+        } else {
+            mesh.with_inserted_attribute(ATTRIBUTE_TFRAG_REF, VertexAttributeValues::Uint32x2(b.refs))
+                .with_inserted_attribute(ATTRIBUTE_TFRAG_TEXTURE, VertexAttributeValues::Uint32(metadata))
+        };
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let mesh = mesh.with_inserted_attribute(ATTRIBUTE_TFRAG_REF, VertexAttributeValues::Uint32x2(b.refs));
         #[cfg(feature = "vertex-data-textures")]
         let mesh = if baked {
             mesh.with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, b.uvs)
@@ -535,7 +846,10 @@ pub fn spawn_tfrags_on(
         } else { mesh };
         let mesh = meshes.add(mesh);
         #[cfg(feature = "vertex-data-textures")]
-        let mut index_source = index_source.map(|(indices, groups)| crate::world_indices::Source::new(&mesh, indices, groups));
+        let mut index_source = index_source.map(|(indices, groups)| match narrow_indices {
+            Some(narrow) => crate::world_indices::Source::new_u16(&mesh, narrow, groups),
+            None => crate::world_indices::Source::new(&mesh, indices, groups),
+        });
         for pass in passes {
             let mut e = commands.spawn((
                 Mesh3d(mesh.clone()),
@@ -550,12 +864,13 @@ pub fn spawn_tfrags_on(
                 })),
                 // Morphing moves vertices toward parents that can lie outside this batch's bounds.
                 NoFrustumCulling,
-                crate::pre_shadow::WorldDrawOrder([crate::pre_shadow::WorldDrawOrder::TFRAG, bi as u32, 0, 0, 0]),
+                crate::pre_shadow::WorldDrawOrder([crate::pre_shadow::WorldDrawOrder::TFRAG, bi as u32, chunk as u32, 0, 0]),
                 Name::new(format!("tfrag tex {tex_index} {pass:?}")),
             ));
             #[cfg(feature = "vertex-data-textures")]
             if let Some(source) = index_source.take() { e.insert(source); }
             if let Some(l) = layer { e.insert(l.clone()); }
+        }
         }
     }
 

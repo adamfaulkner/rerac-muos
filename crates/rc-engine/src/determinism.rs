@@ -57,7 +57,7 @@ use bevy::core_pipeline::core_3d::Transparent3d;
 use bevy::math::FloatOrd;
 use bevy::prelude::*;
 use bevy::render::render_phase::{sort_phase_system, ViewSortedRenderPhases};
-use bevy::render::render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor};
+use bevy::render::render_resource::{CachedPipelineState, ComputePipelineId, Pipeline, PipelineCache, PipelineDescriptor, RenderPipelineId};
 use bevy::render::renderer::RenderDevice;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::OnMonitor;
@@ -127,8 +127,70 @@ pub(crate) fn ensure_pipeline_status(app: &mut App) {
     let status = PipelineStatus::default();
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app.insert_resource(status.clone()).add_systems(Render, record_pipelines.in_set(RenderSystems::Cleanup));
+        if env("RC_PIPELINE_TRACE").as_deref() == Some("1") {
+            render_app.add_systems(Render, trace_pipeline_changes.in_set(RenderSystems::Cleanup));
+        }
     }
     app.insert_resource(status);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TracedPipelineState {
+    Queued,
+    Creating,
+    WaitingForShader,
+    Error,
+    Render(RenderPipelineId),
+    Compute(ComputePipelineId),
+}
+
+/// Diagnostic only: record new or replaced pipeline variants after the render
+/// queue has been processed. It identifies variants, not individual timings.
+fn trace_pipeline_changes(
+    cache: Res<PipelineCache>, server: Res<AssetServer>, device: Res<RenderDevice>,
+    mut previous: Local<Vec<TracedPipelineState>>, mut frame: Local<u64>,
+    mut started: Local<Option<std::time::Instant>>,
+) {
+    let elapsed = started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+    *frame += 1;
+    let frame_number = *frame;
+    if previous.len() > cache.pipelines().count() { previous.clear(); }
+    let shader_path = |shader: &Handle<bevy::shader::Shader>| {
+        server.get_path(shader.id()).map(|path| path.to_string()).unwrap_or_else(|| format!("{:?}", shader.id()))
+    };
+    for (id, pipeline) in cache.pipelines().enumerate() {
+        let state = match &pipeline.state {
+            CachedPipelineState::Queued => TracedPipelineState::Queued,
+            CachedPipelineState::Creating(_) => TracedPipelineState::Creating,
+            CachedPipelineState::Err(bevy::shader::ShaderCacheError::ShaderNotLoaded(_)
+                | bevy::shader::ShaderCacheError::ShaderImportNotYetAvailable) => TracedPipelineState::WaitingForShader,
+            CachedPipelineState::Err(_) => TracedPipelineState::Error,
+            CachedPipelineState::Ok(Pipeline::RenderPipeline(p)) => TracedPipelineState::Render(p.id()),
+            CachedPipelineState::Ok(Pipeline::ComputePipeline(p)) => TracedPipelineState::Compute(p.id()),
+        };
+        if previous.get(id) == Some(&state) { continue; }
+        if id == previous.len() { previous.push(state); } else { previous[id] = state; }
+        if disabled_sparse_placeholder(&pipeline.descriptor, device.limits().max_storage_buffers_per_shader_stage) { continue; }
+        let status = match state {
+            TracedPipelineState::Queued => "queued", TracedPipelineState::Creating => "creating",
+            TracedPipelineState::WaitingForShader => "waiting_shader",
+            TracedPipelineState::Error => "error", TracedPipelineState::Render(_) | TracedPipelineState::Compute(_) => "ready",
+        };
+        match &pipeline.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(d) => println!(
+                "pipeline trace: frame={frame_number} elapsed={elapsed:.3}s id={id} state={status} label={:?} vertex={} vertex_defs={:?} fragment={:?} fragment_defs={:?} depth_write={:?} msaa={} strides={:?} targets={:?}",
+                d.label, shader_path(&d.vertex.shader), d.vertex.shader_defs,
+                d.fragment.as_ref().map(|f| shader_path(&f.shader)), d.fragment.as_ref().map(|f| &f.shader_defs),
+                d.depth_stencil.as_ref().map(|s| s.depth_write_enabled), d.multisample.count,
+                d.vertex.buffers.iter().map(|b| b.array_stride).collect::<Vec<_>>(),
+                d.fragment.as_ref().map(|f| f.targets.iter().map(|t| t.as_ref().map(|t| t.format)).collect::<Vec<_>>()),
+            ),
+            PipelineDescriptor::ComputePipelineDescriptor(d) => println!(
+                "pipeline trace: frame={frame_number} elapsed={elapsed:.3}s id={id} state={status} label={:?} compute={} defs={:?}",
+                d.label, shader_path(&d.shader), d.shader_defs,
+            ),
+        }
+    }
 }
 
 #[derive(Resource)]

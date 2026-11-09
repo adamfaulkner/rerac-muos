@@ -303,8 +303,7 @@ pub fn items_update(hero: &mut Hero, g: &mut ItemGlobals, table: &mut MobyTable,
         hero.glow.dot = None;
         super::glow::ratchet_dot(hero);
         if !hero.glow.list.is_empty() || hero.glow.dot.is_some() {
-            let h = hero.clone();
-            hits.world(table, &h, rng, env.frame as u64, &mut |w| w.svc.draw_callbacks.register(crate::moby_update::classes::draw_callbacks::Callback::HeroGlow, env.hero_moby));
+            hits.world(table, hero, rng, env.frame as u64, &mut |w| w.svc.draw_callbacks.register(crate::moby_update::classes::draw_callbacks::Callback::HeroGlow, env.hero_moby));
         }
     }
     slot_loop(hero, g, table, anim, rng, env, hits);

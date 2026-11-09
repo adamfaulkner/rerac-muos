@@ -8,6 +8,7 @@ import random
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,22 @@ def records(root):
 
 
 class DeltaPublication(unittest.TestCase):
+    def test_ram_staging_budget_respects_capacity_for_larger_deltas(self):
+        original_read = Path.read_text
+        available_kib = 512 * 1024
+        def read(path, *args, **kwargs):
+            if path == Path('/proc/mounts'):
+                return 'tmpfs /dev/shm tmpfs rw 0 0\n'
+            if path == Path('/proc/meminfo'):
+                return f'MemAvailable: {available_kib} kB\nSwapTotal: 0 kB\n'
+            return original_read(path, *args, **kwargs)
+        with patch.object(Path, 'read_text', read), patch.object(Path, 'is_symlink', return_value=False), \
+                patch.object(deploy_run.os, 'statvfs', return_value=SimpleNamespace(f_bavail=64 * 1024, f_frsize=1024)):
+            self.assertEqual(deploy_run.volatile_delta_root(25 * 1024**2), (Path('/dev/shm'), None))
+            available_kib = 400 * 1024
+            self.assertEqual(deploy_run.volatile_delta_root(25 * 1024**2)[1], 'RAM staging requires no swap and sufficient memory headroom')
+            self.assertEqual(deploy_run.volatile_delta_root(64 * 1024**2 + 1)[1], 'delta exceeds RAM staging limit')
+
     def fixture(self, root):
         old, new, run = (root / n for n in ('old', 'new', 'host'))
         for p in (old, new, run):

@@ -10,6 +10,110 @@ struct Batch {
     info: Vec<u32>, morph: Vec<u32>, meta: Vec<u32>, colors: Vec<[u32; 4]>, fixed_colors: Vec<[u32; 2]>,
     indices: Vec<u32>, instances: Vec<usize>,
     groups: Vec<crate::world_indices::Group>,
+    #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+    meshopt_eligible: Vec<bool>,
+}
+
+/// Experimental opt-in screen. Groups are isolated before meshoptimizer moves
+/// vertices, so updates cannot change another material or instance.
+#[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+fn simplify_fixed_groups(batch: &mut Batch, coalesce: bool) -> HashSet<usize> {
+    use crate::world_indices::{Group, Selection};
+    let original = std::mem::take(&mut batch.indices);
+    let groups = std::mem::take(&mut batch.groups);
+    let mut output = Vec::with_capacity(original.len());
+    let mut new_groups = Vec::new();
+    let mut changed = false;
+    let mut moved_instances = HashSet::new();
+    for group in groups {
+        let Selection::Tie { instance, lod } = group.selection else {
+            let start = output.len();
+            output.extend_from_slice(&original[group.range]);
+            new_groups.push(Group { range: start..output.len(), selection: group.selection });
+            continue;
+        };
+        let group_start = output.len();
+        let mut start = group.range.start;
+        while start < group.range.end {
+            let key = |triangle: &[u32]| -> Option<(u32, u32)> {
+                let first = triangle[0] as usize;
+                let key = (batch.info[first] >> 20, batch.meta[first]);
+                triangle.iter().all(|&index| {
+                    let i = index as usize;
+                    (batch.info[i] >> 20, batch.meta[i]) == key && batch.meshopt_eligible[i]
+                        && batch.fixed_colors[i][0].to_le_bytes()[3] == 0x80
+                }).then_some(key)
+            };
+            let group_key = key(&original[start..start + 3]);
+            let mut end = start + 3;
+            if let Some(key_value) = group_key {
+                while end < group.range.end && key(&original[end..end + 3]) == Some(key_value) { end += 3; }
+            }
+            let source_indices = &original[start..end];
+            let mut remap = HashMap::<u32, u32>::new();
+            let mut source_vertices = Vec::new();
+            let mut positions = Vec::new();
+            let mut attrs = Vec::new();
+            let local_indices = source_indices.iter().map(|&index| {
+                *remap.entry(index).or_insert_with(|| {
+                    let i = index as usize;
+                    let id = positions.len() as u32;
+                    source_vertices.push(index);
+                    positions.push(batch.positions[i]);
+                    let color = batch.fixed_colors[i][0].to_le_bytes();
+                    attrs.push([batch.uvs[i][0], batch.uvs[i][1], color[0] as f32 / 255.0,
+                        color[1] as f32 / 255.0, color[2] as f32 / 255.0]);
+                    id
+                })
+            }).collect();
+            let reduced = group_key.and_then(|_| crate::prop_simplify::simplify(local_indices, positions, attrs));
+            let out_start = output.len();
+            if let Some((indices, positions, attrs)) = reduced {
+                let base = batch.positions.len() as u32;
+                for (i, &source) in source_vertices.iter().enumerate() {
+                    let source = source as usize;
+                    batch.positions.push(positions[i]);
+                    batch.uvs.push([attrs[i][0], attrs[i][1]]);
+                    batch.info.push(batch.info[source]);
+                    batch.meta.push(batch.meta[source]);
+                    let color = [attrs[i][2], attrs[i][3], attrs[i][4]].map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+                    batch.fixed_colors.push([u32::from_le_bytes([color[0], color[1], color[2], 0x80]), batch.fixed_colors[source][1]]);
+                }
+                output.extend(indices.into_iter().map(|index| base + index));
+                changed = true;
+                moved_instances.insert(instance);
+            } else {
+                output.extend_from_slice(source_indices);
+            }
+            if !coalesce {
+                new_groups.push(Group { range: out_start..output.len(), selection: Selection::Tie { instance, lod } });
+            }
+            start = end;
+        }
+        if coalesce {
+            new_groups.push(Group { range: group_start..output.len(), selection: Selection::Tie { instance, lod } });
+        }
+    }
+    if changed {
+        let mut remap = vec![u32::MAX; batch.positions.len()];
+        let mut positions = Vec::new(); let mut uvs = Vec::new(); let mut info = Vec::new();
+        let mut meta = Vec::new(); let mut colors = Vec::new();
+        for index in &mut output {
+            let source = *index as usize;
+            if remap[source] == u32::MAX {
+                remap[source] = positions.len() as u32;
+                positions.push(batch.positions[source]); uvs.push(batch.uvs[source]);
+                info.push(batch.info[source]); meta.push(batch.meta[source]); colors.push(batch.fixed_colors[source]);
+            }
+            *index = remap[source];
+        }
+        batch.positions = positions; batch.uvs = uvs; batch.info = info; batch.meta = meta; batch.fixed_colors = colors;
+        println!("experimental: simplified baked prop geometry");
+    }
+    batch.indices = output;
+    batch.groups = new_groups;
+    batch.meshopt_eligible.clear();
+    moved_instances
 }
 
 /// Pairing keeps both cells' vertices and draw-order indices intact. Source
@@ -43,6 +147,86 @@ fn minimum_lod(triangles: [usize; 3], coarse: bool) -> u32 {
     else { medium as u32 }
 }
 
+fn narrow_indices(indices: &[u32]) -> Option<Vec<u16>> {
+    indices.iter().map(|&index| u16::try_from(index).ok()).collect()
+}
+
+/// Split one fixed batch between whole instances, preserving vertex, triangle,
+/// group and instance order. Return the original batch when two U16 meshes
+/// cannot represent it without duplicating or changing any vertices.
+fn split_fixed_u16(mut batch: Batch) -> Result<(Batch, Batch), Batch> {
+    use crate::world_indices::Selection;
+    if batch.positions.len() <= 65_536 || batch.positions.len() > 131_072
+        || !batch.deltas.is_empty() || !batch.morph.is_empty() || !batch.colors.is_empty() {
+        return Err(batch);
+    }
+    #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+    if !batch.meshopt_eligible.is_empty() { return Err(batch); }
+    let mut suffix_min = vec![u32::MAX; batch.groups.len() + 1];
+    let mut end = batch.indices.len();
+    for (i, group) in batch.groups.iter().enumerate().rev() {
+        if group.range.end != end || group.range.start >= group.range.end
+            || !matches!(group.selection, Selection::Tie { .. }) { return Err(batch); }
+        let min = *batch.indices[group.range.clone()].iter().min().unwrap();
+        suffix_min[i] = suffix_min[i + 1].min(min);
+        end = group.range.start;
+    }
+    if end != 0 { return Err(batch); }
+    let mut prefix_max = 0u32;
+    let mut boundary = None;
+    for (i, group) in batch.groups.iter().enumerate() {
+        let Selection::Tie { instance, .. } = group.selection else { unreachable!() };
+        prefix_max = prefix_max.max(*batch.indices[group.range.clone()].iter().max().unwrap());
+        let Some(next) = batch.groups.get(i + 1) else { break };
+        let Selection::Tie { instance: next_instance, .. } = next.selection else { unreachable!() };
+        if next_instance < instance { return Err(batch); }
+        let cut = suffix_min[i + 1] as usize;
+        if next_instance != instance && prefix_max < suffix_min[i + 1]
+            && cut <= 65_536 && batch.positions.len().saturating_sub(cut) <= 65_536 {
+            boundary = Some((i + 1, group.range.end, cut, next_instance));
+            break;
+        }
+    }
+    let Some((group_cut, index_cut, vertex_cut, first_right)) = boundary else { return Err(batch) };
+    if vertex_cut > batch.positions.len() { return Err(batch); }
+    let mut right = Batch {
+        positions: batch.positions.split_off(vertex_cut),
+        uvs: batch.uvs.split_off(vertex_cut),
+        info: batch.info.split_off(vertex_cut),
+        meta: batch.meta.split_off(vertex_cut),
+        fixed_colors: batch.fixed_colors.split_off(vertex_cut),
+        indices: batch.indices.split_off(index_cut),
+        groups: batch.groups.split_off(group_cut),
+        ..Default::default()
+    };
+    for index in &mut right.indices { *index -= vertex_cut as u32; }
+    for group in &mut right.groups { group.range.start -= index_cut; group.range.end -= index_cut; }
+    let instance_cut = batch.instances.partition_point(|&instance| instance < first_right);
+    right.instances = batch.instances.split_off(instance_cut);
+    Ok((batch, right))
+}
+
+fn narrow_indices_policy(level: u32, override_value: Option<&str>, planet_performance: bool) -> bool {
+    narrow_indices_with_policy(level, override_value, planet_performance, crate::handheld_profile::planet_policy())
+}
+
+fn narrow_indices_with_policy(level: u32, override_value: Option<&str>, planet_performance: bool,
+    policy: Option<crate::handheld_profile::PlanetPolicy>) -> bool {
+    match override_value {
+        Some(value) => value == "1",
+        None => planet_performance && policy.map_or(matches!(level, 2 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 15 | 16 | 18),
+            |p| crate::handheld_profile::PlanetPolicy::includes(p.prop_u16, level)),
+    }
+}
+
+fn simplify_policy(level: u32, option: Option<&str>) -> bool {
+    match option {
+        Some("1") => matches!(level, 6 | 9 | 15 | 16),
+        Some("auto") => matches!(level, 9 | 15 | 16),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     commands: &mut Commands, level: &LoadedLevel, parts: &HashMap<usize, Vec<Part>>,
@@ -56,6 +240,12 @@ pub(super) fn spawn(
     let coarse = std::env::var("RC_COARSE_WORLD_PROPS").as_deref() == Ok("1");
     let requested_fixed = std::env::var("RC_FIXED_BAKED_PROPS").as_deref() == Ok("1");
     let fixed = requested_fixed && level.ties.instances.len() <= crate::tie_lod::FIXED_LOD_BANK_CAPACITY;
+    #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+    let meshopt_screen = fixed && simplify_policy(level.particles.level,
+        std::env::var("RC_EXPERIMENTAL_PROP_SIMPLIFY").ok().as_deref());
+    let narrow = fixed && narrow_indices_policy(level.particles.level,
+        std::env::var("RC_FIXED_PROP_U16_INDICES").ok().as_deref(),
+        std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"));
     if fixed { state.enable_fixed_lod_bank(); }
     if requested_fixed && !fixed {
         println!("fixed baked props: {} instances exceed {} packed records; using morphing baked path",
@@ -106,6 +296,8 @@ pub(super) fn spawn(
                         batch.positions.push(model.transform_point3(Vec3::from(positions[source])).to_array());
                         batch.uvs.push(uvs[source]); batch.info.push(info[source]);
                         batch.meta.push(meta[source]);
+                        #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+                        if meshopt_screen { batch.meshopt_eligible.push(part.atlas_alpha.is_some_and(|alpha| alpha.max <= 0x80)); }
                         let color = u32::from_le_bytes(palette[(info[source] & 63) as usize]);
                         if fixed {
                             assert!(ii <= u32::MAX as usize >> 2, "baked prop instance tag overflow");
@@ -125,6 +317,13 @@ pub(super) fn spawn(
                 }
             }
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+    if meshopt_screen {
+        let coalesce = std::env::var("RC_PROP_SIMPLIFY_SPLIT_GROUPS").as_deref() != Ok("1");
+        let mut moved = HashSet::new();
+        for batch in batches.values_mut() { moved.extend(simplify_fixed_groups(batch, coalesce)); }
+        for instance in moved { state.expand_for_prop_simplifier(instance); }
     }
     let passes = [GsPass::OpaqueTested { aref: gs_state::AREF_WORLD }, GsPass::ColorOnlyLowAlpha { aref: gs_state::AREF_WORLD }];
     let split_alpha = std::env::var("RC_WORLD_ALPHA_SPLIT").as_deref() == Ok("1");
@@ -168,6 +367,13 @@ pub(super) fn spawn(
         .filter(|(_, (_, batch))| !batch.indices.is_empty()).peekable();
     let mut pair_count = 0;
     let mut nonempty_index = 0;
+    let mut narrow_used = false;
+    let mut split_used = false;
+    let split_policy = match std::env::var("RC_EXPERIMENTAL_PROP_SPLIT_U16").ok().as_deref() {
+        Some("1") => true,
+        None => std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"),
+        _ => false,
+    };
     while let Some((index, (cell, mut batch))) = entries.next() {
         let mut name = format!("baked tie cell {},{}", cell.0, cell.1);
         if pair_edges.contains(&nonempty_index) {
@@ -178,15 +384,38 @@ pub(super) fn spawn(
             nonempty_index += 1;
         }
         nonempty_index += 1;
+        let try_split = !split_used && narrow && !split_alpha && level.particles.level == 15
+            && batch.positions.len() * vertex_stride == limits.0
+            && split_policy;
+        let chunks = if try_split {
+            match split_fixed_u16(batch) {
+                Ok((left, right)) => {
+                    println!("experimental: split oversized fixed prop batch into U16 meshes of {} and {} vertices", left.positions.len(), right.positions.len());
+                    split_used = true;
+                    vec![left, right]
+                }
+                Err(original) => {
+                    println!("experimental: oversized fixed prop batch cannot split at a safe instance boundary");
+                    vec![original]
+                }
+            }
+        } else { vec![batch] };
+        for (chunk, batch) in chunks.into_iter().enumerate() {
         st.vertices += batch.positions.len();
         st.meshes += 1;
-        let source_indices = batch.indices.clone();
+        let source_u16 = narrow.then(|| narrow_indices(&batch.indices)).flatten();
+        let mesh_indices = if let Some(indices) = &source_u16 {
+            narrow_used = true;
+            let mut padded = indices.clone();
+            if padded.len() % 2 != 0 { padded.push(0); }
+            Indices::U16(padded)
+        } else { Indices::U32(batch.indices.clone()) };
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, batch.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, batch.uvs)
             .with_inserted_attribute(ATTRIBUTE_TIE_INFO, VertexAttributeValues::Uint32(batch.info))
             .with_inserted_attribute(ATTRIBUTE_TIE_TEXTURE, VertexAttributeValues::Uint32(batch.meta))
-            .with_inserted_indices(Indices::U32(batch.indices));
+            .with_inserted_indices(mesh_indices);
         if fixed {
             mesh.insert_attribute(ATTRIBUTE_TIE_BAKED_FIXED, VertexAttributeValues::Uint32x2(batch.fixed_colors));
         } else {
@@ -195,10 +424,12 @@ pub(super) fn spawn(
             mesh.insert_attribute(ATTRIBUTE_TIE_BAKED, VertexAttributeValues::Uint32x4(batch.colors));
         }
         let mesh = meshes.add(mesh);
-        let mut stream = Some(crate::world_indices::Source::new(&mesh, source_indices, batch.groups));
+        let mut stream = Some(if let Some(indices) = source_u16 {
+            crate::world_indices::Source::new_u16(&mesh, indices, batch.groups)
+        } else { crate::world_indices::Source::new(&mesh, batch.indices, batch.groups) });
         let entities = material_handles.iter().map(|material| {
             let mut entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()),
-                NoFrustumCulling, WorldDrawOrder([WorldDrawOrder::TIE, index as u32, 0, 0, 0]),
+                NoFrustumCulling, WorldDrawOrder([WorldDrawOrder::TIE, index as u32, chunk as u32, 0, 0]),
                 Name::new(name.clone())));
             if let Some(stream) = stream.take() { entity.insert(stream); }
             if let Some(layer) = layer { entity.insert(layer.clone()); }
@@ -206,9 +437,11 @@ pub(super) fn spawn(
             entity.id()
         }).collect();
         state.add_baked_batch(batch.instances, entities);
+        }
     }
     st.draw_batches = st.entities; st.images = 1; st.blended_materials = material_handles.len();
     println!("baked prop bounded pairs: {pair_count} pairs, largest original vertex/index/total bytes {}/{}/{}", limits.0, limits.1, limits.2);
+    if narrow_used { println!("experimental: fixed baked prop u16 indices enabled; oversized batches fall back to u32"); }
     println!("handheld baked props alpha: low-alpha colour-only pass {split_alpha}; omitted pixels fail the retained depth-writing alpha test");
     println!("handheld baked props: {} spatial meshes, {} vertices, {} draws; retail medium/far geometry, baked static lighting, per-instance occlusion/LOD/fog retained; dynamic prop point lights omitted; prefer coarsest props {coarse}; fixed morph/color {fixed}", st.meshes, st.vertices, st.draw_batches);
 }
@@ -216,6 +449,117 @@ pub(super) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_fixed_u16_preserves_instance_groups_and_vertices() {
+        use crate::world_indices::{Group, Selection};
+        let mut batch = Batch::default();
+        batch.positions = (0..70_000).map(|i| [i as f32, 0.0, 0.0]).collect();
+        batch.uvs = vec![[0.0; 2]; 70_000];
+        batch.info = (0..70_000).collect();
+        batch.meta = vec![7; 70_000];
+        batch.fixed_colors = vec![[9, 10]; 70_000];
+        batch.indices = vec![0, 1, 2, 40_000, 40_001, 40_002];
+        batch.groups = vec![
+            Group { range: 0..3, selection: Selection::Tie { instance: 2, lod: 1 } },
+            Group { range: 3..6, selection: Selection::Tie { instance: 4, lod: 2 } },
+        ];
+        batch.instances = vec![2, 4];
+        let (left, right) = split_fixed_u16(batch).ok().unwrap();
+        assert_eq!((left.positions.len(), right.positions.len()), (40_000, 30_000));
+        assert_eq!(left.indices, [0, 1, 2]);
+        assert_eq!(right.indices, [0, 1, 2]);
+        assert_eq!(right.positions[0], [40_000.0, 0.0, 0.0]);
+        assert_eq!(right.info[0], 40_000);
+        assert_eq!(left.instances, [2]);
+        assert_eq!(right.instances, [4]);
+        assert_eq!(right.groups[0].range, 0..3);
+        assert!(matches!(right.groups[0].selection, Selection::Tie { instance: 4, lod: 2 }));
+    }
+
+    #[test]
+    fn split_fixed_u16_keeps_original_when_one_instance_spans_limit() {
+        use crate::world_indices::{Group, Selection};
+        let mut batch = Batch::default();
+        batch.positions = vec![[0.0; 3]; 70_000];
+        batch.indices = vec![0, 1, 2, 69_997, 69_998, 69_999];
+        batch.groups = vec![
+            Group { range: 0..3, selection: Selection::Tie { instance: 2, lod: 1 } },
+            Group { range: 3..6, selection: Selection::Tie { instance: 2, lod: 2 } },
+        ];
+        let original = split_fixed_u16(batch).err().unwrap();
+        assert_eq!(original.positions.len(), 70_000);
+        assert_eq!(original.indices, [0, 1, 2, 69_997, 69_998, 69_999]);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+    #[test]
+    fn simplifier_keeps_original_selection_groups_when_materials_split() {
+        use crate::world_indices::{Group, Selection};
+        let original = (0..9).collect::<Vec<u32>>();
+        let make_batch = || Batch {
+            positions: vec![[0.0, 0.0, 0.0]; 9],
+            uvs: vec![[0.0, 0.0]; 9], info: vec![0; 9],
+            meta: vec![0, 0, 0, 1, 1, 1, 1, 1, 1],
+            fixed_colors: vec![[0x80112233, 1]; 9],
+            meshopt_eligible: vec![true; 9], indices: original.clone(),
+            groups: vec![
+                Group { range: 0..6, selection: Selection::Tie { instance: 0, lod: 1 } },
+                Group { range: 6..9, selection: Selection::Tie { instance: 1, lod: 1 } },
+            ],
+            ..Default::default()
+        };
+        let mut batch = make_batch();
+        let mut split = make_batch();
+        let moved = simplify_fixed_groups(&mut batch, true);
+        assert!(simplify_fixed_groups(&mut split, false).is_empty());
+        assert!(moved.is_empty());
+        assert_eq!(batch.indices, original);
+        assert_eq!(batch.indices, split.indices);
+        assert_eq!(batch.groups.len(), 2);
+        assert_eq!(split.groups.len(), 3);
+        assert_eq!(batch.groups[0].range, 0..6);
+        assert!(matches!(&batch.groups[0].selection, Selection::Tie { instance: 0, lod: 1 }));
+        assert_eq!(batch.groups[1].range, 6..9);
+        assert!(matches!(&batch.groups[1].selection, Selection::Tie { instance: 1, lod: 1 }));
+    }
+
+    #[test]
+    fn narrow_prop_indices_fall_back_above_u16_range() {
+        assert_eq!(narrow_indices(&[0, 42, 65535]), Some(vec![0, 42, 65535]));
+        assert_eq!(narrow_indices(&[0, 65536, 1]), None);
+    }
+
+    #[test]
+    fn narrow_prop_preset_is_scoped_and_respects_overrides() {
+        assert!(narrow_indices_policy(6, None, true));
+        for level in [2, 5, 7, 8, 9, 12, 13, 18] { assert!(narrow_indices_policy(level, None, true)); }
+        assert!(!narrow_indices_policy(3, None, true));
+        assert!(narrow_indices_policy(11, None, true));
+        assert!(!narrow_indices_policy(11, Some("0"), true));
+        assert!(narrow_indices_policy(15, None, true));
+        assert!(narrow_indices_policy(16, None, true));
+        assert!(!narrow_indices_policy(15, Some("0"), true));
+        assert!(!narrow_indices_policy(6, Some("0"), true));
+        assert!(!narrow_indices_policy(15, None, false));
+        assert!(!narrow_indices_policy(10, None, true));
+        assert!(!narrow_indices_policy(16, None, false));
+        assert!(!narrow_indices_policy(16, Some("0"), true));
+        assert!(narrow_indices_policy(8, Some("1"), false));
+        assert!(!narrow_indices_policy(16, Some("other"), true));
+        let policy = crate::handheld_profile::PlanetPolicy { lod1: 0, terrain_u16: 0, prop_u16: 1 << 10 };
+        assert!(narrow_indices_with_policy(10, None, true, Some(policy)));
+        assert!(!narrow_indices_with_policy(8, None, true, Some(policy)));
+        assert!(!narrow_indices_with_policy(10, Some("0"), true, Some(policy)));
+        assert!(narrow_indices_with_policy(8, Some("1"), true, Some(policy)));
+        assert!(!narrow_indices_with_policy(10, None, false, Some(policy)));
+        for level in [9, 15, 16] { assert!(simplify_policy(level, Some("auto"))); }
+        assert!(simplify_policy(6, Some("1")));
+        assert!(!simplify_policy(6, Some("auto")));
+        assert!(!simplify_policy(5, Some("auto")));
+        assert!(!simplify_policy(9, Some("0")));
+        assert!(!simplify_policy(9, None));
+    }
 
     #[test]
     fn paired_prop_batch_keeps_each_cells_indices_and_selection_range() {

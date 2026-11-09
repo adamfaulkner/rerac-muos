@@ -104,6 +104,29 @@ def rollback(state, *, act=ACT, app=APP):
     return True
 
 
+def wait_for_complete_json(path, deadline, *, partial_grace=2.0):
+    """Wait for the writer's exclusive-create JSON file to become readable."""
+    partial_since = None
+    partial_error = None
+    while True:
+        now = time.monotonic()
+        if partial_error is not None and (now >= deadline or now - partial_since >= partial_grace):
+            raise partial_error
+        if now >= deadline:
+            raise TimeoutError('Native graphics application did not finish')
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            pass
+        except json.JSONDecodeError as error:
+            if partial_since is None:
+                partial_since = now
+            partial_error = error
+            if partial_grace <= 0:
+                raise
+        time.sleep(.1)
+
+
 APP_SOURCE = r'''import ctypes,json,os,time
 from pathlib import Path
 root=Path(__import__('sys').argv[1])
@@ -183,7 +206,8 @@ def graphics(request, root, configuration, runtime, observed, helpers):
     if framework['argv'] != ['/bin/sh', FRAMEWORK] or any(p.exists() or p.is_symlink() for p in [APP, ROM, ACK]):
         raise ValueError('Native application launcher is busy or unrecognized')
     screensaver = Path('/opt/muos/config/settings/power/screensaver').read_bytes()
-    helpers['json_file'](root / 'handoff.json', {'frontend': old, 'framework': framework, 'controller_entry': str(runtime / 'runtime/launch.py')})
+    entrypoint = 'game_image.py' if configuration.get('game_image') else 'launch.py'
+    helpers['json_file'](root / 'handoff.json', {'frontend': old, 'framework': framework, 'controller_entry': str(runtime / 'runtime' / entrypoint)})
     prefix = APP_SOURCE.split('time.sleep(.25)')[0].replace('rerac-app-probe', 'rerac-launcher').replace('app-entered.json', 'native-app-entered.json')
     entry = prefix + CONTROLLER_SOURCE + "\nconfiguration=json.loads((root/'launch-request.json').read_text())\nraise SystemExit(control(root,request['controller_entry'],configuration['deadline']+50))\n"
     with (root / 'native-entry.py').open('x') as output:
@@ -212,11 +236,7 @@ exec /usr/bin/python3 -B "$1/native-entry.py" "$1" >"$1/native-app.log" 2>&1
         except ProcessLookupError:
             pass
         deadline = time.monotonic() + configuration['deadline'] + 75
-        while not (root / 'native-app-exit.json').is_file():
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Native graphics application did not finish')
-            time.sleep(.1)
-        app_exit = json.loads((root / 'native-app-exit.json').read_text())
+        app_exit = wait_for_complete_json(root / 'native-app-exit.json', deadline)
         status = app_exit['exit_code']
         if app_exit.get('error') is not None or app_exit.get('forced') is not False:
             error = 'Native application controller failed: ' + str(app_exit)

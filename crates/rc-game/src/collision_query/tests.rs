@@ -106,6 +106,85 @@ fn immutable_line_cache_preserves_long_vertical_ground_probes() {
 }
 
 #[test]
+fn immutable_line_cache_evicts_least_recently_used_without_changing_results() {
+    let mesh = Arc::new(floor(10.0, 0x21));
+    let ray = |i: usize| {
+        let x = 8.125 + i as f32 / 2048.0;
+        ([x, 9.0, 11.0], [x, 9.0, 9.0])
+    };
+    let expected: Vec<_> = (0..514).map(|i| {
+        let (a, b) = ray(i);
+        coll_line(&mesh, a, b, QueryFlags::NONE)
+    }).collect();
+    let _scope = immutable_line_cache_scope(&mesh);
+    for (i, want) in expected.iter().enumerate().take(512) {
+        let (a, b) = ray(i);
+        assert_eq!(&coll_line(&mesh, a, b, QueryFlags::NONE), want);
+    }
+    let (a0, b0) = ray(0);
+    assert_eq!(coll_line(&mesh, a0, b0, QueryFlags::NONE), expected[0]); // refresh oldest
+    for i in 512..514 {
+        let (a, b) = ray(i);
+        assert_eq!(coll_line(&mesh, a, b, QueryFlags::NONE), expected[i]);
+    }
+    assert!(line_cache::contains(a0, b0, QueryFlags::NONE));
+    for i in 1..=2 {
+        let (a, b) = ray(i);
+        assert!(!line_cache::contains(a, b, QueryFlags::NONE), "untouched entry {i} should be evicted");
+    }
+    // Reinsert evicted slots and compare their full collision results again.
+    for (i, want) in expected.iter().enumerate() {
+        let (a, b) = ray(i);
+        assert_eq!(&coll_line(&mesh, a, b, QueryFlags::NONE), want);
+    }
+}
+
+#[test]
+fn immutable_line_cache_recycles_multiple_cell_budget_evictions_and_resets_owner() {
+    let mesh = Arc::new(floor(10.0, 0x21));
+    let ray = |i: usize, top: f32| {
+        let x = 8.125 + i as f32 / 4096.0;
+        ([x, 9.0, top], [x, 9.0, 0.01])
+    };
+    let (a0, b0) = ray(0, 200.0);
+    let expected = coll_line(&mesh, a0, b0, QueryFlags::NONE);
+    let expected_rays: Vec<_> = (0..160)
+        .map(|i| {
+            let (a, b) = ray(i, 200.0);
+            coll_line(&mesh, a, b, QueryFlags::NONE)
+        })
+        .collect();
+    let (long_a, long_b) = ray(500, 900.0);
+    let long_expected = coll_line(&mesh, long_a, long_b, QueryFlags::NONE);
+    {
+        let _scope = immutable_line_cache_scope(&mesh);
+        // Each of 160 distinct vertical rays spans 51 cells; together they
+        // nearly fill the cell budget while remaining below the entry limit.
+        for (i, expected_ray) in expected_rays.iter().enumerate() {
+            let (a, b) = ray(i, 200.0);
+            assert_eq!(&coll_line(&mesh, a, b, QueryFlags::NONE), expected_ray);
+        }
+        assert!(line_cache::contains(a0, b0, QueryFlags::NONE));
+        // This 226-cell ray requires several old slots to be evicted at once.
+        assert_eq!(coll_line(&mesh, long_a, long_b, QueryFlags::NONE), long_expected);
+        for i in 0..3 {
+            let (a, b) = ray(i, 200.0);
+            assert!(!line_cache::contains(a, b, QueryFlags::NONE));
+        }
+        assert!(line_cache::contains(long_a, long_b, QueryFlags::NONE));
+        // Reinsert into a recycled slot while other free slots remain.
+        assert_eq!(coll_line(&mesh, a0, b0, QueryFlags::NONE), expected);
+        assert!(line_cache::contains(a0, b0, QueryFlags::NONE));
+    }
+    let replacement = Arc::new(floor(9.0, 0x23));
+    let replacement_expected = coll_line(&replacement, a0, b0, QueryFlags::NONE);
+    let _scope = immutable_line_cache_scope(&replacement);
+    assert!(!line_cache::contains(a0, b0, QueryFlags::NONE));
+    assert_eq!(coll_line(&replacement, a0, b0, QueryFlags::NONE), replacement_expected);
+    assert_ne!(replacement_expected, expected);
+}
+
+#[test]
 fn one_sided_and_two_sided() {
     let m = floor(10.0, 0x1f);
     assert!(coll_line(&m, [9.0, 9.0, 9.0], [9.0, 9.0, 11.0], QueryFlags::NONE).is_none());
@@ -325,6 +404,33 @@ struct Fixed<'a> {
     joints: HashMap<usize, Vec<[u32; 4]>>,
 }
 
+#[test]
+fn moby_line_walk_keeps_consecutive_cell_order_and_end_boundary() {
+    #[derive(Default)]
+    struct Traced(std::cell::RefCell<Vec<usize>>);
+    impl MobySource for Traced {
+        fn moby(&self, id: usize) -> Option<CollMoby> { self.0.borrow_mut().push(id); None }
+        fn joints(&self, _: usize, _: usize) -> Vec<[u32; 4]> { unreachable!("no moby exists") }
+    }
+    let src = Traced::default();
+    let mut grid = MobyGrid::new();
+    grid.cells[0].push(1);
+    grid.cells[1].push(2);
+    let classes = HashMap::new();
+    let cache = Mutex::new(PoseCache::default());
+    let sc = MobyScene { mobys: &src, grid: &grid, classes: &classes, cache: &cache };
+    let list = [(0, [0, 0, 0]), (0x3e80_0000, [0, 0, 1]), (0x3f00_0000, [4, 0, 0]),
+                (0x3f20_0000, [4, 0, 1]), (0x3f40_0000, [0, 0, 0]),
+                (ONE, [4, 0, 0]), (0x3f60_0000, [4, 0, 0])];
+    let mut best = ONE;
+    assert!(super::mobys::line_pass(&sc, 0, [0; 3], [0; 3], [0; 3], &list, None, &mut best, None).is_none());
+    assert_eq!(&*src.0.borrow(), &[1, 2, 1]);
+    src.0.borrow_mut().clear();
+    let first_is_end = [(ONE, [0, 0, 0]), (ONE, [4, 0, 0])];
+    assert!(super::mobys::line_pass(&sc, 0, [0; 3], [0; 3], [0; 3], &first_is_end, None, &mut best, None).is_none());
+    assert_eq!(&*src.0.borrow(), &[1], "the first cell is visited even when its t is one");
+}
+
 impl MobySource for Fixed<'_> {
     fn moby(&self, id: usize) -> Option<CollMoby> { self.table.mobys.get(id).map(CollMoby::of) }
     fn joints(&self, id: usize, count: usize) -> Vec<[u32; 4]> {
@@ -393,6 +499,55 @@ macro_rules! scene {
         let $src = Fixed { table: &$w.table, joints: $w.joints.clone() };
         let $sc = MobyScene { mobys: &$src, grid: &$w.grid, classes: &$w.classes, cache: &$w.cache };
     };
+}
+
+#[test]
+fn discarded_sphere_hits_preserve_pose_cache_order_and_contents() {
+    let mut w = World::new();
+    let mut mobys: Vec<_> = (0..12).map(|i| {
+        let mut m = moby(i, 502, [68.0 + (i % 4) as f32, 68.0 + (i / 4) as f32, 20.0], 3.5);
+        m.uid_hi = i + 1;
+        m
+    }).collect();
+    // One class has no pose, one is absent from the class table, and the
+    // remaining posed mobys exceed the eight-entry round-robin cache.
+    mobys[0].o_class = 500;
+    mobys[1].o_class = 999;
+    w.table = MobyTable::new(mobys, 0);
+    w.grid = MobyGrid::build(&mut w.table);
+    w.joints = (0..12).map(|i| (i, vec![[(i as f32 * 100.0).to_bits(), 0, 1024.0f32.to_bits(), 0],
+                                         [0, (i as f32 * 200.0).to_bits(), 3072.0f32.to_bits(), 0]])).collect();
+    let src = Fixed { table: &w.table, joints: w.joints.clone() };
+    let optimized_cache = Mutex::new(PoseCache::default());
+    for cache in [&w.cache, &optimized_cache] {
+        let mut cache = cache.lock().unwrap();
+        cache.next = 4;
+        cache.keys[0] = 3;
+        cache.slots[0][0] = [99.0f32.to_bits(), 0, 0, 0]; // stale pose for a live key
+        for (i, slot) in cache.slots.iter_mut().enumerate() { slot[127] = [i as u32 + 100; 4]; }
+    }
+    let full = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &w.cache };
+    let fast = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &optimized_cache };
+    for (center, radius, flags, ignore) in [
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags::NONE, None),
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags(0x2), Some(3)),
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags(0x4), None),
+        ([1.0, 1.0, 1.0], 15.0, QueryFlags::NONE, None),
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags::NONE, None),
+    ] {
+        let _ = coll_sphere_mobys(&full, center, radius, flags, ignore);
+        touch_sphere_moby_poses(&fast, center, radius, flags, ignore);
+        let a = w.cache.lock().unwrap();
+        let b = optimized_cache.lock().unwrap();
+        assert_eq!((a.next, &a.keys, &a.slots), (b.next, &b.keys, &b.slots));
+    }
+    assert!(w.cache.lock().unwrap().keys.iter().any(|&key| (4..=12).contains(&key)), "test must exercise posed mobys");
+    let center = [70.0, 70.0, 21.0];
+    assert_eq!(coll_sphere_mobys(&full, center, 15.0, QueryFlags::NONE, None),
+               coll_sphere_mobys(&fast, center, 15.0, QueryFlags::NONE, None));
+    let a = w.cache.lock().unwrap();
+    let b = optimized_cache.lock().unwrap();
+    assert_eq!((a.next, &a.keys, &a.slots), (b.next, &b.keys, &b.slots));
 }
 
 #[test]

@@ -29,8 +29,17 @@ struct FxBankVertex {
     uv: vec4<f32>,
     color: vec4<f32>,
 }
+#ifdef RERAC_LARGE_FX
+struct FxVertexBank { vertices: array<FxBankVertex, 320>, }
+#else
 struct FxVertexBank { vertices: array<FxBankVertex, 16>, }
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<uniform> vertex_bank: FxVertexBank;
+#endif
+
+#ifdef RERAC_POOL_SCROLL
+struct PoolMotionBank { records: array<vec4<f32>, 256>, }
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var<uniform> pool_motion: PoolMotionBank;
 #endif
 
 struct FxVertex {
@@ -64,13 +73,21 @@ fn vertex(v: FxVertex) -> FxVertexOutput {
     var out: FxVertexOutput;
 #ifdef RERAC_RETAINED_FX
     let record = vertex_bank.vertices[v.index];
-    let position = record.position.xyz;
+    var position = record.position.xyz;
     out.uv = record.uv.xy;
     out.color = record.color;
 #else
-    let position = v.position;
+    var position = v.position;
     out.uv = v.uv;
     out.color = v.color;
+#endif
+#ifdef RERAC_POOL_SCROLL
+    let motion = pool_motion.records[u32(params.misc.z)];
+    out.uv += motion.xy;
+    if (motion.z >= 0.0) { out.color.a = motion.z; }
+#endif
+#ifdef RERAC_GRID_HEIGHT
+    position.y = params.misc.z;
 #endif
     out.position = position_world_to_clip(position);
     let depth = -position_world_to_view(position).z * 1024.0;

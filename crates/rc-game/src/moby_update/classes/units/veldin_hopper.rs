@@ -353,8 +353,7 @@ fn tail(w: &mut World, id: MobyId) {
         beam_corners(w, id, s);
         if let Some(r) = super::row(REFERENCE_LEVEL, BEAM_FN) { w.svc.draw_callbacks.register(Callback::UnitQuads(r), id); }
     }
-    for (k, j) in (2..5).enumerate() {
-        let p = w.joint_point(id, j);
+    for (k, p) in w.joint_points(id, [2, 3, 4]).into_iter().enumerate() {
         c::set_pv4(w, id, pv::JOINTS + 0x10 * k, p);
     }
 }

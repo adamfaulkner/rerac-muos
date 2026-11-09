@@ -1615,6 +1615,40 @@ pub fn evaluate_chains_posed(class: &MobyAnimClass, s: &AnimState, snap: Option<
     chains.iter().map(|c| rec[(*c.last().unwrap() as usize).min(CHAIN_RECORDS - 1)].map(|r| r.map(f32::from_bits))).collect()
 }
 
+/// Whether union-marked chain evaluation is identical to evaluating every
+/// chain independently. Each consumed parent must be earlier and present in
+/// that same chain; merely being present in another chain is insufficient.
+fn independent_chains_batchable(class: &MobyAnimClass, chains: &[&[u8]]) -> bool {
+    let limit = class.joint_count.min(CHAIN_RECORDS);
+    if chains.is_empty() || limit == 0 || class.rest.len() < limit || class.parent_word.len() < limit { return false; }
+    chains.iter().all(|chain| {
+        let Some(&last) = chain.last() else { return false };
+        let mut seen = [false; CHAIN_RECORDS];
+        for &j in *chain {
+            let j = j as usize;
+            if j >= limit || j > last as usize { return false; }
+            match class.parent(j) {
+                Some(parent) if parent < j && seen[parent] => {}
+                None if class.parent_word[j] == 0 => {}
+                _ => return false,
+            }
+            seen[j] = true;
+        }
+        true
+    })
+}
+
+/// Evaluate chains with the semantics of separate calls. Share work only
+/// when each chain contains its own earlier ancestors; otherwise keep the
+/// individual evaluations, including empty or malformed chains.
+pub fn evaluate_independent_chains_posed(class: &MobyAnimClass, s: &AnimState, snap: Option<&MobyFrame>, chains: &[&[u8]], layers: &[PoseLayer], mods: &[JointModifier]) -> Vec<Rows> {
+    if layers.is_empty() && independent_chains_batchable(class, chains) {
+        evaluate_chains_posed(class, s, snap, chains, layers, mods)
+    } else {
+        chains.iter().map(|chain| evaluate_chains_posed(class, s, snap, &[*chain], layers, mods)[0]).collect()
+    }
+}
+
 /// [`evaluate_chains`] for one chain (`fun_0020cca8`'s `fun_00210850(moby, 1, &list, out)`).
 pub fn evaluate_chain(class: &MobyAnimClass, s: &AnimState, snap: Option<&MobyFrame>, chain: &[u8]) -> Rows {
     evaluate_chains(class, s, snap, &[chain])[0]
@@ -1751,6 +1785,46 @@ mod chain_tests {
         let st = AnimState { seq_a: 0, frame_a: 0, seq_b: 0, frame_b: 1, t: 0.5, ..AnimState::spawn(&c) };
         let both = evaluate_chains(&c, &st, None, &[&[0], &[0, 1]]);
         assert_eq!(both[1], evaluate_chain(&c, &st, None, &[0, 1]));
+    }
+
+    #[test]
+    fn independent_chain_batching_matches_separate_evaluation_and_falls_back() {
+        let c = class747();
+        let sets: &[&[&[u8]]] = &[
+            &[&[0], &[0, 1]], // complete shared ancestry
+            &[&[0, 1], &[0, 1]],
+            &[&[1], &[0]], // another chain must not supply a missing parent
+            &[&[], &[0, 1]], // an empty chain must not erase the other output
+            &[&[1, 0], &[0]], // last joint is not the maximum
+            &[&[0, 2], &[0]], // outside this class
+        ];
+        assert!(independent_chains_batchable(&c, sets[0]));
+        assert!(independent_chains_batchable(&c, sets[1]));
+        for set in &sets[2..] { assert!(!independent_chains_batchable(&c, set)); }
+        let modifier = JointModifier { trans: [3.0, -2.0, 1.0], scale: [0.5, 1.5, 1.0], ..JointModifier::compose(0) };
+        let snapshot = c.frame(0, 0).unwrap().clone();
+        for (seq, frame_a, frame_b, t, snap) in [
+            (0, 0, 1, 0.0, None), (0, 0, 1, 0.5, None),
+            (0, 1, 0, 0.25, None), (SNAPSHOT_SEQ, 0, 1, 0.75, Some(&snapshot)),
+            (SNAPSHOT_SEQ, 0, 1, 0.5, None), // missing snapshot
+        ] {
+            let state = AnimState { seq_a: seq, frame_a, seq_b: 0, frame_b, t, ..AnimState::spawn(&c) };
+            for mods in [&[][..], &[modifier][..]] {
+                for chains in sets {
+                    let batched = evaluate_independent_chains_posed(&c, &state, snap, chains, &[], mods);
+                    let separate: Vec<_> = chains.iter().map(|chain| evaluate_chains_posed(&c, &state, snap, &[*chain], &[], mods)[0]).collect();
+                    for (a, b) in batched.iter().zip(&separate) {
+                        assert_eq!(a.map(|row| row.map(f32::to_bits)), b.map(|row| row.map(f32::to_bits)));
+                    }
+                }
+            }
+        }
+        let mut forward = c.clone();
+        forward.parent_word[0] = 0x7000_0040;
+        assert!(!independent_chains_batchable(&forward, sets[0]));
+        let mut malformed = c.clone();
+        malformed.parent_word[1] = 0x7000_0001;
+        assert!(!independent_chains_batchable(&malformed, sets[0]));
     }
 
     #[test]

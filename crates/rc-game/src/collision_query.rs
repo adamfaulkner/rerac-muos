@@ -32,6 +32,7 @@ use rc_formats::collision::{Collision, CollisionCell};
 
 pub mod mobys;
 pub use mobys::{coll_sphere_mobys, pose_joints, CollMoby, MobyGrid, MobyScene, MobySource, OwnedScene, PoseCache, TableMobys};
+pub(crate) use mobys::touch_sphere_moby_poses;
 
 /// `0x3f7fdf3b` = 0.99951: the sphere/capsule "best distance" shrink factor. The initial best is
 /// `K * r^2`, and each accepted face sets `best = K * d^2`, so a later face must be closer.
@@ -381,18 +382,66 @@ mod line_cache {
         best_t: F, best: Option<Best>,
     }
 
+    struct Entry {
+        key: Key,
+        seed: Seed,
+        older: Option<usize>,
+        newer: Option<usize>,
+    }
+
     #[derive(Default)]
     struct Cache {
         mesh: Option<Arc<Collision>>,
         active: bool,
-        entries: HashMap<Key, (Seed, u64)>,
+        entries: HashMap<Key, usize>,
+        slots: Vec<Option<Entry>>,
+        free: Vec<usize>,
+        oldest: Option<usize>,
+        newest: Option<usize>,
         cells: usize,
-        clock: u64,
         ticks: u32,
         hits: u64,
         misses: u64,
         long: u64,
         evictions: u64,
+    }
+
+    impl Cache {
+        fn unlink(&mut self, index: usize) {
+            let entry = self.slots[index].as_ref().expect("live cache slot");
+            let (older, newer) = (entry.older, entry.newer);
+            if let Some(i) = older { self.slots[i].as_mut().expect("older cache slot").newer = newer; }
+            else { self.oldest = newer; }
+            if let Some(i) = newer { self.slots[i].as_mut().expect("newer cache slot").older = older; }
+            else { self.newest = older; }
+        }
+
+        fn append_newest(&mut self, index: usize) {
+            let older = self.newest;
+            if let Some(i) = older { self.slots[i].as_mut().expect("newest cache slot").newer = Some(index); }
+            else { self.oldest = Some(index); }
+            let entry = self.slots[index].as_mut().expect("live cache slot");
+            entry.older = older;
+            entry.newer = None;
+            self.newest = Some(index);
+        }
+
+        fn touch(&mut self, index: usize) {
+            if self.newest == Some(index) { return; }
+            self.unlink(index);
+            self.append_newest(index);
+        }
+
+        fn evict_oldest(&mut self) -> bool {
+            let Some(index) = self.oldest else { return false };
+            self.unlink(index);
+            let entry = self.slots[index].take().expect("oldest cache slot");
+            self.entries.remove(&entry.key);
+            self.cells -= entry.seed.cells.len();
+            self.free.push(index);
+            self.evictions += 1;
+            true
+        }
     }
 
     thread_local! { static CACHE: RefCell<Cache> = RefCell::new(Cache::default()); }
@@ -405,9 +454,12 @@ mod line_cache {
                 let mut cache = slot.borrow_mut();
                 if !cache.mesh.as_ref().is_some_and(|old| Arc::ptr_eq(old, mesh)) {
                     cache.entries.clear();
+                    cache.slots.clear();
+                    cache.free.clear();
+                    cache.oldest = None;
+                    cache.newest = None;
                     cache.cells = 0;
                     cache.mesh = Some(mesh.clone());
-                    cache.clock = 0;
                     cache.ticks = 0;
                     (cache.hits, cache.misses, cache.long, cache.evictions) = (0, 0, 0, 0);
                 }
@@ -434,11 +486,9 @@ mod line_cache {
             if !cache.active || !cache.mesh.as_ref().is_some_and(|owner| std::ptr::eq(owner.as_ref(), mesh)) {
                 return None;
             }
-            cache.clock = cache.clock.wrapping_add(1);
-            let clock = cache.clock;
-            if let Some((seed, used)) = cache.entries.get_mut(&key) {
-                *used = clock;
-                let seed = seed.clone();
+            if let Some(index) = cache.entries.get(&key).copied() {
+                cache.touch(index);
+                let seed = cache.slots[index].as_ref().expect("live cache slot").seed.clone();
                 cache.hits += 1;
                 Some(Some(seed))
             } else {
@@ -455,17 +505,17 @@ mod line_cache {
             let limit = if vertical { MAX_VERTICAL_CELLS } else { MAX_CELLS };
             if seed.cells.len() > limit { cache.long += 1; return; }
             while cache.entries.len() >= MAX_ENTRIES || cache.cells + seed.cells.len() > MAX_TOTAL_CELLS {
-                if let Some((&oldest, _)) = cache.entries.iter().min_by_key(|(_, (_, used))| *used) {
-                    let removed = cache.entries.remove(&oldest).unwrap();
-                    cache.cells -= removed.0.cells.len();
-                    cache.evictions += 1;
-                } else {
-                    return;
-                }
+                if !cache.evict_oldest() { return; }
             }
-            let clock = cache.clock;
+            debug_assert!(!cache.entries.contains_key(&key), "cache insertion follows a miss");
             cache.cells += seed.cells.len();
-            cache.entries.insert(key, (seed, clock));
+            let index = match cache.free.pop() {
+                Some(index) => index,
+                None => { cache.slots.push(None); cache.slots.len() - 1 }
+            };
+            cache.slots[index] = Some(Entry { key, seed, older: None, newer: None });
+            cache.entries.insert(key, index);
+            cache.append_newest(index);
         });
     }
 

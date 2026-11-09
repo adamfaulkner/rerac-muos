@@ -104,7 +104,10 @@ fn buffer_detail(
 }
 
 /// The meshes modified in the last 300 frames: changes, vertex count and attributes, most changed first.
-fn mesh_detail(mut ev: MessageReader<AssetEvent<Mesh>>, assets: Res<Assets<Mesh>>, mut acc: Local<(u64, std::collections::HashMap<AssetId<Mesh>, u64>)>) {
+fn mesh_detail(mut ev: MessageReader<AssetEvent<Mesh>>, assets: Res<Assets<Mesh>>,
+    owners: Query<(&Mesh3d, Option<&Name>, Option<&MeshMaterial3d<crate::fx_draw::FxPrimMaterial>>)>,
+    fx_materials: Res<Assets<crate::fx_draw::FxPrimMaterial>>,
+    mut acc: Local<(u64, std::collections::HashMap<AssetId<Mesh>, u64>)>) {
     acc.0 += 1;
     for e in ev.read() {
         if let AssetEvent::Modified { id } = e { *acc.1.entry(*id).or_default() += 1; }
@@ -118,7 +121,15 @@ fn mesh_detail(mut ev: MessageReader<AssetEvent<Mesh>>, assets: Res<Assets<Mesh>
         let attrs: Vec<(String, usize)> =
             m.and_then(|m| m.try_attributes().ok()).map(|a| a.map(|(a, v)| (a.name.to_string(), v.len())).collect()).unwrap_or_default();
         let verts = attrs.first().map_or(0, |a| a.1);
-        println!("draws: mesh {id:?} {n:4} changes / 300 frames, {verts} vertices, attributes {:?}", attrs.iter().map(|a| &a.0).collect::<Vec<_>>());
+        let owner: Vec<_> = owners.iter().filter(|(mesh, _, _)| mesh.0.id() == id).take(3).map(|(_, name, material)| {
+            let material = material.and_then(|h| fx_materials.get(&h.0));
+            #[cfg(feature = "vertex-data-textures")]
+            let retained = material.map(|m| m.retained);
+            #[cfg(not(feature = "vertex-data-textures"))]
+            let retained = material.map(|_| false);
+            (name.map(|n| n.as_str().to_owned()), retained)
+        }).collect();
+        println!("draws: mesh {id:?} {n:4} changes / 300 frames, {verts} vertices, attributes {:?}, owners {owner:?}", attrs.iter().map(|a| &a.0).collect::<Vec<_>>());
     }
 }
 
