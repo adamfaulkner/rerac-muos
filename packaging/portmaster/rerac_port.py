@@ -40,7 +40,7 @@ def main():
     # Exclusive creation preserves a player's existing preferences.
     try:
         with settings.open('x') as output:
-            output.write('resolution = 192p\naspect = 4:3\nfullscreen = 1\nanti_aliasing = off\ndetail = minimal\n')
+            output.write('resolution = window\naspect = 4:3\nfullscreen = 1\nanti_aliasing = off\ndetail = reduced\ntextures = original\n')
     except FileExistsError:
         pass
     (PORT / 'memcard').mkdir(exist_ok=True)

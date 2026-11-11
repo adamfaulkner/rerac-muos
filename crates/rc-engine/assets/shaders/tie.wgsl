@@ -148,7 +148,11 @@ fn read_lod(index: u32) -> vec4<u32> {
 // 2 Sharp = the GPU's own level from the UV footprint `duv` (dx, dy), anisotropic. The sampler's mip filter is linear:
 // an integer level reads that level alone, as the GS does.
 fn sample_world(uv: vec2<f32>, l: f32, mxl: f32, duv: vec4<f32>, metadata: u32) -> vec4<f32> {
+#ifdef RERAC_ORIGINAL_TEXTURES
+    let mode = 0.0;
+#else
     let mode = read_fog().tex_mode.x;
+#endif
 #ifdef RERAC_VERTEX_DATA_TEXTURES
     return sample_atlas(tex, tex_sampler, uv, l, mxl, duv, mode, metadata);
 #else

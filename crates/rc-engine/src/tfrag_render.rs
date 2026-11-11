@@ -21,6 +21,7 @@
 
 #[cfg(not(feature = "vertex-data-textures"))]
 use bevy::render::render_resource::AsBindGroup;
+use crate::graphics::WorldMaterialKey;
 use crate::gs_state::{self, AlphaRange, GsPass};
 
 fn exact_opaque_atlas_batch(texture: AlphaRange, vertex: Option<AlphaRange>) -> bool {
@@ -234,7 +235,7 @@ const ATTRIBUTE_TFRAG_PACKED: MeshVertexAttribute = MeshVertexAttribute::new("Tf
 /// Tfrag material: texture × vertex colour, GS MODULATE semantics, no lighting; LOD/morph data in storage buffers.
 #[derive(Asset, TypePath, Debug, Clone)]
 #[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
-#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(GsPass))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(WorldMaterialKey))]
 pub struct TfragMaterial {
     /// The texture with its full mip chain (`TextureEntry::ty` levels).
     #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
@@ -258,14 +259,24 @@ pub struct TfragMaterial {
     pub modes: Handle<ShaderBuffer>,
     /// This draw's GS state (`TfragMaterial::alpha_mode`).
     pub pass: GsPass,
+    pub original_textures: bool,
+}
+
+impl From<&TfragMaterial> for WorldMaterialKey {
+    fn from(m: &TfragMaterial) -> Self { Self { pass: m.pass, original_textures: m.original_textures } }
 }
 
 impl From<&TfragMaterial> for GsPass {
     fn from(m: &TfragMaterial) -> Self { m.pass }
 }
 
+impl crate::graphics::WorldTextureMaterial for TfragMaterial {
+    fn original_textures(&self) -> bool { self.original_textures }
+    fn set_original_textures(&mut self, value: bool) { self.original_textures = value; }
+}
+
 #[cfg(feature = "vertex-data-textures")]
-crate::vertex_data_material!(TfragMaterial, TfragTextureBindings, GsPass, |material: &TfragMaterial| material.pass,
+crate::vertex_data_material!(TfragMaterial, TfragTextureBindings, WorldMaterialKey, |material: &TfragMaterial| WorldMaterialKey::from(material),
     {
         #[texture(0, dimension = "2d_array")] #[sampler(1)] texture: Handle<Image>,
         #[uniform(3)] lod: TfragLodUniform,
@@ -903,6 +914,7 @@ pub fn spawn_tfrags_on(
                     vinfos: vinfos.clone(),
                     modes: modes.clone(),
                     pass,
+                    original_textures: false,
                 })),
                 // Morphing moves vertices toward parents that can lie outside this batch's bounds.
                 NoFrustumCulling,

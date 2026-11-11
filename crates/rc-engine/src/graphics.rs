@@ -109,6 +109,44 @@ pub enum Textures {
     Sharp,
 }
 
+/// The Original path can discard the unused gradient/filtering branches on GLES.
+/// Keep this in the material key so changing Port Options re-specializes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorldMaterialKey {
+    pub pass: crate::gs_state::GsPass,
+    pub original_textures: bool,
+}
+
+impl WorldMaterialKey {
+    pub fn specialize(self, descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
+        self.pass.specialize(descriptor);
+        if self.original_textures {
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push("RERAC_ORIGINAL_TEXTURES".into());
+            }
+        }
+    }
+}
+
+pub(crate) trait WorldTextureMaterial: Asset {
+    fn original_textures(&self) -> bool;
+    fn set_original_textures(&mut self, value: bool);
+}
+
+fn sync_texture_mode<M: WorldTextureMaterial>(
+    graphics: Res<GraphicsSettings>,
+    materials: Option<ResMut<Assets<M>>>,
+) {
+    let Some(mut materials) = materials else { return };
+    if !graphics.is_changed() && !materials.is_changed() { return; }
+    let original = cfg!(feature = "vertex-data-textures") && graphics.textures == Textures::Original;
+    // Do not use iter_mut: that would dirty every material every frame and
+    // repeatedly rebuild its GPU bindings. Also handles newly loaded levels.
+    let changed: Vec<_> = materials.iter()
+        .filter_map(|(id, material)| (material.original_textures() != original).then_some(id)).collect();
+    for id in changed { materials.get_mut(id).unwrap().set_original_textures(original); }
+}
+
 impl GfxOption for Textures {
     const ALL: &'static [Self] = &[Textures::Original, Textures::Smooth, Textures::Sharp];
     const KEY: &'static str = "textures";
@@ -269,7 +307,11 @@ impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
         let s = GraphicsSettings::startup();
         if s != GraphicsSettings::default() { println!("graphics: {s:?} ({:?})", s.preset()); }
-        app.insert_resource(s).add_systems(PreUpdate, (apply_detail, apply_samples));
+        app.insert_resource(s).add_systems(PreUpdate, (apply_detail, apply_samples))
+            .add_systems(PostUpdate, (
+                sync_texture_mode::<crate::tfrag_render::TfragMaterial>,
+                sync_texture_mode::<crate::tie_render::TieMaterial>,
+            ).before(bevy::asset::AssetEventSystems));
     }
 }
 
@@ -292,6 +334,36 @@ fn apply_detail(g: Res<GraphicsSettings>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Asset, TypePath)]
+    struct TextureProbe(bool);
+    impl WorldTextureMaterial for TextureProbe {
+        fn original_textures(&self) -> bool { self.0 }
+        fn set_original_textures(&mut self, value: bool) { self.0 = value; }
+    }
+
+    #[test]
+    fn texture_specialization_tracks_menu_changes_and_new_materials() {
+        let mut app = App::new();
+        app.insert_resource(GraphicsSettings::default())
+            .init_resource::<Assets<TextureProbe>>()
+            .add_systems(Update, sync_texture_mode::<TextureProbe>);
+        let first = app.world_mut().resource_mut::<Assets<TextureProbe>>().add(TextureProbe(false));
+        for mode in [Textures::Original, Textures::Smooth, Textures::Sharp, Textures::Original] {
+            app.world_mut().resource_mut::<GraphicsSettings>().textures = mode;
+            app.update();
+            let expected = cfg!(feature = "vertex-data-textures") && mode == Textures::Original;
+            assert_eq!(app.world().resource::<Assets<TextureProbe>>().get(&first).unwrap().0, expected);
+        }
+        // A level loads new materials even when the user's texture setting stays unchanged.
+        let second = app.world_mut().resource_mut::<Assets<TextureProbe>>().add(TextureProbe(false));
+        app.update();
+        assert_eq!(app.world().resource::<Assets<TextureProbe>>().get(&second).unwrap().0,
+                   cfg!(feature = "vertex-data-textures"));
+        app.update();
+        assert_eq!(app.world().resource::<Assets<TextureProbe>>().get(&first).unwrap().0,
+                   cfg!(feature = "vertex-data-textures"));
+    }
 
     #[test]
     fn presets_round_trip() {

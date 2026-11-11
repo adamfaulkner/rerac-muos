@@ -9,8 +9,10 @@ The face buttons follow PlayStation positions: handheld X is Triangle, A is
 Circle, B is Cross, and Y is Square.
 
 The memory card and settings are in `/mnt/sdcard/rerac/port/`. The first launch
-uses a lower internal resolution for performance; the in-game Port Options menu
-can change it. To adjust the display lift, create `brightness.txt` in that
+uses native 640×480 with Reduced detail, Original textures and anti-aliasing off.
+The in-game Port Options menu can change these settings. The native profile
+avoids redundant frame copies and separates fully opaque terrain; textures
+retain their original appearance. To adjust the display lift, create `brightness.txt` in that
 directory containing `0` (no display-curve adjustment), `1` (brighter, the
 default) or `2` (more brightening); restart the game after changing it. While
 the game runs, its launcher also temporarily raises a low screen backlight;

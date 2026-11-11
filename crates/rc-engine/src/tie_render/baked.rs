@@ -330,7 +330,7 @@ pub(super) fn spawn(
     let material_handles: Vec<_> = passes.into_iter().take(if split_alpha { 2 } else { 1 }).map(|pass| materials.add(TieMaterial {
         texture: atlas.image.clone(), fog: crate::game_camera::fog_buffer(),
         params: TieParams { misc: Vec4::new(crate::game_camera::NEAR, 7.0, 0.0, 0.0) },
-        instances: instances.clone(), lods: lods.clone(), fixed_lod_bank: state.fixed_lod_bank.clone(), pass,
+        instances: instances.clone(), lods: lods.clone(), fixed_lod_bank: state.fixed_lod_bank.clone(), pass, original_textures: false,
     })).collect();
     st.meshes = 0; st.vertices = 0; st.entities = 0;
     // Six neighboring cell pairs are co-visible throughout the Kerwan sample.

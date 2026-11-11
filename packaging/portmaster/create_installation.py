@@ -32,9 +32,9 @@ def main():
     # LODs, scripts, diagnostics or captures across planet transitions.
     request['game']['level'] = 0
     request['game']['performance'] = {
-        'seconds': 10, 'height': 192, 'aa': 'off', 'shadows': False,
+        'seconds': 10, 'height': 480, 'aa': 'off', 'shadows': False,
         'threads': 1, 'audio': True, 'audio_async': True,
-        'direct_present': True, 'minimal_detail': True, 'omit_shrubs': True,
+        'direct_present': True, 'minimal_detail': False, 'omit_shrubs': True,
         'disable_moby_metal': True, 'fast_effects': True, 'simple_sea': True,
         'disable_gizmos': True, 'trim_postprocess': True,
         'skip_hidden_hero_palette': True, 'sky_batch': True,

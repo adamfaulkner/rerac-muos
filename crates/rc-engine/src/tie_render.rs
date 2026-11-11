@@ -37,6 +37,7 @@
 
 #[cfg(not(feature = "vertex-data-textures"))]
 use bevy::render::render_resource::AsBindGroup;
+use crate::graphics::WorldMaterialKey;
 use crate::gs_state::{self, AlphaRange, GsPass};
 use crate::level_load::LoadedLevel;
 use crate::pre_shadow::WorldDrawOrder;
@@ -143,7 +144,7 @@ pub struct TieParams {
 /// Tie material: texture × slot colour (GS MODULATE), per-instance fog, per-instance data in storage.
 #[derive(Asset, TypePath, Debug, Clone)]
 #[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
-#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(GsPass))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(WorldMaterialKey))]
 pub struct TieMaterial {
     #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
     #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
@@ -164,10 +165,11 @@ pub struct TieMaterial {
     pub fixed_lod_bank: Handle<ShaderBuffer>,
     /// This draw's GS state (crate::gs_state).
     pub pass: GsPass,
+    pub original_textures: bool,
 }
 
 #[cfg(feature = "vertex-data-textures")]
-crate::vertex_data_material!(TieMaterial, TieMaterialTextureBindings, GsPass, |material: &TieMaterial| GsPass::from(material),
+crate::vertex_data_material!(TieMaterial, TieMaterialTextureBindings, WorldMaterialKey, |material: &TieMaterial| WorldMaterialKey::from(material),
     {
         #[texture(0, dimension = "2d_array")] #[sampler(1)] texture: Handle<Image>,
         #[uniform(3)] params: TieParams,
@@ -182,8 +184,17 @@ crate::vertex_data_material!(TieMaterial, TieMaterialTextureBindings, GsPass, |m
     }
 );
 
+impl From<&TieMaterial> for WorldMaterialKey {
+    fn from(m: &TieMaterial) -> Self { Self { pass: m.pass, original_textures: m.original_textures } }
+}
+
 impl From<&TieMaterial> for GsPass {
     fn from(m: &TieMaterial) -> Self { m.pass }
+}
+
+impl crate::graphics::WorldTextureMaterial for TieMaterial {
+    fn original_textures(&self) -> bool { self.original_textures }
+    fn set_original_textures(&mut self, value: bool) { self.original_textures = value; }
 }
 
 impl Material for TieMaterial {
@@ -612,6 +623,7 @@ fn spawn_ties_on(
                             #[cfg(feature = "vertex-data-textures")]
                             fixed_lod_bank: lod_state.fixed_lod_bank.clone(),
                             pass,
+                            original_textures: false,
                         })
                     })
                     .clone();
