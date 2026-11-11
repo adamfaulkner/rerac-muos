@@ -144,3 +144,15 @@ all payloads fit in one slab by bytes, checks three complete patterned readbacks
 over free/reallocation, then frees every allocation. Full-scene captures and
 allocation profiles remain required to establish visual parity and actual
 memory savings. This is not a Mali or complete handheld feasibility claim.
+
+The opt-in `ViewTargetImageAliases` resource permits nominated image targets
+to share main texture A with their output. Eligibility requires matching
+dimensions, formats and usages, MSAA off, and a shared camera group whose
+outputs skip or replace without clearing. Identity output draws are skipped;
+postprocessing through B retains its ordinary output copy. Screenshot output
+overrides do not change A. Changes between aliased and cached backing preserve
+the previously selected texture through a transition-only copy before rendering.
+ReRAC nominates only its native 640×480 GameFrame when
+`RC_NATIVE_FRAME_ALIAS=1`; this experiment is off by default. The focused
+`direct_present::tests::native_frame_alias_preserves_load_flip_and_capture`
+test covers retained pixels, A/fallback transitions, postprocess B and capture.

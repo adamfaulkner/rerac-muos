@@ -1,5 +1,110 @@
 # Current Linux/Codex handoff
 
+**Four native-resolution planets measured, 2026-11-11:** Selected experimental
+combination is Reduced detail + frame alias + opaque terrain split + exact
+Original texture-mode shader specialization, with original skies and audio on.
+Same-candidate controls→optimized FPS: Novalis 22.160→27.203, Veldin
+21.534→27.412 (intro+gameplay), Gaspar 21.462→26.412, Pokitaru 24.709→29.693.
+Actual game rates stayed about 59.6–60.0 Hz in optimized runs. Captures intact,
+clean exits, no shader/GLES errors. LOD0 on 00/01, LOD1 on 09/11 in both arms.
+This meets the user's four-planet experiment scope, not the >30 FPS target.
+Ports remains unchanged. The bounded trace then confirmed blocking framebuffer
+pans on the Mali backend thread that also issues job-submit-compatible ioctls.
+Heavy ptrace overhead prevents an FPS claim; pending backend events suggest
+serialization, not proof of GPU starvation. Follow-up alpha/clamp shader probes
+measured 27.362/27.427 FPS with worse p95 than the 27.203 baseline: do not select
+either. Next substantial investigation is buffer-ownership-aware asynchronous
+presentation, not another trivial shader arithmetic tweak. It is unimplemented.
+All batch wrappers have been collected and removed from SD2; ledger state is
+`cleaned` and no device workload is active. No build, deployment or dataset
+verification was needed for this resumed batch. Volume remains deferred.
+See the experiment record and `work/handheld/native-pipeline-experiments/loop-state.json`.
+
+**Volume issue deferred; graphics testing resumed, 2026-11-11 18:30 UTC:**
+User explicitly asks to leave the volume issue alone and resume prior tests.
+Audio-enabled benchmarks are authorized again; do not continue volume diagnosis
+as part of this task. Texture/sky wrappers are cleaned. Next is original-texture
+specialization + alias + opaque, followed by the required four-planet comparison.
+The reported full-volume playback and unresponsive buttons remain unresolved.
+Stock firmware deliberately
+sets the hardware mixer to maximum and controls output through PipeWire's
+default sink; our launcher sets `PIPEWIRE_RUNTIME_DIR=/run`, with no explicit
+full-volume override. The actual failure is not yet established.
+Read-only receipts `work/handheld/native-pipeline-experiments/volume-*-readonly-*`
+show internal speaker sink 33 (`audiocodec`, hw:0) is default at 0.00, matching
+saved volume 0. Sink 25 at 1.00 is HDMI, not a duplicate speaker output.
+The observed stream is **muxfrontend**, correctly linked to internal sink 33;
+there was no active game, so this does not establish the game's actual route.
+Hotkey services run with correct runtime paths. Do not infer failed key dispatch
+from missing shell call sites alone. A future volume diagnostic should inspect a game
+stream with software output muted, without exposing the user to loud playback.
+Latest results: texture specialization+alias 24.809 FPS / 59.975 actual Hz;
+Novalis sky omission+alias 24.360 / 59.984, visibly removes clouds. Triple
+combination and the required four-planet comparison subsequently completed as
+recorded above. Volume diagnosis remains deferred at the user's request.
+
+**Resumed after power loss, 2026-11-11 17:30 UTC:** User explicitly authorized
+continuing experiments. Luna is recovering the interrupted opaque-terrain run
+before starting another test; reuse the deployed candidate and shared runtime.
+No rebuild, redeployment or dataset verification is needed for this recovery.
+Recovery succeeded: the opaque run completed before the outage, with clean,
+unforced controller exit and all six artifacts now on the host. It measured
+25.761 FPS (38.819 ms mean, 54.288 ms p95); the image looks intact. Actual
+Game::counter rate was 60.019 Hz. SD2 is writable and no game is active,
+but muOS is in Connectivity (`act_go=connect`), so cleanup and new tests await
+the user's return to the launcher. User has been asked asynchronously. Next:
+clean the recovered wrapper, measure alias+opaque together, then the prepared
+texture and sky overlays independently. Reuse the same candidate throughout.
+Native Novalis Reduced/audio-on same-candidate control measured 22.160 FPS;
+`RC_NATIVE_FRAME_ALIAS=1` measured 23.266 FPS / 60.032 actual game Hz and logged
+720 identity copies skipped. Both completed cleanly with intact captures and
+their disposable wrappers were removed. Opaque-terrain split completed before
+the interruption, as recovered above. Its exact remaining device path
+is `/mnt/sdcard/rerac/lab/runs/native-pipeline-20261111-level01-reduced-lod0-opaque`.
+Use `work/handheld/native-pipeline-experiments/loop-state.json` for receipts.
+One new experimental release `70f7805ec8d4e4435321b6c9833387e3acf04efb7a82d5c7630fedb0d0824606`
+was delta-deployed (13,898,744 transport bytes; 84,706,088 reconstructed bytes).
+Ports selection/settings/saves remain unchanged; obsolete OOM release `200a943...`
+was pruned first. Original-texture specialization and Novalis textured-sky
+omission overlays are prepared but untested. The online asynchronous fbdev-flip
+idea was researched, not implemented or experimentally confirmed on this SDL
+MALI path; frame-copy removal is a separate demonstrated improvement.
+
+**Native-resolution experiments, 2026-11-11 UTC:** User authorized experiments,
+prioritizing geometry reductions at native pixels (point 1 of the research),
+then the remaining opportunities. Track results and pending work in
+[the experiment record](../plan/native-resolution-experiments-2026-11-11.md).
+Two presentation-attribution runs completed using the installed game/runtime.
+Novalis Maximum measured 20.794 FPS / 58.750 actual game Hz; Reduced improved
+to 22.164 / 59.593. Terrain LOD1 added only 0.116 FPS, so retain LOD0. World
+and sky color-polynomial overlays regressed to 19.709 and 22.062 FPS; retain
+original shaders. All temporary SD2 wrappers were removed after host collection.
+Root prepared default-off `RC_NATIVE_FRAME_ALIAS` and `RC_TFRAG_OPAQUE_SPLIT`
+for the ARM candidate now described above. Compilation, focused GLES
+retained-pixel/capture and exact-opacity CPU tests pass. The later alias
+measurement and deployment above supersede the initial pre-deployment status.
+Preserve installed Ports game/settings/saves. Root owns code, Luna
+operates tests, Astra supplies ideas. Workflow review at 06:37 UTC requires
+boundary tickets and queued-as-active state tracking. A second workflow review
+occurred at 07:06 UTC; the next is due after 30 active minutes of resumed work,
+excluding the power-loss pause.
+
+**Native-resolution comparison, 2026-11-11 UTC:** At the user's request,
+four matched 30-second physical-device camera-pan pairs used the installed
+`00071b...` game and `5badaa...` runtime, audio on, AA off, and the user's
+saved Maximum detail. 192p rendered 256×192 and native 480p rendered 640×480.
+The script and controls matched within each pair; direct boots skipped arrival
+scenes and used isolated settings and no save card. Results (192p→480p):
+Veldin 39.81→21.15 FPS, actual game 59.54→57.09 Hz; Novalis 28.53→20.80,
+60.00→58.66 Hz; Pokitaru 30.86→21.89, 59.59→59.15 Hz; Gaspar 28.17→20.30,
+58.18→57.48 Hz. Gaspar included ~1-second hitches at both resolutions.
+These are sampled camera routes, not complete-planet or full-game coverage.
+Eight run folders and their performance JSON, screenshots, client logs and
+controller results are under `work/handheld/native-resolution-comparison/`.
+The shared port runtime was reused in place without a large copy; after host
+collection the exact eight temporary SD2 wrapper directories were removed
+under the idle play lock. No game data or user save was rechecked or changed.
+
 **muOS exit shortcut, 2026-11-10 UTC:** The user confirmed the installed
 Start+Select two-second hold works, and requested the standard M+Start shortcut.
 `input_map.rs` now recognizes Bevy Mode+Start immediately, waits for an ongoing

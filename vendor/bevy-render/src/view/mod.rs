@@ -712,6 +712,12 @@ pub struct ViewTarget {
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct ViewTargetAttachments(HashMap<NormalizedRenderTarget, OutputColorAttachment>);
 
+/// Explicitly nominated image targets that may double as their main color texture.
+/// Callers must refresh this map before `prepare_view_targets`. Only full-size,
+/// single-sample, replace-only camera groups with matching formats are eligible.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct ViewTargetImageAliases(HashMap<NormalizedRenderTarget, CachedTexture>);
+
 pub struct PostProcessWrite<'a> {
     pub source: &'a TextureView,
     pub source_texture: &'a Texture,
@@ -924,6 +930,21 @@ impl ViewTarget {
         &self,
         clear_color: Option<LinearRgba>,
     ) -> Option<RenderPassColorAttachment<'_>> {
+        // An explicitly aliased replace-only image already contains this view.
+        // Keep output-write bookkeeping, but never sample and render into the
+        // same texture. A postprocess that flips to B still takes the usual copy.
+        if clear_color.is_none()
+            && let Some(output) = &self.out_texture
+            && self.main_texture_view().id() == output.view.id()
+        {
+            output.mark_written();
+            static SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let skipped = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if skipped == 1 || skipped.is_multiple_of(120) {
+                bevy_log::info!("image main-target alias: {skipped} identity output copies skipped");
+            }
+            return None;
+        }
         self.out_texture
             .as_ref()
             .map(|t| t.get_attachment(clear_color))
@@ -1196,10 +1217,13 @@ type MainTextureKey = (
     Msaa,
 );
 
+type PreviousImageTarget = (CachedTexture, CachedTexture, Arc<AtomicUsize>);
+
 pub fn prepare_view_targets(
     mut commands: Commands,
     clear_color_global: Res<ClearColor>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
     mut texture_cache: ResMut<TextureCache>,
     cameras: Query<(
         Entity,
@@ -1209,7 +1233,9 @@ pub fn prepare_view_targets(
         &Msaa,
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
+    image_aliases: Option<Res<ViewTargetImageAliases>>,
     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
+    mut previous_image_targets: Local<HashMap<MainTextureKey, PreviousImageTarget>>,
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
@@ -1257,6 +1283,9 @@ pub fn prepare_view_targets(
             *msaa,
         );
         let (a, b, sampled, main_texture) = textures.entry(key.clone()).or_insert_with(|| {
+            let nominated = camera.target.as_ref()
+                .is_some_and(|target| image_aliases.as_ref().is_some_and(|aliases| aliases.contains_key(target)))
+                || previous_image_targets.contains_key(&key);
             let descriptor = TextureDescriptor {
                 label: None,
                 size: target_size.to_extents(),
@@ -1264,20 +1293,60 @@ pub fn prepare_view_targets(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: main_texture_format,
-                usage: texture_usage.0,
+                usage: texture_usage.0 | if nominated {
+                    TextureUsages::COPY_SRC | TextureUsages::COPY_DST
+                } else { TextureUsages::empty() },
                 view_formats: match main_texture_format {
                     TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
                     TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
                     _ => &[],
                 },
             };
-            let a = texture_cache.get(
+            let alias = camera.target.as_ref().and_then(|target| {
+                if !matches!(target, NormalizedRenderTarget::Image(_)) || msaa.samples() != 1 {
+                    return None;
+                }
+                let candidate = image_aliases.as_ref()?.get(target)?;
+                if candidate.texture.size() != descriptor.size
+                    || candidate.texture.format() != main_texture_format
+                    || candidate.texture.sample_count() != 1
+                    || !candidate.texture.usage().contains(descriptor.usage)
+                {
+                    return None;
+                }
+                // A camera with automatic/alpha output would composite against
+                // its own destination. Fall back for the entire shared target.
+                let replace_only = cameras.iter().all(|(_, other, other_view, other_usage, other_msaa)| {
+                    if other.target.as_ref() != Some(target) { return true; }
+                    other.viewport.is_none()
+                        && other.compositing_space.is_none()
+                        && other.physical_target_size == Some(target_size)
+                        && other_view.target_format == main_texture_format
+                        && other_usage.0 == texture_usage.0
+                        && other_msaa.samples() == 1
+                        && match other.output_mode {
+                            bevy_camera::CameraOutputMode::Skip => true,
+                            bevy_camera::CameraOutputMode::Write {
+                                blend_state: Some(blend), clear_color: ClearColorConfig::None,
+                            } => blend == wgpu::BlendState::REPLACE,
+                            _ => false,
+                        }
+                });
+                if replace_only {
+                    static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                    if !REPORTED.swap(true, Ordering::Relaxed) {
+                        bevy_log::info!("image main-target alias active: matching replace-only camera group; identity output copies skipped");
+                    }
+                    Some(candidate.clone())
+                } else { None }
+            });
+            let a = alias.unwrap_or_else(|| texture_cache.get(
                 &render_device,
                 TextureDescriptor {
                     label: Some("main_texture_a"),
                     ..descriptor
                 },
-            );
+            ));
             let b = texture_cache.get(
                 &render_device,
                 TextureDescriptor {
@@ -1305,7 +1374,7 @@ pub fn prepare_view_targets(
             };
             // re-use the same atomics frame to frame for views with the same main texture
             // to ensure post process writes persist through msaa writeback
-            let main_texture = match main_texture_atomics.entry(key) {
+            let main_texture = match main_texture_atomics.entry(key.clone()) {
                 Entry::Occupied(e) => e
                     .get()
                     .upgrade()
@@ -1316,6 +1385,27 @@ pub fn prepare_view_targets(
                     arc
                 }
             };
+            if nominated && msaa.samples() == 1 {
+                if let Some((old_a, old_b, old_current)) = previous_image_targets.get(&key) {
+                    // Read the completed frame's atomic now: postprocessing may
+                    // have flipped it after the preceding PrepareViews call.
+                    let source = if old_current.load(Ordering::SeqCst) == 0 { old_a } else { old_b };
+                    let destination = if main_texture.load(Ordering::SeqCst) == 0 { &a } else { &b };
+                    if source.texture.id() != destination.texture.id()
+                        && source.texture.size() == destination.texture.size()
+                        && source.texture.format() == destination.texture.format()
+                        && source.texture.usage().contains(TextureUsages::COPY_SRC)
+                    {
+                        let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("image alias transition preservation"),
+                        });
+                        encoder.copy_texture_to_texture(source.texture.as_image_copy(),
+                            destination.texture.as_image_copy(), descriptor.size);
+                        render_queue.submit([encoder.finish()]);
+                    }
+                }
+                previous_image_targets.insert(key, (a.clone(), b.clone(), main_texture.clone()));
+            }
             (a, b, sampled, main_texture)
         });
 
@@ -1333,4 +1423,5 @@ pub fn prepare_view_targets(
             compositing_space: camera.compositing_space,
         });
     }
+    previous_image_targets.retain(|key, _| textures.contains_key(key));
 }

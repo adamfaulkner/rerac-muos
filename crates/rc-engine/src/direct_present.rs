@@ -20,6 +20,9 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{RenderApp, RenderStartup};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) fn enabled() -> bool { std::env::var("RC_DIRECT_PRESENT").as_deref() == Ok("1") }
 
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
@@ -33,7 +36,29 @@ impl Plugin for DirectPresentPlugin {
         render.add_systems(RenderStartup, init)
             .add_schedule(Schedule::new(DirectPresent))
             .add_systems(DirectPresent, draw);
+        if std::env::var("RC_NATIVE_FRAME_ALIAS").as_deref() == Ok("1") {
+            use bevy::render::view::{prepare_view_attachments, prepare_view_targets, ViewTargetImageAliases};
+            render.init_resource::<ViewTargetImageAliases>()
+                .add_systems(bevy::render::Render, nominate_native_frame
+                    .in_set(bevy::render::RenderSystems::PrepareViews)
+                    .after(prepare_view_attachments).before(prepare_view_targets));
+            println!("native frame alias: requested for 640x480 GameFrame; incompatible camera groups retain output copies");
+        }
     }
+}
+
+fn nominate_native_frame(
+    frame: Res<crate::display::GameFrame>,
+    images: Res<RenderAssets<GpuImage>>,
+    mut aliases: ResMut<bevy::render::view::ViewTargetImageAliases>,
+) {
+    aliases.clear();
+    if frame.size != UVec2::new(640, 480) { return; }
+    let Some(image) = images.get(&frame.image) else { return; };
+    aliases.insert(bevy::camera::NormalizedRenderTarget::Image(frame.image.clone().into()),
+        bevy::render::texture::CachedTexture {
+            texture: image.texture.clone(), default_view: image.texture_view.clone(),
+        });
 }
 
 #[derive(Resource)]

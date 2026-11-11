@@ -22,6 +22,10 @@
 #[cfg(not(feature = "vertex-data-textures"))]
 use bevy::render::render_resource::AsBindGroup;
 use crate::gs_state::{self, AlphaRange, GsPass};
+
+fn exact_opaque_atlas_batch(texture: AlphaRange, vertex: Option<AlphaRange>) -> bool {
+    texture == AlphaRange::OPAQUE && vertex.unwrap_or(AlphaRange::OPAQUE) == AlphaRange::OPAQUE
+}
 use crate::level_load::LoadedLevel;
 use crate::tfrag_lod::{TfragLodState, TfragLodUniform};
 use bevy::asset::RenderAssetUsages;
@@ -81,6 +85,19 @@ fn pack_baked_tfrag(metadata: u32, reference: u32) -> Option<u32> {
 
 #[cfg(all(test, feature = "vertex-data-textures"))]
 mod terrain_policy_tests {
+    #[test]
+    fn opaque_atlas_requires_exact_texture_and_vertex_alpha() {
+        use super::{exact_opaque_atlas_batch, AlphaRange, GsPass, gs_state};
+        assert!(exact_opaque_atlas_batch(AlphaRange::OPAQUE, Some(AlphaRange::OPAQUE)));
+        assert!(exact_opaque_atlas_batch(AlphaRange::OPAQUE, None));
+        for alpha in [AlphaRange { min: 0, max: 128 }, AlphaRange { min: 96, max: 127 },
+            AlphaRange { min: 127, max: 128 }, AlphaRange { min: 128, max: 129 }] {
+            assert!(!exact_opaque_atlas_batch(alpha, Some(AlphaRange::OPAQUE)));
+            assert!(!exact_opaque_atlas_batch(AlphaRange::OPAQUE, Some(alpha)));
+        }
+        assert_eq!(gs_state::draws(gs_state::AREF_WORLD, AlphaRange::OPAQUE, AlphaRange::OPAQUE), vec![GsPass::Opaque]);
+    }
+
     use super::{fixed_terrain_lod1, fixed_terrain_lod1_with_policy, fixed_terrain_u16_list, compact_fixed_terrain_u16, split_fixed_terrain_u16, pack_baked_tfrag, Batch};
 
     #[test]
@@ -629,9 +646,18 @@ pub fn spawn_tfrags_on(
         let alpha = atlas.entries[&(texture as usize)].alpha;
         [alpha.min, alpha.max]
     })));
+    let split_opaque_atlas = cfg!(feature = "vertex-data-textures") && atlas.is_some()
+        && std::env::var("RC_TFRAG_BAKED").as_deref() != Ok("0")
+        && std::env::var("RC_TFRAG_OPAQUE_SPLIT").as_deref() == Ok("1");
     let batches = if let Some(_atlas) = &atlas {
-        let mut all = Batch::default();
+        let mut merged: BTreeMap<_, Batch> = BTreeMap::new();
+        let mut source_counts = [0usize; 2];
         for ((_texture, _skey), b) in batches {
+            let opaque = split_opaque_atlas && exact_opaque_atlas_batch(
+                _atlas.entries[&(_texture as usize)].alpha, b.vertex_alpha);
+            source_counts[usize::from(opaque)] += 1;
+            let all = merged.entry((if opaque { -2 } else { -1 },
+                SamplerKey { clamp_s: false, clamp_t: false })).or_default();
             let base = all.positions.len() as u32;
             #[cfg(feature = "vertex-data-textures")]
             all.meta.extend(std::iter::repeat_n(_atlas.entries[&(_texture as usize)].bits
@@ -642,7 +668,18 @@ pub fn spawn_tfrags_on(
             all.indices.extend(b.indices.into_iter().map(|index| index + base));
             if let Some(alpha) = b.vertex_alpha { all.vertex_alpha = Some(all.vertex_alpha.map_or(alpha, |range| range.union(alpha))); }
         }
-        BTreeMap::from([((-1, SamplerKey { clamp_s: false, clamp_t: false }), all)])
+        if split_opaque_atlas {
+            info!("experimental terrain opacity buckets: {} opaque / {} mixed source batches", source_counts[1], source_counts[0]);
+            for ((kind, _), b) in &merged {
+                let mut triangles = [0usize; 3];
+                for tri in b.indices.as_chunks::<3>().0 {
+                    triangles[((b.refs[tri[0] as usize][1] >> 16) & 3) as usize] += 1;
+                }
+                info!("terrain opacity bucket {}: {} vertices, LOD triangles {triangles:?}",
+                    if *kind == -2 { "opaque" } else { "mixed" }, b.positions.len());
+            }
+        }
+        merged
     } else { batches };
     let mesh_build = t0.elapsed();
 
@@ -736,7 +773,7 @@ pub fn spawn_tfrags_on(
         for (chunk, (b, narrow_indices)) in chunks.into_iter().enumerate() {
         n_meshes += 1;
         let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
-            (atlas.image.clone(), atlas_alpha.unwrap(), 7)
+            (atlas.image.clone(), if tex_index == -2 { AlphaRange::OPAQUE } else { atlas_alpha.unwrap() }, 7)
         } else { image_cache
             .entry((tex_index, skey))
             .or_insert_with(|| match usize::try_from(tex_index).ok().and_then(|i| level.tfrag_lod.mips.get(i)).and_then(|m| m.as_ref()) {
@@ -779,6 +816,11 @@ pub fn spawn_tfrags_on(
             .into_iter()
             .filter(|pass| split_world_alpha || !matches!(pass, GsPass::ColorOnlyLowAlpha { .. }))
             .collect();
+        #[cfg(feature = "vertex-data-textures")]
+        if split_opaque_atlas {
+            info!("terrain opacity bucket {tex_index} chunk {chunk}: draws {passes:?}, {} indices",
+                if narrow_indices.is_some() { "U16" } else { "U32" });
+        }
         if passes != [GsPass::Opaque] {
             n_blend += 1;
             info!("tfrag tex {tex_index} {skey:?}: texel alpha {texel_alpha:?}, vertex alpha {vertex_alpha:?}: draws {passes:?}");

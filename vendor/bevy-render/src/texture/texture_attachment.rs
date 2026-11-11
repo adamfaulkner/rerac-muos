@@ -176,4 +176,9 @@ impl OutputColorAttachment {
     pub fn needs_present(&self) -> bool {
         !self.is_first_call.load(Ordering::SeqCst)
     }
+
+    /// Record rendering through an aliased main attachment without another copy.
+    pub(crate) fn mark_written(&self) {
+        self.is_first_call.store(false, Ordering::SeqCst);
+    }
 }
