@@ -4,6 +4,12 @@ Last verified: 2026-10-20. Follow [AGENTS.md](../../AGENTS.md) and the
 [current handoff](codex-handoff.md). The [port plan](../plan/rg40xxh-muos.md)
 owns milestone/task status; this document owns the working hardware procedures.
 
+**Current priority, 2026-11-09:** Prepare an interactive, user-playable Ports
+entry with the game's normal front end, audio and persistent SD2 saves; address
+the reported dark display. Earlier notes instructing agents to defer packaging
+and audio are historical. The latest performance scope and remaining playtest
+work are in the [concise handoff](../plan/handheld-performance-handoff.md).
+
 ## What works now
 
 **Current result, 2026-10-20:** strict45/90-second physical Veldin runs pass the

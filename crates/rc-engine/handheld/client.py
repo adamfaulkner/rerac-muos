@@ -17,7 +17,9 @@ MUOS_PROFILE = 'rg40xx-h/muos-2601.0'
 # Provenance and the independent Linux-code checks live in handheld.md/tests.
 MUOS_GILRS_MAPPING = (
     '19000000010000000100000000010000,muOS-Keys,'
-    'a:b0,b:b1,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,'
+    # Match PlayStation face-button positions on the RG40XX H: physical B is
+    # Cross, A is Circle, X is Triangle and Y is Square.
+    'a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,'
     'lefttrigger:b10,righttrigger:b11,guide:b8,start:b7,back:b6,'
     'dpup:h0.1,dpleft:h0.8,dpright:h0.2,dpdown:h0.4,'
     'leftx:a0,lefty:a1,leftstick:b9,rightx:a2,righty:a3,rightstick:b12,platform:Linux,'
@@ -426,6 +428,25 @@ def game_environment(game, root):
             env['RC_PARALLEL_POSES'] = '0'
         if performance.get('whole_system_timings') is True:
             env.update(RC_WHOLE_SYSTEM_TIMINGS='1', RC_CPU_DIAGNOSTICS='1')
+    return env
+
+
+def play_environment(game, root, brightness):
+    """Interactive session: normal boot and persistent SD2 card/settings."""
+    if brightness not in ('0', '1', '2'):
+        raise ValueError('Brightness must be 0, 1 or 2')
+    env = game_environment(game, root)
+    # Benchmarks have a scripted scene, a timer and an automatic screenshot.
+    # None of those may constrain a real play session.
+    for name in ('RC_LEVEL', 'RC_FRONTEND', 'RC_SCENE', 'RC_PLAY_SCRIPT',
+                 'RC_PERF_SECONDS', 'RC_PERF_REPORT', 'RC_SCREENSHOT',
+                 'RC_SCREENSHOT_FRAME', 'RC_CAPTURE_WINDOW', 'RC_RESOLUTION',
+                 'RC_ASPECT', 'RC_GFX_ANTI_ALIASING', 'WGPU_GLES_TIMINGS'):
+        env.pop(name, None)
+    env.update(RC_SETTINGS_FILE='/mnt/sdcard/rerac/port/settings.toml',
+               RC_SAVE_DIR='/mnt/sdcard/rerac/port/memcard',
+               RC_AUDIO='1', RC_HANDHELD_EXIT_CHORD='1',
+               RC_DIRECT_PRESENT='1', RC_HANDHELD_BRIGHTNESS=brightness)
     return env
 
 

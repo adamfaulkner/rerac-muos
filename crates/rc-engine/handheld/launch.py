@@ -56,10 +56,13 @@ def validate(request):
     reuse = request.get('reuse_recorded_inputs', False)
     if type(reuse) is not bool or reuse and request.get('game') is None:
         raise ValueError('Recorded input reuse requires a game request')
+    interactive = request.get('interactive', False)
+    if type(interactive) is not bool:
+        raise ValueError('Invalid interactive mode')
     maximum_deadline = 300 if request.get('game') is not None else 120
     if isinstance(request.get('game'), dict) and 'performance' in request['game']:
         maximum_deadline += client.validate_performance(request['game']['performance'])['seconds']
-    if type(request.get('deadline')) is not int or not 1 <= request['deadline'] <= maximum_deadline:
+    if not interactive and (type(request.get('deadline')) is not int or not 1 <= request['deadline'] <= maximum_deadline):
         raise ValueError('Presentation deadline must be bounded')
     if request.get('shell', 'kiosk') not in ('kiosk', 'desktop'):
         raise ValueError('Unsupported pinned Weston shell')
@@ -71,8 +74,13 @@ def validate(request):
     root = Path(request['root'])
     if not root.is_absolute() or not root.is_dir() or any(path.is_symlink() for path in [root, *root.parents]):
         raise ValueError('Presentation root must be an existing owned absolute directory')
+    if interactive and (root.parent != Path('/mnt/sdcard/rerac/port/sessions')
+                        or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9]+', root.name)
+                        or request.get('brightness') not in ('0', '1', '2')
+                        or request.get('game') is None or not reuse):
+        raise ValueError('Interactive sessions require the owned SD2 port and recorded inputs')
     if request.get('game') is not None:
-        if not request['graphics'] or request.get('shell') != 'desktop' or request.get('memory_limit_bytes') is None:
+        if not request['graphics'] or request.get('shell') != 'desktop' or (not interactive and request.get('memory_limit_bytes') is None):
             raise ValueError('Game capture requires graphics, desktop shell and a memory ceiling')
         client.validate_game(request['game'], root, request['arguments'])
     training = request.get('game', {}).get('performance', {}).get('pgo_training') is True if isinstance(request.get('game'), dict) else False
@@ -86,7 +94,7 @@ def validate(request):
     if not isinstance(request.get('allowed_frontends'), list) or not 1 <= len(request['allowed_frontends']) <= 16 or not all(isinstance(value, str) and value for value in request['allowed_frontends']):
         raise ValueError('Explicit frontend allowances are required')
     image = regular(request['image'], request['image_sha256'], verify_content=not reuse)
-    if image.parent != root:
+    if image.parent != root and not (interactive and image == Path('/mnt/sdcard/rerac/port/runtime.squashfs')):
         raise ValueError('Runtime image must be the unique copy directly in the owned run')
     for key in ['executable', 'seatd', 'module']:
         path = regular(request[key], request[key + '_sha256'], verify_content=not (reuse and key == 'executable'))
@@ -212,7 +220,7 @@ def worker(request, device, memory_directory=None):
             cleanup_library = Path(__file__).parent / 'compat/libcrusty-cleanup.so'
             application_env = client.environment(bundle, display, request['egl'], request['sdl'], sdl_settings=request.get('sdl_settings'), cleanup_library=cleanup_library if cleanup_library.is_file() else None, platform_profile=request.get('platform_profile')) if request['graphics'] else {**env, 'DISPLAY': display, **client.platform_environment(request.get('platform_profile'))}
             if dataset is not None:
-                application_env.update(client.game_environment(request['game'], root))
+                application_env.update(client.play_environment(request['game'], root, request['brightness']) if request.get('interactive') else client.game_environment(request['game'], root))
             if request.get('pgo_directory') is not None:
                 application_env['LLVM_PROFILE_FILE'] = '/tmp/rr-pgo/game.profraw'
             arguments = [request['executable'], *request['arguments']]
@@ -255,7 +263,7 @@ def supervise(request, request_path):
     for signum in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]:
         previous[signum] = signal.signal(signum, interrupted)
     try:
-        with (memory.MemoryLease(root, request['memory_limit_bytes']) if request.get('memory_limit_bytes') is not None else nullcontext()) as budget, squashfs.LoopLease(request['image'], request['image_sha256'], root, verify_content=not request.get('reuse_recorded_inputs', False)) as loop:
+        with (memory.MemoryLease(root, request['memory_limit_bytes']) if request.get('memory_limit_bytes') is not None else nullcontext()) as budget, squashfs.LoopLease(request['image'], request['image_sha256'], root, verify_content=not request.get('reuse_recorded_inputs', False), shared_port_runtime=request.get('interactive', False)) as loop:
             with foreground.ForegroundLease(request['module'], request['module_sha256'], request['executable'], root, request['allowed_frontends']):
                 registered = {}
                 for path in foreground.FILES:
@@ -282,7 +290,7 @@ def supervise(request, request_path):
                     child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(budget.directory,) if budget is not None else (), preexec_fn=lambda: parent_death(parent))
                     record(root / 'worker-process.json', {'pid': child.pid, 'argv': argv})
                     try:
-                        status = child.wait(timeout=request['deadline'])
+                        status = child.wait(timeout=None if request.get('interactive') else request['deadline'])
                     finally:
                         # App (2 s), Weston (2 s), seatd (2 s), namespace reaping
                         # and filesystem work must finish before this deadline.

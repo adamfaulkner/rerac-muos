@@ -424,9 +424,9 @@ pub(super) fn spawn(
             mesh.insert_attribute(ATTRIBUTE_TIE_BAKED, VertexAttributeValues::Uint32x4(batch.colors));
         }
         let mesh = meshes.add(mesh);
-        let mut stream = Some(if let Some(indices) = source_u16 {
+        let mut stream = Some((if let Some(indices) = source_u16 {
             crate::world_indices::Source::new_u16(&mesh, indices, batch.groups)
-        } else { crate::world_indices::Source::new(&mesh, batch.indices, batch.groups) });
+        } else { crate::world_indices::Source::new(&mesh, batch.indices, batch.groups) }).with_owner(lods.id()));
         let entities = material_handles.iter().map(|material| {
             let mut entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()),
                 NoFrustumCulling, WorldDrawOrder([WorldDrawOrder::TIE, index as u32, chunk as u32, 0, 0]),

@@ -49,6 +49,41 @@ pub enum InputPhase { Observe, Clear }
 pub fn configure_sampling(app: &mut App) {
     app.configure_sets(PreUpdate, (InputPhase::Observe, InputPhase::Clear).chain().after(bevy::input::InputSystems))
         .add_systems(PreUpdate, trace_system.in_set(InputPhase::Observe));
+    if std::env::var("RC_HANDHELD_EXIT_CHORD").as_deref() == Ok("1") {
+        app.add_systems(Update, handheld_exit_chord);
+    }
+}
+
+#[derive(Default)]
+struct HandheldExit {
+    fallback_hold: f32,
+    requested: bool,
+}
+
+impl HandheldExit {
+    fn update(&mut self, menu_start: bool, start_select: bool, delta: f32, card_idle: bool) -> bool {
+        self.fallback_hold = if start_select { self.fallback_hold + delta } else { 0.0 };
+        // Remember an exit requested during a card operation so a brief M +
+        // Start press completes as soon as the operation has finished.
+        self.requested |= menu_start || self.fallback_hold >= 2.0;
+        self.requested && card_idle
+    }
+}
+
+/// muOS M + Start exits; retain the old Start + Select hold as a fallback.
+/// Neither shortcut interrupts a card operation.
+fn handheld_exit_chord(
+    gamepads: Query<&Gamepad>,
+    time: Res<Time<Real>>,
+    mut state: Local<HandheldExit>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let menu_start = gamepads.iter().any(|pad| pad.pressed(GamepadButton::Mode) && pad.pressed(GamepadButton::Start));
+    let start_select = gamepads.iter().any(|pad| pad.pressed(GamepadButton::Start) && pad.pressed(GamepadButton::Select));
+    let idle = crate::saves::with_card(|card| card.idle()).unwrap_or(false);
+    if state.update(menu_start, start_select, time.delta_secs(), idle) {
+        exit.write(AppExit::Success);
+    }
 }
 
 /// A Bevy stick value in [−1, 1] (y up) → the raw libpad2 byte (y down).
@@ -292,6 +327,22 @@ impl Script {
 mod tests {
     use super::*;
     use rc_game::pad::{axis, PadState};
+
+    #[test]
+    fn handheld_exit_waits_for_card_and_keeps_the_fallback() {
+        let mut exit = HandheldExit::default();
+        assert!(!exit.update(true, false, 0.1, false));
+        assert!(exit.update(false, false, 0.1, true));
+
+        let mut fallback = HandheldExit::default();
+        assert!(!fallback.update(false, true, 1.9, true));
+        assert!(fallback.update(false, true, 0.1, true));
+
+        let mut released = HandheldExit::default();
+        assert!(!released.update(false, true, 1.5, true));
+        assert!(!released.update(false, false, 0.1, true));
+        assert!(!released.update(false, true, 0.6, true));
+    }
 
     #[test]
     fn script_ranges_and_actions() {

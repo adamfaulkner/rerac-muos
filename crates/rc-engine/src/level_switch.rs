@@ -78,8 +78,15 @@ pub fn load_bundle(root: &std::path::Path, index: u32, save: &rc_formats::moby_s
 #[derive(Resource, Default)]
 pub struct LevelChange {
     load: Option<Load>,
+    pending: Option<PendingLoad>,
     /// The swap was asked for: done at the end of the frame once the load is ready.
     swap: bool,
+}
+
+struct PendingLoad {
+    index: u32,
+    save: rc_formats::moby_spawn::SpawnSave,
+    frames: u8,
 }
 
 struct Load {
@@ -91,7 +98,20 @@ struct Load {
 impl LevelChange {
     /// `read_file_entry_with_retry(level)` and the async loader: level `index` loads on a worker thread.
     pub fn start_load(&mut self, index: u32, save: rc_formats::moby_spawn::SpawnSave) {
-        if self.load.as_ref().is_some_and(|l| l.index == index) { return; }
+        if self.load.as_ref().is_some_and(|l| l.index == index)
+            || self.pending.as_ref().is_some_and(|l| l.index == index) { return; }
+        if cfg!(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64")) {
+            // Allow the blanked title's deferred despawns and render assets to
+            // retire before allocating the next level on the worker thread.
+            self.load = None;
+            self.pending = Some(PendingLoad { index, save, frames: 3 });
+            self.swap = false;
+            return;
+        }
+        self.launch(index, save);
+    }
+
+    fn launch(&mut self, index: u32, save: rc_formats::moby_spawn::SpawnSave) {
         let root: PathBuf = crate::level_load::extracted_root();
         let t = std::thread::Builder::new().name(format!("level {index:02} load")).spawn(move || load_bundle(&root, index, &save));
         let (thread, result) = match t {
@@ -137,6 +157,7 @@ impl Plugin for LevelSwitchPlugin {
             .init_resource::<LevelGeneration>()
             .init_resource::<LevelChange>()
             .add_systems(PostStartup, run_level_startup)
+            .add_systems(Last, launch_pending.before(apply_switch))
             .add_systems(Last, apply_switch);
         #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
         {
@@ -144,6 +165,21 @@ impl Plugin for LevelSwitchPlugin {
             crate::heap_reclaim::install(app);
         }
     }
+}
+
+fn launch_pending(mut change: ResMut<LevelChange>) {
+    let Some(pending) = change.pending.as_mut() else { return };
+    if pending.frames > 0 {
+        pending.frames -= 1;
+        return;
+    }
+    let pending = change.pending.take().unwrap();
+    #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+    {
+        rc_data::global().forget_unused(&crate::level_load::extracted_root());
+        crate::heap_reclaim::release_unused_pages("before next level", 0);
+    }
+    change.launch(pending.index, pending.save);
 }
 
 /// The zero-storage GLES path runs on memory-constrained Linux devices. Parsing
@@ -203,6 +239,14 @@ fn apply_switch(world: &mut World) {
     world.insert_resource(fog);
     world.insert_resource(spawn);
     world.insert_resource(crate::Level(level));
+    #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+    {
+        // Replacing Level and running LevelUnload just dropped the outgoing
+        // planet's remaining CPU data. Release its now-unused source lumps and
+        // allocator pages before destination meshes and textures are built.
+        rc_data::global().forget_unused(&crate::level_load::extracted_root());
+        crate::heap_reclaim::release_unused_pages("between levels", world.resource::<LevelGeneration>().0);
+    }
     world.resource_mut::<LevelGeneration>().0 += 1;
     world.run_schedule(LevelStartup);
     world.run_schedule(LevelPostStartup);

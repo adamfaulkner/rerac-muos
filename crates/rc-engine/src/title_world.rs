@@ -191,7 +191,7 @@ impl Plugin for TitleWorldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TitleWorldRt>()
             .add_systems(crate::level_switch::LevelUnload, unload)
-            .add_systems(Update, spawn)
+            .add_systems(Update, (spawn, retire_handheld_scenery).chain())
             .add_systems(FixedUpdate, tick.after(crate::menu_render::MenuFrameSet))
             .add_systems(
                 PostUpdate,
@@ -199,6 +199,86 @@ impl Plugin for TitleWorldPlugin {
             )
             .add_systems(PostUpdate, upload);
     }
+}
+
+/// Once a committed transition has covered the outgoing world, release its
+/// static render assets before the next level is parsed. This also applies to
+/// planet-to-planet travel, where both worlds otherwise overlap in memory.
+/// Flight still needs the old Play, Level, audio, movie and UI resources.
+fn retire_handheld_scenery(
+    mut commands: Commands,
+    mut rt: ResMut<TitleWorldRt>,
+    travel: Res<crate::travel_render::Travel>,
+    mut level: ResMut<crate::Level>,
+    mut retired: Local<bool>,
+    entities: Query<(Entity, Option<&RenderLayers>,
+        Has<MeshMaterial3d<crate::tfrag_render::TfragMaterial>>,
+        Has<MeshMaterial3d<crate::tie_render::TieMaterial>>,
+        Has<MeshMaterial3d<crate::shrub_render::ShrubMaterial>>,
+        Has<MeshMaterial3d<crate::shrub_billboard::BillboardMaterial>>,
+        Has<MeshMaterial3d<crate::sky_render::SkyMaterial>>,
+        Has<MeshMaterial3d<crate::sky_stars::SkyStarMaterial>>,
+        Has<MeshMaterial3d<crate::moby_render::MobyMaterial>>,
+        Has<MeshMaterial3d<crate::moby_render::MobyMetalMaterial>>), Without<Camera>>,
+) {
+    if !travel.blanked() {
+        *retired = false;
+        return;
+    }
+    if !cfg!(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64"))
+        || crate::saves::front_end_active() || *retired {
+        return;
+    }
+    // A swap changes the generation before flight unblanks. Guard the whole
+    // blanked interval so the newly loaded world's scenery survives.
+    *retired = true;
+    let title_layers = RenderLayers::layer(TITLE_LAYER).with(TITLE_SKY_LAYER);
+    let boot_layers = RenderLayers::layer(0).with(crate::sky_render::SKY_LAYER);
+    for (entity, layers, terrain, ties, shrubs, billboards, sky, stars, moby, metal) in &entities {
+        // The outgoing level's static scenery is hidden for the entire transition
+        // and is replaced by the destination. Retire it as well, including
+        // dormant meshes whose material handles are still attached.
+        if layers.is_some_and(|layers| layers.intersects(&title_layers))
+            || (layers.is_none_or(|layers| layers.intersects(&boot_layers))
+                && (terrain || ties || shrubs || billboards || sky || stars || moby || metal)) {
+            commands.entity(entity).despawn();
+        }
+    }
+    // Preserve this flag for `cameras`: its hide branch clears the title's
+    // scripted camera while leaving the blanked transition layers in charge.
+    let shown = rt.shown;
+    *rt = TitleWorldRt { shown, ..Default::default() };
+    crate::saves::set_title_world_shown(false);
+    commands.remove_resource::<crate::tie_lod::TieLodState>();
+    commands.remove_resource::<crate::tfrag_lod::TfragLodState>();
+    commands.remove_resource::<crate::sky_stars::StarSim>();
+    commands.remove_resource::<crate::shrub_render::ShrubSway>();
+    // Flight actors have their own render layer and actor buffers. The hidden
+    // gameplay actor caches keep mesh/material handles alive even after their
+    // entities are despawned; gameplay and flight state themselves remain.
+    commands.remove_resource::<crate::moby_render::MobyOcclusion>();
+    commands.remove_resource::<crate::moby_anim::MobyAnim>();
+    commands.remove_resource::<crate::moby_attach::MobyAttach>();
+    // These are source data for outgoing static scenery, which cannot become
+    // visible again during a committed transition. Keep mobys, their textures,
+    // collision, water effects, audio and the live gameplay state for flight.
+    let lv = &mut level.0;
+    lv.tfrags = Vec::new();
+    lv.tfrag_lod.mips = Vec::new();
+    lv.ties.classes = Vec::new();
+    lv.ties.instances = Vec::new();
+    lv.ties.class_of = Vec::new();
+    lv.ties.colors = Vec::new();
+    lv.ties.mips = Default::default();
+    lv.shrubs.classes = Vec::new();
+    lv.shrubs.instances = Vec::new();
+    lv.shrubs.class_of = Vec::new();
+    lv.shrubs.palettes = Vec::new();
+    lv.shrubs.mips = Default::default();
+    lv.shrubs.billboard_mips = Default::default();
+    lv.sky = None;
+    lv.textures.retain(|texture| texture.table == rc_formats::texture::TextureTable::Moby);
+    println!("title and hidden level scenery and actors: released before handheld level loading");
 }
 
 /// A level change: the title world's entities and states are gone (the data stays loaded for the next front end); the

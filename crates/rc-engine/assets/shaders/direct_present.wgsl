@@ -5,5 +5,12 @@
 
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(frame_texture, frame_sampler, in.uv);
+    let pixel = textureSample(frame_texture, frame_sampler, in.uv);
+#ifdef RERAC_HANDHELD_BRIGHTER
+    return vec4<f32>(pow(max(pixel.rgb, vec3<f32>(0.0)), vec3<f32>(0.60)), pixel.a);
+#else ifdef RERAC_HANDHELD_BRIGHT
+    return vec4<f32>(pow(max(pixel.rgb, vec3<f32>(0.0)), vec3<f32>(0.75)), pixel.a);
+#else
+    return pixel;
+#endif
 }

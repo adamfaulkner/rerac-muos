@@ -132,11 +132,12 @@ def watcher(reader, acknowledgement, device_fd, image_fd, output_fd, device, ima
 
 
 class LoopLease:
-    def __init__(self, image, expected_sha256, output, *, verify_content=True, game_release_id=None):
+    def __init__(self, image, expected_sha256, output, *, verify_content=True, game_release_id=None, shared_port_runtime=False):
         self.image, self.output = Path(image), Path(output)
         self.expected = expected_sha256
         self.verify_content = verify_content
         self.game_release_id = game_release_id
+        self.shared_port_runtime = shared_port_runtime
         self.writer = self.watcher = self.device_fd = None
         self.device = None
         self.cleanup_path = None
@@ -148,7 +149,10 @@ class LoopLease:
             raise RuntimeError('Unsupported loop_info64 ABI')
         if not self.image.is_absolute() or any(path.is_symlink() for path in [self.image, *self.image.parents]):
             raise ValueError('Loop image must be an absolute, unlinked path')
-        if self.game_release_id is None:
+        if self.shared_port_runtime:
+            if self.game_release_id is not None or self.image != Path('/mnt/sdcard/rerac/port/runtime.squashfs'):
+                raise ValueError('Shared port runtime must use its fixed SD2 path')
+        elif self.game_release_id is None:
             if self.image.parent != self.output:
                 raise ValueError('Runtime image must be directly inside its owned run')
         else:
@@ -160,7 +164,7 @@ class LoopLease:
             image = os.fstat(image_fd)
             if not stat.S_ISREG(image.st_mode) or image.st_nlink != 1:
                 raise ValueError('Loop image must have a unique regular-file inode')
-            if self.game_release_id is not None:
+            if self.game_release_id is not None or self.shared_port_runtime:
                 try:
                     fcntl.flock(image_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:

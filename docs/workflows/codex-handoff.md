@@ -1,11 +1,219 @@
 # Current Linux/Codex handoff
 
+**muOS exit shortcut, 2026-11-10 UTC:** The user confirmed the installed
+Start+Select two-second hold works, and requested the standard M+Start shortcut.
+`input_map.rs` now recognizes Bevy Mode+Start immediately, waits for an ongoing
+card operation to finish, and retains the previous hold as a fallback. A
+focused unit test passed; ARM build
+`work/handheld/20261110T050513Z-build-bab854e70a89/candidate` passed. The M→Mode
+mapping is inferred from the muOS controller map and is not yet physically
+confirmed. The handheld was unreachable at 192.0.2.6 after the build; user
+was asked to reconnect. The update is not yet installed. Once reachable and
+idle, prune the known OOM-failing game backup
+`sha256-200a9436124fe85e6c7b66c9276bab303a8d35b2d74d5c88870f1c1bd48f1fe3`
+with the guarded retention helper, preserving the active `00071b...` and the
+older working `b7397...`. Deploy the new game as a delta from
+`work/handheld/20261109T071032Z-build-6b5d7f10a7c4/candidate`, atomically
+switch the Ports game only under the play lock, and ask for a physical M+Start
+check. Update the installed README to match; don't copy the shared image.
+Do not interrupt a live game or repeat game-data verification.
+
+**Workflow review, 07:14 UTC, 2026-11-09:** Prepare focused test conditions,
+success markers, the muOS `SETUP_APP` handoff and optional movie skip before
+starting a build; complete the code review before freezing the candidate.
+Request application tail, controller result, kernel OOM lines and process state
+in one test ticket; a missing completion marker is not a pass. The prior 11 MB
+network delta reconstructed an 84 MB game on SD2, so reuse it for wrapper-only
+retries and transfer a new executable only for a changed candidate. Next review
+is due 07:44 UTC during active work.
+
+**Workflow review, 06:44 UTC, 2026-11-09:** Give the test agent exact build
+commands in a separate code block, including the correct handheld container and
+pinned image. The earlier wrong-container and punctuation retries both failed
+before compilation. Request crash log, kernel OOM evidence and process state
+together. Prepare an isolated transition test while the one ARM build runs;
+use a unique lab card and preserve user saves. Reuse the runtime image and
+delta deployment, prune only the recorded obsolete candidate, and never repeat
+game-data verification. Next workflow review due 07:14 UTC during active work.
+
+**Controller correction installed, 2026-11-09:** The Ports runtime now maps
+physical X = Triangle, A = Circle, B = Cross and Y = Square. The focused mapping
+test passed; physical confirmation is pending. The corrected runtime release is
+`5badaa580dd704761c5b4c2488df74bdecabb3241da018661618f1472204dafe`, deployed
+as a small delta in `work/handheld/20261109T063901Z-deploy-9b7d0747efac`.
+The oldest runtime backup was removed with guarded retention receipt
+`20261109T063845Z-guarded-retention-8f5ee2db0941`; saves and the shared runtime
+image were retained. No game binary or large image was copied. The user had
+confirmed physical movement and Start work and brightness and audio look/sound
+good under the previous mapping.
+
+**Novalis transition crash, 2026-11-09:** The user reached the transition to
+Novalis, where the kernel killed ReRAC for lack of memory. Kernel reported
+494,124 KiB anonymous and 157,304 KiB file RSS at the kill. The capped application log
+reached the old level's entity despawn and Novalis asset uploads; it was saved
+as `work/handheld/20261109-novalis-transition-oom/last-game.log`. An initial
+fix retires hidden outgoing scenery once per blanked handheld transition, not
+only the title transition, while keeping flight/game/audio resources. ARM
+candidate `work/handheld/20261109T064932Z-build-3cd44e85c3c5/candidate` built
+and was deployed as release
+`200a9436124fe85e6c7b66c9276bab303a8d35b2d74d5c88870f1c1bd48f1fe3`
+using an 11 MB delta, after guarded deletion of the oldest game backup
+`0c78f922de3e19ba22380a20c5a11ca6e216e54e9b3e4f3db6ea5437e23f7f2f`
+(receipt `20261109T065142Z-guarded-retention-c02b99b5a34f`). A focused
+audio-on, no-save Veldin→Novalis test in session `20261109T070155Z-21290`
+reached Novalis asset setup but the kernel OOM-killed the game at 529,380 KiB
+anonymous and 118,480 KiB file RSS. Its log was preserved at
+`work/handheld/novalis-transition-focused/first-attempt-game.log` and its
+disposable SD2 wrapper was removed. The next source change retires hidden
+actor caches and decoded old static data as well, and trims after replacing
+the old Level before destination startup. Build
+`work/handheld/20261109T071032Z-build-6b5d7f10a7c4` passed, was deployed as
+`00071b910e33b29ca7add9c75ad19d3706c3c2f3f5a284a69bac41eb66188b32`, and
+is now selected by Ports. An audio-on, no-save, movie-skipping retest completed
+the 00→01 swap, reached level entry, and survived its 120-second window without
+an OOM. The captured frame shows Ratchet in Novalis; evidence is in
+`work/handheld/novalis-transition-focused/second-attempt/`. The arrival scene
+was suppressed, save/load remains untested, and the 11.54 FPS aggregate includes
+loading and a 33.7-second interval; it is not a steady-gameplay measurement.
+The disposable test wrapper/runtime and the earlier finished
+`/mnt/sdcard/rerac/port/acceptance-20261109T055215Z` wrapper were removed after
+collecting evidence; installed data and card slots were preserved.
+The older
+game backup `efbd111f84d94763b5727347c77984e673b1897cbc613b12159ffbf64e3e5149`
+was removed under receipt `20261109T071103Z-guarded-retention-79f70aeef61b`.
+On a destination load error, current travel incorrectly advances and can stay
+blank after scenery retirement; implement retry/error handling before claiming
+robust failure recovery. The earlier
+`064318` candidate has an incorrect per-generation retirement guard and must
+not be deployed. The user confirmed they have no player saves; preserve any
+existing SD2 test slots nonetheless. Save/load remains unconfirmed.
+
+**Current handheld playtest, 2026-11-09:** SD2 Ports entry
+`/mnt/sdcard/ROMS/PORTS/ReRAC.sh` selects game release
+`00071b910e33b29ca7add9c75ad19d3706c3c2f3f5a284a69bac41eb66188b32` and
+runtime release `5badaa580dd704761c5b4c2488df74bdecabb3241da018661618f1472204dafe`.
+The game passed the previous OOM point: title and boot scenery retired, Veldin
+loaded, its opening scene finished, and the device displayed Ratchet by the
+ship. The user confirmed the physical left stick and Start both work, and
+reported that the picture and sound look and sound good. Earlier synthetic
+input tests did not establish pause/exit and are not evidence against the
+user's physical-control report. A request for human save/load feedback is
+pending. The earlier live session ended in the Novalis transition OOM above;
+the installed replacement has passed the focused transition test described above.
+Slots 1–3 were created by the test; keep them, since the user may
+now have made progress. Settings and card are under `/mnt/sdcard/rerac/port/`.
+Other planet transitions, full-game completion and current-build performance
+across the game are not established. Audio logs reported underruns despite the
+user's positive sound feedback. The original performance work was committed as
+`3671739`; the playable-port and transition fixes remain uncommitted.
+
+**Playable-port work in progress, 2026-11-09:** The user requested a real
+Ports entry, normal frontend, new game, save/load, audio, and a fix for the
+dark handheld display. The earlier performance state was committed as
+`3671739`; the newer interactive-port edits are uncommitted. The new ARM game
+candidate `work/handheld/20261109T043939Z-build-2dfe7db7fb2e/candidate` and
+quarter-error runtime candidate
+`work/handheld/20261109T044629Z-build-bridge-runtime-c68f8ed20dfe/candidate`
+built successfully. Their SD2 release IDs are respectively
+`e864f2701e3eeee396f6afe98a618b5bae00b89167bc2fba01435367d45a00ba` and
+`1c519297038c1a649d2d2afa070a1ad5d28a418478494110b0ab1f840d71a8bf`.
+The ARM build discarded profile counts in a changed direct-present system
+wrapper; prior FPS evidence does not prove the new build's performance.
+
+The private entry was installed as `/mnt/sdcard/ROMS/PORTS/ReRAC.sh`, with
+its configuration and persistent card under `/mnt/sdcard/rerac/port/`. The
+shared runtime image was **moved**, not copied, from lab run033125 to
+`/mnt/sdcard/rerac/port/runtime.squashfs`; do not remove it when pruning lab
+runs. The two oldest lab release directories `sha256-adf7ce33e2e00acb29b9f9d3d55d1cf828464beae38df28161ad5f233483f57d`
+and `sha256-e628cc62f46efebc31008251692cc15a0dcb865285734b236e68d9c3e512b694`
+were removed by guarded-retention receipt `20261109T044334Z-guarded-retention-019918c638c1`.
+Each release category now has the new candidate and two older backups. No
+game-data revalidation occurred. Runtime cleanup must preserve installed port
+dependencies and user saves.
+
+The launcher sets a first-run 192p preference, keeps sound on, restores the
+system backlight after temporarily lifting low brightness, and supports a
+final-present brightness setting and Start+Select hold to exit after card work.
+The new interactive environment contract passed one focused test; eight
+existing runtime filters and the feature compile check also passed. A physical
+interactive launch/menu/save/load check is currently in progress. No claim of
+successful launch, correct panel brightness or complete-game playthrough should
+be made until there is corresponding evidence.
+
+**First interactive run:** The actual Ports script launched through the muOS
+foreground handoff and showed the opening/title flow, but then panicked in
+`world_indices::compact` on a tie index from the previous world after the
+title world's shorter LOD state replaced it. The game returned to muOS; the
+empty SD2 card and logs were preserved in
+`work/handheld/20261109T045251Z-port-interactive-acceptance/`. Menu input,
+save/load, panel brightness and audible output were not established. The fix
+binds each terrain/prop index stream to its creating LOD resource and suppresses
+it while a different world owns the active resource. The focused regression
+passed; replacement ARM build `20261109T050108Z-build-87f645f7c416/candidate`
+passed, and the Ports entry now selects SD2 game release
+`b698c6e9dc0026ad058a784cb1056040757370f2177cb8d608d124707dfc68c7`.
+Old game backup `sha256-97c4ec5864e3235341634c82041036e05e8cf2205038fc1e798bf86feb288357`
+was removed under receipt `20261109T050108Z-guarded-retention-22162b700c41`;
+the current game and two older game backups remain. The corrected game has
+displayed the title world and continued into attract movies without the earlier
+bounds panic. Menu input and save/load have not yet been established.
+
+**Interactive New Game memory failure:** Corrected game b698 reached the main
+menu, accepted Start, New Game, card creation and slot 1, and played the
+opening movie. The device then OOM-killed it while level00 loaded: kernel
+reported anonymous RSS 423,088 KiB and file RSS 225,616 KiB. The SD2 card was
+preserved with `save0.bin` through `save4.bin`; loading a save, real gameplay,
+audible output and completion are still unproven. Audio reported underruns.
+The live screen backlight reached160 while the saved muOS setting remained48.
+
+The pending memory fix releases covered title-world data and title-only render
+entities after the front end ends, preserves transition state/audio/UI, and
+defers handheld level loading briefly to let assets retire. Feature compile
+check passed. An independent review found that title camera cleanup needed its
+`shown` flag preserved; that was fixed before restarting the ARM build. The
+current frozen candidate build is
+`work/handheld/20261109T052819Z-build-ea3945871225`; it passed and was published
+as SD2 release `efbd111f84d94763b5727347c77984e673b1897cbc613b12159ffbf64e3e5149`.
+The Ports entry selects this build; its physical memory effect is pending. The
+title-crashing game release `sha256-e864f2701e3eeee396f6afe98a618b5bae00b89167bc2fba01435367d45a00ba`
+was removed under guarded-retention receipt
+`20261109T052738Z-guarded-retention-18c5c30870cb`, retaining the b698 active
+release, earlier 0c78 backup, runtime and all user data.
+
+**Memory retest:** efbd reached level00 parsing and the level swap after
+logging the title-world retirement, but the kernel OOM-killed it while Veldin
+render geometry was being created (anonymous RSS 468,064 KiB, file RSS
+183,920 KiB). New Game and card creation worked; gameplay and Load Game remain
+unproven. The next source change also retires the hidden boot world's static
+terrain, props, shrubs, sky and stars during the already-blanked frontend
+transition, including dormant meshes. It preserves the flight sky layer,
+game state, actors, audio and UI. Feature compile and independent lifecycle
+review passed; ARM candidate `20261109T055215Z-build-d7540e43e76f` was built.
+The obsolete b698 game was removed under receipt
+`20261109T055216Z-guarded-retention-c459c34d12e2`; efbd, 0c78, runtime,
+shared image and both test saves were retained.
+
+The expanded cleanup ARM candidate subsequently passed and was published as
+SD2 release `b7397aed6eb91a84cea295553cace26244878b80bdb7d13a004702425f6bfd68`.
+The Ports entry now selects it. A same-transition physical run is beginning;
+its outcome and full-game playability are not yet established.
+
+**Build ownership correction:** The interrupted supervising session for
+`20261109T052723Z-build-256a7d656f92` left its compiler running; its recorded
+build completed despite the apparent interruption. Replacement build052819
+waited for the same build-directory lock and took566.24 seconds. Before
+starting a replacement after interrupting a build, ensure the owned compiler
+and process group have actually exited; an interrupted outer session alone
+does not establish that Cargo is free. No repeat build or device check is
+needed for this historical correction.
+
 **Playable-port handoff, 2026-11-09 UTC:** The current user priority is a
 muOS Ports entry for human playtesting, with menu, new game, save/load, audio,
 controls and brighter presentation. See the concise [performance and status
 handoff](../plan/handheld-performance-handoff.md) before the historical notes
-below. The Nebula simplifier was screened locally only; its ARM build was
-interrupted and no device release was deployed. The automatic class-sized
+below. The Nebula simplifier was screened locally only; its ARM build completed
+on the host despite interruption of its supervising session, and no device
+release was deployed. The automatic class-sized
 palette policy is staged but also has not been built or deployed. Historical
 sampled performance does not establish full-game completion or an everywhere
 30 FPS floor. SD2 and user-save preservation remain mandatory.

@@ -43,8 +43,9 @@ Batalia and Gaspar; this policy change was not yet built or deployed. Nebula
 prop simplification is an opt-in experiment: local scenes selected about 41%
 less geometry and looked coherent, but it has not been tested on the device.
 More aggressive Nebula draw-distance cuts were rejected because they removed
-prominent structures. An ARM build of the opt-in experiment was interrupted;
-it did not produce a deployed release.
+prominent structures. The supervising session for an ARM build of the opt-in
+experiment was interrupted, but its recorded result shows the host build
+completed successfully. That candidate was not deployed or tested on device.
 
 ## Next objective: playable port
 

@@ -846,10 +846,10 @@ pub fn spawn_tfrags_on(
         } else { mesh };
         let mesh = meshes.add(mesh);
         #[cfg(feature = "vertex-data-textures")]
-        let mut index_source = index_source.map(|(indices, groups)| match narrow_indices {
+        let mut index_source = index_source.map(|(indices, groups)| (match narrow_indices {
             Some(narrow) => crate::world_indices::Source::new_u16(&mesh, narrow, groups),
             None => crate::world_indices::Source::new(&mesh, indices, groups),
-        });
+        }).with_owner(modes.id()));
         for pass in passes {
             let mut e = commands.spawn((
                 Mesh3d(mesh.clone()),

@@ -14,6 +14,27 @@ import client
 
 
 class ClientEnvironment(unittest.TestCase):
+    def test_muos_face_buttons_match_playstation_positions(self):
+        fields = dict(field.split(':', 1) for field in client.MUOS_GILRS_MAPPING.split(',')[2:] if ':' in field)
+        self.assertEqual({key: fields[key] for key in ('a', 'b', 'x', 'y')},
+                         {'a': 'b1', 'b': 'b0', 'x': 'b2', 'y': 'b3'})
+
+    def test_interactive_game_uses_card_and_has_no_benchmark_exit(self):
+        performance = {'seconds': 10, 'height': 192, 'aa': 'off', 'shadows': False,
+                       'threads': 1, 'audio': True, 'play_script': '1-5:cross'}
+        game = {'dataset': '/test-data', 'level': 6, 'performance': performance}
+        env = client.play_environment(game, '/tmp/session', '1')
+        self.assertEqual(env['RC_SAVE_DIR'], '/mnt/sdcard/rerac/port/memcard')
+        self.assertEqual(env['RC_SETTINGS_FILE'], '/mnt/sdcard/rerac/port/settings.toml')
+        self.assertEqual(env['RC_AUDIO'], '1')
+        self.assertEqual(env['RC_DIRECT_PRESENT'], '1')
+        self.assertEqual(env['RC_HANDHELD_EXIT_CHORD'], '1')
+        for name in ('RC_LEVEL', 'RC_FRONTEND', 'RC_SCENE', 'RC_PLAY_SCRIPT',
+                     'RC_PERF_SECONDS', 'RC_PERF_REPORT', 'RC_SCREENSHOT'):
+            self.assertNotIn(name, env)
+        with self.assertRaises(ValueError):
+            client.play_environment(game, '/tmp/session', '3')
+
     def test_capture_and_performance_do_not_enable_render_profiler(self):
         game = {'dataset': '/test-data', 'level': 15}
         self.assertEqual(client.game_environment(game, '/tmp')['RC_RENDER_DIAG'], '0')

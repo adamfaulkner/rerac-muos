@@ -75,6 +75,11 @@ fn draw(
             vertex: pipelines.vertex.clone(),
             fragment: Some(FragmentState {
                 shader: pipelines.shader.clone(),
+                shader_defs: match std::env::var("RC_HANDHELD_BRIGHTNESS").as_deref() {
+                    Ok("1") => vec!["RERAC_HANDHELD_BRIGHT".into()],
+                    Ok("2") => vec!["RERAC_HANDHELD_BRIGHTER".into()],
+                    _ => vec![],
+                },
                 targets: vec![Some(ColorTargetState { format, blend: Some(BlendState::ALPHA_BLENDING), write_mask: ColorWrites::ALL })],
                 ..default()
             }),

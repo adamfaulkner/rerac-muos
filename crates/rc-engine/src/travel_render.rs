@@ -224,6 +224,28 @@ impl Plugin for TravelPlugin {
             .add_systems(Update, hud_layer.after(MenuPrims).before(HudBuild))
             .add_systems(PostUpdate, (upload_actors, view_layers))
             .add_systems(PostUpdate, force_hidden.after(moby_render::update_moby_occlusion).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        // A bounded lab-only shortcut to exercise a real level transition
+        // without replaying the opening. Never enable it with a writable card.
+        if std::env::var("RC_SAVE_DIR").is_ok_and(|v| v == "0") {
+            if let Some(dest) = std::env::var("RERAC_TEST_TRAVEL_DEST").ok().and_then(|v| v.parse::<u32>().ok()).filter(|v| *v < 19) {
+                app.insert_resource(TestTravel { dest: dest as i32, frames: 0, requested: false })
+                    .add_systems(FixedUpdate, test_travel.before(pre_tick));
+            }
+        }
+    }
+}
+
+#[derive(Resource)]
+struct TestTravel { dest: i32, frames: u32, requested: bool }
+
+fn test_travel(mut test: ResMut<TestTravel>, play: Option<Res<Play>>, mm: Res<MenuMode>, travel: Res<Travel>) {
+    if test.requested || play.is_none() || crate::saves::front_end_active()
+        || travel.tr.is_some() || mm.state.mode != Mode::Gameplay { return; }
+    test.frames += 1;
+    if test.frames >= 300 {
+        test.requested = true;
+        println!("travel: isolated test requests destination {}", test.dest);
+        request_leave(test.dest);
     }
 }
 

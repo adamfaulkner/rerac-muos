@@ -86,6 +86,7 @@ pub struct Source {
     selected: Vec<bool>, published: IndexStream,
     inputs: Option<SelectionInputs>,
     dependencies: u8, relevant_keys: bool,
+    owner: Option<AssetId<crate::render_data::ShaderBuffer>>,
 }
 
 const DEP_TIE: u8 = 1;
@@ -133,7 +134,20 @@ impl Source {
         });
         let published = match indices { IndexStream::U16(_) => IndexStream::U16(Arc::from([])), IndexStream::U32(_) => IndexStream::U32(Arc::from([])) };
         Self { mesh: mesh.id(), indices, groups, selected, published, inputs: None,
-            dependencies, relevant_keys }
+            dependencies, relevant_keys, owner: None }
+    }
+
+    /// Bind a terrain or prop stream to the world state that created it.
+    pub fn with_owner(mut self, owner: AssetId<crate::render_data::ShaderBuffer>) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    fn owns_active_state(&self, inputs: &SelectionInputs) -> bool {
+        let matches = |active: Option<(AssetId<crate::render_data::ShaderBuffer>, u64)>|
+            self.owner.is_some() && self.owner == active.map(|(owner, _)| owner);
+        (self.dependencies & DEP_TIE == 0 || matches(inputs.ties))
+            && (self.dependencies & DEP_TERRAIN == 0 || matches(inputs.terrain))
     }
 
     fn select_cached(&mut self, mut inputs: SelectionInputs, show: impl FnMut(&Selection) -> bool) -> bool {
@@ -241,7 +255,10 @@ fn compact(
     scratch.live.clear();
     for mut source in &mut sources {
         scratch.live.insert(source.mesh);
-        if !scratch.drawn.contains(&source.mesh) {
+        // During the front-end transition, title and level meshes briefly
+        // coexist while the active LOD resources are replaced. Instance
+        // indices only belong to the state that created each stream.
+        if !scratch.drawn.contains(&source.mesh) || !source.owns_active_state(&inputs) {
             publish_indices(&mut visible, source.mesh, &IndexStream::U32(scratch.empty.clone()));
             continue;
         }
@@ -420,6 +437,31 @@ mod tests {
         let owner = Handle::<crate::render_data::ShaderBuffer>::default().id();
         SelectionInputs { eye: Vec3::ZERO, forward: Vec3::Z, scale: 1.0,
             planes: [Vec4::ONE; 6], ties: Some((owner, 0)), terrain: Some((owner, 0)) }
+    }
+
+    #[test]
+    fn title_and_level_streams_only_use_their_own_lod_state() {
+        use bevy::asset::RenderAssetUsages;
+        let mut buffers = Assets::<crate::render_data::ShaderBuffer>::default();
+        let old = buffers.add(crate::render_data::ShaderBuffer::new(&[0; 16], RenderAssetUsages::default())).id();
+        let title = buffers.add(crate::render_data::ShaderBuffer::new(&[0; 16], RenderAssetUsages::default())).id();
+        let tie = |owner| Source::new(&Handle::<Mesh>::default(), vec![0, 1, 2],
+            vec![Group { range: 0..3, selection: Selection::Tie { instance: 322, lod: 0 } }]).with_owner(owner);
+        let terrain = |owner| Source::new(&Handle::<Mesh>::default(), vec![0, 1, 2],
+            vec![Group { range: 0..3, selection: Selection::Tfrag { fragment: 0, list: 0 } }]).with_owner(owner);
+        let old_tie = tie(old);
+        let new_tie = tie(title);
+        let old_terrain = terrain(old);
+        let mut active = inputs();
+        active.ties = Some((old, 1)); active.terrain = Some((old, 1));
+        assert!(old_tie.owns_active_state(&active));
+        assert!(!new_tie.owns_active_state(&active));
+        active.ties = Some((title, 0)); active.terrain = Some((title, 0));
+        assert!(!old_tie.owns_active_state(&active));
+        assert!(new_tie.owns_active_state(&active));
+        assert!(!old_terrain.owns_active_state(&active));
+        active.terrain = None;
+        assert!(!old_terrain.owns_active_state(&active));
     }
 
     #[test]
