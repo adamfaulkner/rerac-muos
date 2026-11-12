@@ -361,3 +361,23 @@ streams. It must prove both texture alpha across all mips and contributing
 vertex alpha are exactly 128; merely passing AREF does not prove no blending
 is needed. Disabling the atlas would also increase draw count substantially
 and is not an isolated test of that opportunity.
+
+
+## Playable installation, November 12
+
+Committed experiments as `ce08363` and production integration as `5f0240e`.
+The production material key specializes Original textures while retaining live
+Smooth/Sharp menu changes; schema 25 enables alias and opaque terrain by default.
+Completed ARM build `20261111T191216Z-build-803bfd4d6eef` was delta-deployed from
+70f as b4cfa; the existing runtime image was reused. Normal Ports installation
+now uses native 640×480, Reduced detail and audio. User saves and brightness
+were preserved. Receipt:
+`work/handheld/native-pipeline-experiments/playable-install-20261112T014408Z/receipt.json`.
+
+Production-candidate Novalis smoke measured 28.597 FPS and 59.990 game Hz over
+30.04 seconds, with intact capture and clean teardown. Frontend smoke reached
+the expected isolated no-card prompt and exited cleanly. No shader/GLES errors;
+game audio reported six underruns and zero dropped frames. This bounded smoke
+does not establish full-game completion or >30 FPS across planets. Both run
+directories were cleaned from SD2; the card retains one current and two older
+game candidates. Framebuffer-flip and volume investigations remain deferred.

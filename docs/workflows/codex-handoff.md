@@ -1,5 +1,37 @@
 # Current Linux/Codex handoff
 
+**Playable native update installed, November 12:** Normal muOS **Ports → ReRAC**
+now selects release `b4cfa466c94dc476a9546c55ac1f840797c38a323f9ac0a2b943f5eb343c3def`
+from playable commit `5f0240e` (experiment commit `ce08363`). Native 640×480,
+Reduced detail, AA off, Original textures, audio on; schema 25 enables native
+frame alias and opaque terrain split. Texture specialization follows live menu
+settings and newly loaded materials. Saves and brightness were untouched.
+Shared runtime `5badaa580dd704761c5b4c2488df74bdecabb3241da018661618f1472204dafe`
+was reused without copying its image. Device was left at the idle launcher.
+
+Reused completed ARM build `20261111T191216Z-build-803bfd4d6eef`; delta deployment
+`20261112T013707Z-deploy-08eecc742718` passed. Guarded retention
+`20261112T013629Z-guarded-retention-f82fee2e4662` removed only backed-up b7397;
+SD2 now retains new b4cfa plus older 00071 and 70f candidates. The initial
+Connectivity screen was returned through muOS's normal action/safe_quit
+handoff, without relaxing retention guards or changing firmware settings.
+
+Two isolated production-candidate smokes passed: Novalis 28.597 FPS / 59.990 Hz
+for 30.04s with intact 640×480 capture and clean teardown; front end reached
+its expected no-card prompt with `RC_SAVE_DIR=0` and exited cleanly. This is a
+startup/gameplay smoke, not a new save/load or full-game completion test.
+No shader/GLES failures; six audio underruns in the gameplay smoke, no dropped
+audio frames. Both temporary SD2 run directories were collected and removed.
+Evidence: `work/handheld/native-pipeline-experiments/` run names ending
+`both-playable-game` and `both-playable-frontend`; installation before/after
+receipt `playable-install-20261112T014408Z/receipt.json`. Full small-file
+rollback inputs are in that host receipt; user save contents were not read.
+
+Next: user playtest, then the deferred framebuffer-flip investigation. The
+>30 FPS native target remains unmet; volume investigation remains explicitly
+deferred. Do not repeat builds, full validation or game-data verification to
+resume. Durable install helper: `packaging/portmaster/update_native_install.py`.
+
 **Four native-resolution planets measured, 2026-11-11:** Selected experimental
 combination is Reduced detail + frame alias + opaque terrain split + exact
 Original texture-mode shader specialization, with original skies and audio on.
@@ -8,7 +40,7 @@ Same-candidate controls→optimized FPS: Novalis 22.160→27.203, Veldin
 Actual game rates stayed about 59.6–60.0 Hz in optimized runs. Captures intact,
 clean exits, no shader/GLES errors. LOD0 on 00/01, LOD1 on 09/11 in both arms.
 This meets the user's four-planet experiment scope, not the >30 FPS target.
-Ports remains unchanged. The bounded trace then confirmed blocking framebuffer
+Ports was subsequently updated as recorded above. The bounded trace then confirmed blocking framebuffer
 pans on the Mali backend thread that also issues job-submit-compatible ioctls.
 Heavy ptrace overhead prevents an FPS claim; pending backend events suggest
 serialization, not proof of GPU starvation. Follow-up alpha/clamp shader probes
