@@ -1,21 +1,29 @@
 # Current Linux/Codex handoff
 
-**Input-loss fix under native validation, November12:** User reports missed
-double jumps and perceived50 ms lag. Root reproduced loss in final-held-state
-per-render sampling; focused raw-Bevy-event regression tests7/7 plus deterministic
-filter test1/1 pass. Ordinary gameplay now buffers each button's ordered edges
-and consumes only on actual ticks, keeping raw menu/media behavior unchanged;
-loading/fade/context resets prevent stale replay. Original jump rules unchanged.
-On installed ec53, the isolated real-evdev Novalis pulse test registered6 first
-jumps but only2 double jumps from6 attempts. ARM build
-`20261112T061734Z-build-d2665936b80d` passed. Next is fixed-candidate delta deploy
-fromec53, repeat the exact pulse test and install with preserved settings ifclean.
-Details: [input investigation](../plan/handheld-input-latency-2026-11-12.md).
-No claim yet about physical button-to-panel latency; opt-in timestamped edge
-traces separate collection/consumption from rendering. No runtime rebuild or
-game-data verification. Current device helpers/evidence are in
-`work/handheld/input-latency/` and `work/handheld/native-pipeline-experiments/`.
+**Input-edge fix installed, November12:** Normal Ports → ReRAC now selects
+`e4d0aca8531481a3ef505ae920fc8a952365bc1b26b1d3c0157f0d897f60cfd8` from code
+commit`7715157`, retaining the Swingshot fix and user settings/saves. Render-frame
+held-state snapshots lost release/repress sequences. Ordinary live gameplay now
+buffers processed digital transitions until actual ticks, with context/fade/
+level/filter resets and unchanged menu/media snapshots and original jump rules.
+Focused tests7+1 passed. The identical real-evdev Novalis stress test improved
+from2/6 to6/6 double jumps; all24 transitions reached gameplay in order. Clean
+images/lifecycles and exact temporary SD2 cleanup on both runs.
 
+Measured injected-event→platform trace mean18.213 ms/max47.018; subsequent
+gameplay delivery mean0.898/max8.052 ms. This diagnoses frame-paced collection,
+not physical button-to-panel latency. Do not claim all perceived lag is gone.
+Trace-enabled FPS was effectively unchanged (28.43→28.37), game ticks≈60 Hz.
+Details: [input investigation and reproduction](../plan/handheld-input-latency-2026-11-12.md).
+
+Build`20261112T061734Z-build-d2665936b80d`, delta deploy
+`20261112T062614Z-deploy-599992391000`, install receipt
+`work/handheld/native-pipeline-experiments/input-install-20261112T063120Z/receipt.json`.
+Preserve-settings updater reused the shared runtime. Guarded retention removed
+only old70f; SD2 retains newe4 + ec53/b4cfa backups. Device left idle at launcher.
+No data verification, runtime rebuild, full-suite run or experimental flip shim.
+Next: user feedback on quick double jumps and remaining perceived latency;
+software collection timing is now known, panel latency remains unmeasured.
 
 **Framebuffer experiments completed, November 12: do not promote globally.**
 Preserved installed Swingshot-fixed ec53. A synchronous diagnostic measured 946

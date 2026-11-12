@@ -91,3 +91,44 @@ run measured28.43 FPS and59.985 game Hz; treat this as diagnostic timing rather
 than a new performance comparison. Build `20261112T061734Z-build-d2665936b80d`
 passed. Next: delta-deploy fixed candidate, repeat exactly the same pulse run,
 then publish only if result/lifecycle are clean. Shared runtime remains reused.
+
+
+## Fixed native result and installation
+
+The identical six-cycle evdev test on the fixed candidate registered **six of
+six double jumps**, with entries into state0x0e at ticks146,265,386,506,626,746.
+All24 expected physical transitions appeared in the platform's South messages
+and in the delivered gameplay masks, in order with no mismatches; the duplicate
+final release generated no extra edge. Both baseline and fixed images/lifecycles
+were clean, and both exact temporary SD2 run directories were cleaned.
+
+For these24 injected transitions, injection→platform trace delay was
+0.872/18.213/47.018 ms (min/mean/max). Platform trace→gameplay delivery was
+0.374/0.898/8.052 ms. The largest measured software wait is before collection,
+consistent with render-paced polling at roughly28 FPS. This finite stress sample
+is not a general latency distribution, does not include physical switch debounce
+or panel response, and does not establish that the perceived50 ms is eliminated.
+The change fixes lost transitions; lower input-to-screen latency remains tied
+to scheduling/presentation work that needs separate measurement.
+
+Trace-enabled timing was essentially unchanged: baseline28.43 FPS/59.985 game Hz,
+fixed28.37 FPS/59.996 Hz over15 seconds. Do not interpret this as a broad
+performance benchmark. Fixed evidence:
+`work/handheld/native-pipeline-experiments/native-pipeline-20261111-level01-reduced-lod0-both-input-fixed/`.
+
+Code commit `7715157`. Built candidate
+`20261112T061734Z-build-d2665936b80d` was delta-deployed fromec53 in
+`20261112T062614Z-deploy-599992391000`. Guarded retention
+`20261112T062548Z-guarded-retention-a31c1adf554b` removed only backed-up70f.
+Normal **Ports → ReRAC** now selects
+`e4d0aca8531481a3ef505ae920fc8a952365bc1b26b1d3c0157f0d897f60cfd8`;
+executable SHA256 `0dddd747b3ef43b11ac70c24240093cd85f777a6466e1404de6bb5064443e1e7`.
+Installation receipt `input-install-20261112T063120Z/receipt.json` in the same
+native-pipeline-experiments evidence directory records `preserve_settings=true`,
+unchanged shared runtime and untouched save directory. SD2 retains currente4
+and older ec53/b4cfa; no experimental flip shim is installed. Device left idle.
+
+Workflow review: future operator tickets should use full absolute helper paths
+and exact filters with expected counts. Reuse the successful focused tests and
+candidate; no further build, runtime copy, full suite or data verification is
+needed to resume. ARM compilation overlapped the baseline device experiment.
