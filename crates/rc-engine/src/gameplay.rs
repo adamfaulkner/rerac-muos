@@ -101,7 +101,7 @@
 use crate::determinism::Deterministic;
 use crate::fly_cam::FlyCam;
 use crate::game_camera::CameraSource;
-use crate::input_map::{self, PadFrame, Script};
+use crate::input_map::{self, PadFrame, Script, TickButtons};
 use crate::moby_anim::MobyAnim;
 use crate::moby_attach::{AttachedTo, MobyAttach};
 use crate::moby_render::{self, ExtraMobys, MobyMaterial, MobyOcclusion};
@@ -263,6 +263,7 @@ impl Plugin for GameplayPlugin {
                 crate::level_switch::remove::<HeldWeapon>,
                 crate::level_switch::remove::<PlayView>,
                 crate::level_switch::reset::<TickBudget>,
+                crate::level_switch::reset::<TickButtons>,
             ),
         );
         input_map::configure_sampling(app);
@@ -273,7 +274,7 @@ impl Plugin for GameplayPlugin {
             .init_resource::<CasterOrderPublished>()
             .add_systems(
                 PreUpdate,
-                (setup, input_map::sample_system, set_budget, keys).chain().after(bevy::input::InputSystems).after(input_map::InputPhase::Clear),
+                (setup, input_map::sample_system, set_budget, keys, route_live_buttons).chain().after(bevy::input::InputSystems).after(input_map::InputPhase::Clear),
             )
             .add_systems(FixedUpdate, tick.in_set(GameTick).before(crate::particle_render::tick))
             .add_systems(FixedUpdate, elapsed_frame.after(GameTick).after(crate::menu_render::MenuFrameSet))
@@ -2079,6 +2080,20 @@ fn set_budget(det: Res<Deterministic>, time: Res<Time<Real>>, mut budget: ResMut
     }
 }
 
+/// Do not replay input collected while menus, movies, scripts or loading own it.
+fn route_live_buttons(
+    play: Option<Res<Play>>, mode: Option<Res<crate::menu_render::MenuMode>>,
+    front: Option<Res<crate::saves::FrontEndRt>>, source: Res<CameraSource>, script: Res<PlayScript>,
+    raw: Res<PadFrame>, mut edges: ResMut<TickButtons>, fade: Option<Res<crate::scene_render::FadeHold>>,
+) {
+    let live = *source == CameraSource::Play && script.0.is_none()
+        && play.as_ref().is_some_and(|p| !p.game.camera_paused && !p.death_pending)
+        && mode.as_ref().is_none_or(|m| m.state.mode == rc_game::menus::mode::Mode::Gameplay)
+        && front.as_ref().is_none_or(|f| f.fe.is_none())
+        && fade.as_ref().is_none_or(|f| f.frames == 0);
+    edges.set_enabled(live, raw.0);
+}
+
 /// Tab: fly ↔ game camera (the fly camera resumes from the current view). R: respawn.
 fn keys(
     keys: Res<ButtonInput<KeyCode>>,
@@ -2551,7 +2566,7 @@ type MainCamera<'w, 's> = Query<'w, 's, &'static Transform, (With<Camera3d>, Wit
 fn tick(
     play: Option<ResMut<Play>>,
     level: Res<crate::Level>,
-    pad: Res<PadFrame>,
+    (pad, mut buttons): (Res<PadFrame>, ResMut<TickButtons>),
     script: Res<PlayScript>,
     source: Res<CameraSource>,
     mut budget: ResMut<TickBudget>,
@@ -2627,7 +2642,7 @@ fn tick(
         // Indexed by the main-loop frame (= the gameplay tick index, counter − 1 after the load's increment,
         // until a menu pauses the tick).
         Some(s) => s.at(mode.as_ref().map_or(p.game.counter.saturating_sub(1), |m| m.loop_frame)),
-        None if *source == CameraSource::Play => pad.0,
+        None if *source == CameraSource::Play => buttons.next_tick(pad.0),
         None => PadInput::neutral(),
     };
     // Dev builds: the noclip takes the pad (the tick sees it neutral; noclip_step moves the hero after it).

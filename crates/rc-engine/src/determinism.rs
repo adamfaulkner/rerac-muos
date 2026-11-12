@@ -224,7 +224,9 @@ fn no_live_input(
     mut motion: ResMut<bevy::input::mouse::AccumulatedMouseMotion>,
     mut scroll: ResMut<bevy::input::mouse::AccumulatedMouseScroll>,
     mut pads: Query<&mut bevy::input::gamepad::Gamepad>,
+    edges: Option<ResMut<crate::input_map::TickButtons>>,
 ) {
+    if let Some(mut edges) = edges { edges.suppress(); }
     keys.reset_all();
     mouse.reset_all();
     motion.delta = Vec2::ZERO;

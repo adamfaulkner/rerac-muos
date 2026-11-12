@@ -12,7 +12,10 @@
 //! Scripted input (`RC_PLAY_SCRIPT`), for deterministic runs: see [`Script`]. With a script the devices are
 //! ignored.
 
-use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseButtonInput};
+use bevy::input::keyboard::KeyboardInput;
+use bevy::input::gamepad::GamepadButtonStateChangedEvent;
+use std::collections::VecDeque;
 use bevy::prelude::*;
 use rc_game::pad::{button, PadInput};
 
@@ -37,6 +40,114 @@ pub const STICK_SCALE: f32 = 1.33;
 /// Mouse pixels per frame for a full right-stick deflection.
 const MOUSE_FULL: f32 = 12.0;
 
+const KEY_BUTTONS: &[(KeyCode, u32)] = &[
+    (KeyCode::Space, button::CROSS),
+    (KeyCode::KeyJ, button::SQUARE),
+    (KeyCode::KeyK, button::CIRCLE),
+    (KeyCode::KeyL, button::TRIANGLE),
+    (KeyCode::KeyQ, button::L1),
+    (KeyCode::KeyE, button::R1),
+    (KeyCode::ControlLeft, button::R1),
+    (KeyCode::KeyZ, button::L2),
+    (KeyCode::KeyC, button::R2),
+    (KeyCode::Enter, button::START),
+    (KeyCode::Backspace, button::SELECT),
+    (KeyCode::KeyV, button::R3),
+    (KeyCode::KeyT, button::UP),
+    (KeyCode::KeyG, button::DOWN),
+    (KeyCode::KeyF, button::LEFT),
+    (KeyCode::KeyH, button::RIGHT),
+];
+const PAD_BUTTONS: &[(GamepadButton, u32)] = &[
+    (GamepadButton::South, button::CROSS),
+    (GamepadButton::West, button::SQUARE),
+    (GamepadButton::East, button::CIRCLE),
+    (GamepadButton::North, button::TRIANGLE),
+    (GamepadButton::LeftTrigger, button::L1),
+    (GamepadButton::RightTrigger, button::R1),
+    (GamepadButton::LeftTrigger2, button::L2),
+    (GamepadButton::RightTrigger2, button::R2),
+    (GamepadButton::Start, button::START),
+    (GamepadButton::Select, button::SELECT),
+    (GamepadButton::LeftThumb, button::L3),
+    (GamepadButton::RightThumb, button::R3),
+    (GamepadButton::DPadUp, button::UP),
+    (GamepadButton::DPadDown, button::DOWN),
+    (GamepadButton::DPadLeft, button::LEFT),
+    (GamepadButton::DPadRight, button::RIGHT),
+];
+
+
+/// Live gameplay edges survive render frames with no game tick. Independent
+/// buttons advance together; a release/repress of one button occupies two ticks.
+/// Menus/media retain their existing raw snapshot path. Gameplay explicitly
+/// enables this queue only while it owns live input, preventing paused/load
+/// inputs from replaying after a context change.
+#[derive(Resource, Default)]
+pub struct TickButtons {
+    keys: ButtonInput<KeyCode>,
+    pad: u16,
+    middle: bool,
+    selected: Option<Entity>,
+    observed: u16,
+    delivered: u16,
+    pending: [VecDeque<bool>; 16],
+    enabled: bool,
+    suppressed: bool,
+}
+
+impl TickButtons {
+    fn combined(&self) -> u16 {
+        KEY_BUTTONS.iter().filter(|(key, _)| self.keys.pressed(*key))
+            .fold(self.pad | if self.middle { button::R3 as u16 } else { 0 }, |mask, (_, bit)| mask | *bit as u16)
+    }
+
+    fn record(&mut self, held: u16) {
+        for bit in 0..16 {
+            let mask = 1 << bit;
+            if (held ^ self.observed) & mask != 0 {
+                let queue = &mut self.pending[bit];
+                // Bound pathological input floods; never replay an arbitrarily
+                // old backlog or leave a button stuck after an overflow.
+                if queue.len() == 8 { queue.clear(); }
+                queue.push_back(held & mask != 0);
+            }
+        }
+        self.observed = held;
+    }
+
+    fn reset(&mut self, held: u16) {
+        for queue in &mut self.pending { queue.clear(); }
+        self.observed = held;
+        self.delivered = held;
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, raw: PadInput) {
+        if self.enabled != enabled || !enabled { self.reset(raw.buttons); }
+        self.enabled = enabled;
+    }
+
+    pub fn suppress(&mut self) {
+        self.reset(0);
+        self.suppressed = true;
+    }
+
+    /// Called only after gameplay's early returns: skipped ticks consume nothing.
+    pub fn next_tick(&mut self, raw: PadInput) -> PadInput {
+        if !self.enabled { return raw; }
+        let before = self.delivered;
+        for bit in 0..16 {
+            if let Some(held) = self.pending[bit].pop_front() {
+                if held { self.delivered |= 1 << bit; } else { self.delivered &= !(1 << bit); }
+            }
+        }
+        if before != self.delivered && input_trace_enabled() {
+            println!("gameplay pad edge: us={} buttons={:#06x}", input_trace_micros(), self.delivered);
+        }
+        PadInput { buttons: 0, pressure: [0; 12], ..raw }.press(self.delivered as u32)
+    }
+}
+
 /// This frame's pad read (sampled in `PreUpdate`, used by every tick of the frame).
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct PadFrame(pub PadInput);
@@ -47,7 +158,8 @@ pub struct PadFrame(pub PadInput);
 pub enum InputPhase { Observe, Clear }
 
 pub fn configure_sampling(app: &mut App) {
-    app.configure_sets(PreUpdate, (InputPhase::Observe, InputPhase::Clear).chain().after(bevy::input::InputSystems))
+    app.init_resource::<TickButtons>()
+        .configure_sets(PreUpdate, (InputPhase::Observe, InputPhase::Clear).chain().after(bevy::input::InputSystems))
         .add_systems(PreUpdate, trace_system.in_set(InputPhase::Observe));
     if std::env::var("RC_HANDHELD_EXIT_CHORD").as_deref() == Ok("1") {
         app.add_systems(Update, handheld_exit_chord);
@@ -111,24 +223,7 @@ pub fn sample(keys: &ButtonInput<KeyCode>, mouse: &ButtonInput<MouseButton>, mot
         p.rx = raw_axis(motion.delta.x / MOUSE_FULL);
         p.ry = raw_axis(-motion.delta.y / MOUSE_FULL);
     }
-    for (key, b) in [
-        (KeyCode::Space, button::CROSS),
-        (KeyCode::KeyJ, button::SQUARE),
-        (KeyCode::KeyK, button::CIRCLE),
-        (KeyCode::KeyL, button::TRIANGLE),
-        (KeyCode::KeyQ, button::L1),
-        (KeyCode::KeyE, button::R1),
-        (KeyCode::ControlLeft, button::R1),
-        (KeyCode::KeyZ, button::L2),
-        (KeyCode::KeyC, button::R2),
-        (KeyCode::Enter, button::START),
-        (KeyCode::Backspace, button::SELECT),
-        (KeyCode::KeyV, button::R3),
-        (KeyCode::KeyT, button::UP),
-        (KeyCode::KeyG, button::DOWN),
-        (KeyCode::KeyF, button::LEFT),
-        (KeyCode::KeyH, button::RIGHT),
-    ] {
+    for &(key, b) in KEY_BUTTONS {
         if keys.pressed(key) { buttons |= b; }
     }
     if mouse.pressed(MouseButton::Middle) { buttons |= button::R3; }
@@ -143,24 +238,7 @@ pub fn sample(keys: &ButtonInput<KeyCode>, mouse: &ButtonInput<MouseButton>, mot
             p.rx = raw_axis(r.x * STICK_SCALE);
             p.ry = raw_axis(-r.y * STICK_SCALE);
         }
-        for (gb, b) in [
-            (GamepadButton::South, button::CROSS),
-            (GamepadButton::West, button::SQUARE),
-            (GamepadButton::East, button::CIRCLE),
-            (GamepadButton::North, button::TRIANGLE),
-            (GamepadButton::LeftTrigger, button::L1),
-            (GamepadButton::RightTrigger, button::R1),
-            (GamepadButton::LeftTrigger2, button::L2),
-            (GamepadButton::RightTrigger2, button::R2),
-            (GamepadButton::Start, button::START),
-            (GamepadButton::Select, button::SELECT),
-            (GamepadButton::LeftThumb, button::L3),
-            (GamepadButton::RightThumb, button::R3),
-            (GamepadButton::DPadUp, button::UP),
-            (GamepadButton::DPadDown, button::DOWN),
-            (GamepadButton::DPadLeft, button::LEFT),
-            (GamepadButton::DPadRight, button::RIGHT),
-        ] {
+        for &(gb, b) in PAD_BUTTONS {
             if g.pressed(gb) { buttons |= b; }
         }
     }
@@ -172,10 +250,62 @@ pub fn sample_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
-    gamepads: Query<&Gamepad>,
+    gamepads: Query<(Entity, &Gamepad)>,
     mut frame: ResMut<PadFrame>,
+    mut edges: ResMut<TickButtons>,
+    (mut key_events, mut mouse_events, mut pad_events): (
+        MessageReader<KeyboardInput>, MessageReader<MouseButtonInput>, MessageReader<GamepadButtonStateChangedEvent>,
+    ),
 ) {
-    frame.0 = sample(&keys, &mouse, &motion, gamepads.iter().next());
+    let selected = gamepads.iter().next();
+    frame.0 = sample(&keys, &mouse, &motion, selected.map(|(_, pad)| pad));
+    let pad_mask = |pad: &Gamepad| PAD_BUTTONS.iter().filter(|(key, _)| pad.pressed(*key))
+        .fold(0u16, |mask, (_, bit)| mask | *bit as u16);
+    let id = selected.map(|(entity, _)| entity);
+    if edges.selected != id {
+        edges.selected = id;
+        edges.pad = selected.map_or(0, |(_, pad)| pad_mask(pad));
+        edges.reset(frame.0.buttons);
+    }
+    if std::mem::take(&mut edges.suppressed) {
+        key_events.clear(); mouse_events.clear(); pad_events.clear();
+        edges.reset(frame.0.buttons);
+    } else {
+        for event in key_events.read() {
+            if event.repeat || !KEY_BUTTONS.iter().any(|(key, _)| *key == event.key_code) { continue; }
+            if event.state.is_pressed() { edges.keys.press(event.key_code); } else { edges.keys.release(event.key_code); }
+            let held = edges.combined();
+            edges.record(held);
+        }
+        for event in mouse_events.read() {
+            if event.button != MouseButton::Middle { continue; }
+            edges.middle = event.state.is_pressed();
+            let held = edges.combined();
+            edges.record(held);
+        }
+        for event in pad_events.read() {
+            if Some(event.entity) != id { continue; }
+            let Some((_, bit)) = PAD_BUTTONS.iter().find(|(key, _)| *key == event.button) else { continue };
+            if event.state.is_pressed() { edges.pad |= *bit as u16; } else { edges.pad &= !(*bit as u16); }
+            let held = edges.combined();
+            edges.record(held);
+        }
+    }
+    edges.keys = keys.clone();
+    edges.middle = mouse.pressed(MouseButton::Middle);
+    edges.pad = selected.map_or(0, |(_, pad)| pad_mask(pad));
+    // Reconcile focus/disconnect/synthetic state changes that have no message.
+    edges.record(frame.0.buttons);
+    if !edges.enabled { edges.reset(frame.0.buttons); }
+}
+
+fn input_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RC_INPUT_TRACE").as_deref() == Ok("1"))
+}
+
+fn input_trace_micros() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros()
 }
 
 fn trace_system(
@@ -183,18 +313,22 @@ fn trace_system(
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     gamepads: Query<&Gamepad>,
-    mut trace: Local<Option<bool>>,
+    mut events: MessageReader<GamepadButtonStateChangedEvent>,
     mut previous: Local<Option<(usize, [u8; 18])>>,
 ) {
     // Observe the real platform adapter even when a deterministic gameplay
     // script supplies the tick's input. This does not inject or change input.
-    if *trace.get_or_insert_with(|| std::env::var("RC_INPUT_TRACE").is_ok_and(|v| v.trim() == "1")) {
+    if input_trace_enabled() {
+        for event in events.read() {
+            println!("platform pad edge: us={} gamepad={:?} button={:?} state={:?}",
+                input_trace_micros(), event.entity, event.button, event.state);
+        }
         let state = (gamepads.iter().count(), sample(&keys, &mouse, &motion, gamepads.iter().next()).bytes());
         if *previous != Some(state) {
             println!("platform pad: gamepads {}, libpad2 bytes {:?}", state.0, state.1);
             *previous = Some(state);
         }
-    }
+    } else { events.clear(); }
 }
 
 /// Exercise the production gilrs/Bevy/libpad2 path without graphics or game
@@ -327,6 +461,108 @@ impl Script {
 mod tests {
     use super::*;
     use rc_game::pad::{axis, PadState};
+
+    fn edge_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin)).init_resource::<PadFrame>();
+        configure_sampling(&mut app);
+        app.add_systems(PreUpdate, sample_system.after(InputPhase::Clear));
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        app.update();
+        app.world_mut().resource_mut::<TickButtons>().set_enabled(true, PadInput::neutral());
+        (app, pad)
+    }
+
+    fn pad_event(app: &mut App, pad: Entity, key: GamepadButton, held: bool) {
+        use bevy::input::gamepad::{RawGamepadEvent, RawGamepadButtonChangedEvent};
+        app.world_mut().resource_mut::<Messages<RawGamepadEvent>>()
+            .write(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, key, if held { 1.0 } else { 0.0 })));
+    }
+
+    fn read_tick(app: &mut App, state: &mut PadState) -> PadInput {
+        let raw = app.world().resource::<PadFrame>().0;
+        let input = app.world_mut().resource_mut::<TickButtons>().next_tick(raw);
+        state.update(Some(&input.bytes()), false);
+        input
+    }
+
+    #[test]
+    fn live_edges_preserve_second_jump_press_in_one_render_batch() {
+        let (mut app, pad) = edge_app();
+        let mut state = PadState::default();
+        pad_event(&mut app, pad, GamepadButton::South, true);
+        app.update();
+        read_tick(&mut app, &mut state);
+        assert_eq!(state.pressed & button::CROSS, button::CROSS);
+        let mut old_snapshot_path = state.clone();
+        pad_event(&mut app, pad, GamepadButton::South, false);
+        pad_event(&mut app, pad, GamepadButton::South, true);
+        app.update();
+        // This is the old bug: the final snapshot still says held, so no new edge.
+        old_snapshot_path.update(Some(&app.world().resource::<PadFrame>().0.bytes()), false);
+        assert_eq!(old_snapshot_path.pressed & button::CROSS, 0);
+        let release = read_tick(&mut app, &mut state);
+        assert_eq!(state.released & button::CROSS, button::CROSS);
+        assert_eq!(release.pressure[6], 0);
+        let press = read_tick(&mut app, &mut state);
+        assert_eq!(state.pressed & button::CROSS, button::CROSS);
+        assert_eq!(press.pressure[6], 255);
+        read_tick(&mut app, &mut state);
+        assert_eq!(state.pressed & button::CROSS, 0);
+    }
+
+    #[test]
+    fn live_edges_keep_two_short_taps_across_frames_without_ticks() {
+        let (mut app, pad) = edge_app();
+        for held in [true, false, true, false] { pad_event(&mut app, pad, GamepadButton::South, held); }
+        app.update();
+        // No game tick (e.g. exhausted catch-up budget) must not discard the taps.
+        app.update();
+        assert_eq!(app.world().resource::<PadFrame>().0.buttons, 0);
+        let mut state = PadState::default();
+        let mut presses = 0;
+        for expected in [true, false, true, false] {
+            let input = read_tick(&mut app, &mut state);
+            assert_eq!(input.buttons & button::CROSS as u16 != 0, expected);
+            presses += usize::from(state.pressed & button::CROSS != 0);
+        }
+        assert_eq!(presses, 2);
+    }
+
+    #[test]
+    fn live_edges_keep_chords_together_and_latest_sticks() {
+        let (mut app, pad) = edge_app();
+        pad_event(&mut app, pad, GamepadButton::RightTrigger, true);
+        pad_event(&mut app, pad, GamepadButton::South, true);
+        app.update();
+        app.world_mut().resource_mut::<PadFrame>().0.lx = 255;
+        let input = read_tick(&mut app, &mut PadState::default());
+        assert_eq!(input.buttons as u32, button::R1 | button::CROSS);
+        assert_eq!(input.lx, 255);
+    }
+
+    #[test]
+    fn live_edges_respect_shared_button_sources_and_context_reset() {
+        let (mut app, pad) = edge_app();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+        pad_event(&mut app, pad, GamepadButton::South, true);
+        app.update();
+        let mut state = PadState::default();
+        read_tick(&mut app, &mut state);
+        pad_event(&mut app, pad, GamepadButton::South, false);
+        app.update();
+        read_tick(&mut app, &mut state);
+        assert_eq!(state.released & button::CROSS, 0, "keyboard still holds jump");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Space);
+        pad_event(&mut app, pad, GamepadButton::South, true);
+        pad_event(&mut app, pad, GamepadButton::South, false);
+        app.update();
+        let raw = app.world().resource::<PadFrame>().0;
+        let mut edges = app.world_mut().resource_mut::<TickButtons>();
+        edges.set_enabled(false, raw); // Menu/fly/scene/loading takes ownership.
+        edges.set_enabled(true, raw);
+        assert_eq!(edges.next_tick(raw).buttons, 0, "no stale action after resuming");
+    }
 
     #[test]
     fn handheld_exit_waits_for_card_and_keeps_the_fallback() {

@@ -1,5 +1,22 @@
 # Current Linux/Codex handoff
 
+**Input-loss fix under native validation, November12:** User reports missed
+double jumps and perceived50 ms lag. Root reproduced loss in final-held-state
+per-render sampling; focused raw-Bevy-event regression tests7/7 plus deterministic
+filter test1/1 pass. Ordinary gameplay now buffers each button's ordered edges
+and consumes only on actual ticks, keeping raw menu/media behavior unchanged;
+loading/fade/context resets prevent stale replay. Original jump rules unchanged.
+On installed ec53, the isolated real-evdev Novalis pulse test registered6 first
+jumps but only2 double jumps from6 attempts. ARM build
+`20261112T061734Z-build-d2665936b80d` passed. Next is fixed-candidate delta deploy
+fromec53, repeat the exact pulse test and install with preserved settings ifclean.
+Details: [input investigation](../plan/handheld-input-latency-2026-11-12.md).
+No claim yet about physical button-to-panel latency; opt-in timestamped edge
+traces separate collection/consumption from rendering. No runtime rebuild or
+game-data verification. Current device helpers/evidence are in
+`work/handheld/input-latency/` and `work/handheld/native-pipeline-experiments/`.
+
+
 **Framebuffer experiments completed, November 12: do not promote globally.**
 Preserved installed Swingshot-fixed ec53. A synchronous diagnostic measured 946
 successful pans averaging 9.293 ms without ptrace. Existing backing supports six
