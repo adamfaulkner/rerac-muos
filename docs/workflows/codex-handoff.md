@@ -1,5 +1,27 @@
 # Current Linux/Codex handoff
 
+**Framebuffer experiments completed, November 12: do not promote globally.**
+Preserved installed Swingshot-fixed ec53. A synchronous diagnostic measured 946
+successful pans averaging 9.293 ms without ptrace. Existing backing supports six
+slots; three-slot sync was neutral and N3/Q1 async regressed Novalis. N4/Q2 async
+was then compared with matched four-slot synchronous controls on four planets:
+Novalis 27.227→27.782 FPS (p95 53.553→44.876 ms); Veldin intro+gameplay
+28.362→27.094 (56.299→56.910); Gaspar 26.326→25.708 (52.702→49.844);
+Pokitaru 28.963→30.266 (49.603→38.442). Measured game clocks remain about
+59.6–60.0 Hz. This is scene-dependent, not a global >30 FPS win.
+
+All images/lifecycles were clean; completed physical pans matched successful
+swaps/enqueues. Every test restored original virtual 640×960 geometry and its
+exact SD2 wrapper was collected and cleaned. Ports, saves/preferences, shared
+runtime and retained ec53/b4cfa/70f game candidates are unchanged. No game
+rebuild, runtime-image transfer, data verification or extra release deployment.
+Keep the experimental three/four-buffer supervisor and strict async shim under
+`tools/handheld/probes/` for reference; they are not loaded by installed Ports.
+See [design, complete results and reproduction](../plan/framebuffer-flip-experiments-2026-11-12.md).
+Next throughput work should focus elsewhere; do not repeat this batch or try
+larger queues without new evidence. Scene-specific use would need repeatable
+benefit and input-latency assessment. Volume investigation remains deferred.
+
 **Swingshot crash fixed and installed, November 12:** Commit `b616894`
 replaces the rope's StandardMaterial with a dedicated unlit texture shader.
 The previous runtime `unlit` flag still compiled PBR shadow sampling; Mali
