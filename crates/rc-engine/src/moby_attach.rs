@@ -66,6 +66,10 @@ use crate::moby_anim::MobyAnim;
 use crate::moby_render::{self, ExtraMobys, MobyMaterial, MobyOcclusion};
 use anyhow::{anyhow, Context, Result};
 use bevy::prelude::*;
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError};
+use bevy::shader::ShaderRef;
 use crate::render_data::ShaderBuffer;
 use rc_formats::gadget;
 use rc_formats::moby::LevelMobyClass;
@@ -202,6 +206,7 @@ pub struct MobyAttachPlugin;
 
 impl Plugin for MobyAttachPlugin {
     fn build(&self, app: &mut App) {
+        app.add_plugins(MaterialPlugin::<RopeMaterial>::default());
         // Setup in the first PreUpdate: after moby_render's Startup spawn (MobyOcclusion) and moby_spawn's
         // PostStartup pass (which tags gameplay entities by MeshTag and must not see these).
         app.add_systems(crate::level_switch::LevelUnload, crate::level_switch::remove::<MobyAttach>)
@@ -776,6 +781,35 @@ fn upload(
 // ---------------------------------------------------------------------------------------------------------------
 // The Swingshot's rope (`0x2dba30`, registered for the frame by the hand item's update through `0x21afe0`).
 
+/// A textured unlit strip. StandardMaterial's runtime `unlit` flag still compiles
+/// PBR shadow sampling, which requires GL_EXT_texture_shadow_lod on Mali and
+/// crashes the handheld when the rope first becomes visible.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+struct RopeMaterial {
+    #[texture(0)]
+    #[sampler(1)]
+    texture: Handle<Image>,
+}
+
+impl Material for RopeMaterial {
+    fn vertex_shader() -> ShaderRef { "shaders/swingshot_rope.wgsl".into() }
+    fn fragment_shader() -> ShaderRef { "shaders/swingshot_rope.wgsl".into() }
+    fn alpha_mode(&self) -> AlphaMode { AlphaMode::Blend }
+    fn enable_prepass() -> bool { false }
+    fn enable_shadows() -> bool { false }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialPipelineKey<Self>,
+    ) -> std::result::Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
+        descriptor.primitive.cull_mode = None;
+        Ok(())
+    }
+}
+
 /// The rope's entity and mesh (created on the first frame the level has the effect texture).
 #[derive(Default)]
 struct RopeGfx {
@@ -851,7 +885,7 @@ fn rope_draw(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
-    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut mats: ResMut<Assets<RopeMaterial>>,
 ) {
     let _system_time = crate::performance::system_scope("moby_attach.rope_draw");
     // A runtime level change (crate::level_switch): the rope's entity is gone.
@@ -874,7 +908,7 @@ fn rope_draw(
             ..default()
         });
         let image = images.add(img);
-        let mat = mats.add(StandardMaterial { base_color_texture: Some(image), unlit: true, alpha_mode: AlphaMode::Blend, cull_mode: None, double_sided: true, fog_enabled: false, ..default() });
+        let mat = mats.add(RopeMaterial { texture: image });
         let mesh = meshes.add(rope_mesh(&[]));
         let e = commands
             .spawn((Name::new("Swingshot rope"), Mesh3d(mesh.clone()), MeshMaterial3d(mat), Transform::IDENTITY, Visibility::Hidden, bevy::camera::visibility::NoFrustumCulling))

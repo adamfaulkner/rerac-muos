@@ -4,7 +4,9 @@
 //!
 //! Keep Bevy's exact mesh-view layouts and draw commands, with the actual view
 //! and global uniforms and cached empty resources for unused PBR bindings. This
-//! also supports the game's unlit StandardMaterial (the Swingshot rope).
+//! supplies the view uniforms used by the game's custom unlit materials.
+//! Avoid StandardMaterial on Mali: even `unlit` compiles PBR shadow functions
+//! requiring the unsupported GL_EXT_texture_shadow_lod extension.
 
 use bevy::ecs::schedule::ScheduleCleanupPolicy;
 use bevy::pbr::{MeshPipeline, MeshPipelineViewLayoutKey, MeshViewBindGroup, ViewLightEntities};

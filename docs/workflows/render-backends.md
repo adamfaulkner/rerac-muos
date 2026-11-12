@@ -273,9 +273,11 @@ shadow-array allocation, including its incompatible single-element GL array
 views. The game never spawns Bevy lights or probes; a runtime assertion protects
 that assumption and rejects optional Bevy prepasses and screen effects. The
 game's own shadow-volume, fog, water, lighting and display-blend passes remain
-active. The default Bevy global ambient light is unused; StandardMaterial draws
-must be unlit (the Swingshot rope), also checked at runtime. Other native
-backends retain Bevy's existing view preparation.
+active. The default Bevy global ambient light is unused. The Swingshot rope
+uses a dedicated unlit material: StandardMaterial's runtime `unlit` flag still
+compiles shadow sampling that requires `GL_EXT_texture_shadow_lod`, unsupported
+by the handheld. The existing unlit assertion alone does not establish shader
+compatibility. Other native backends retain Bevy's existing view preparation.
 
 Two focused fixes to the exact locked Naga/wgpu-hal 29.0.4 sources preserve real
 multisampling on GL: unsigned sample-index GLSL emission and correct allocation,

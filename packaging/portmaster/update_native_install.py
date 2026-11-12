@@ -3,6 +3,8 @@
 Read a small JSON payload from stdin; print a before/after receipt for host
 retention. The game/runtime releases must already be deployed. No data scan,
 runtime-image transfer, save migration or brightness change is performed.
+Set preserve_settings=true for a bug-fix update that keeps all existing game
+preferences and performance configuration; unchanged files are not rewritten.
 """
 import fcntl
 import json
@@ -33,8 +35,12 @@ def native_settings(text):
 
 def main():
     payload = json.load(sys.stdin)
-    if set(payload) != {'expected_executable', 'executable', 'sha256', 'launcher', 'readme'}:
+    required = {'expected_executable', 'executable', 'sha256', 'launcher', 'readme'}
+    if set(payload) not in (required, required | {'preserve_settings'}):
         raise ValueError('Unexpected update payload')
+    preserve_settings = payload.get('preserve_settings', False)
+    if not isinstance(preserve_settings, bool):
+        raise ValueError('preserve_settings must be a boolean')
     for key in ('expected_executable', 'executable'):
         if not re.fullmatch(r'/mnt/sdcard/rerac/lab/releases/sha256-[a-f0-9]{64}/rerac\.aarch64', payload[key]):
             raise ValueError('Expected published SD2 game release')
@@ -64,15 +70,18 @@ def main():
         config['request']['executable'] = payload['executable']
         config['request']['executable_sha256'] = payload['sha256']
         performance = config['request']['game']['performance']
-        performance.update(height=480, aa='off', minimal_detail=False, audio=True)
+        if not preserve_settings:
+            performance.update(height=480, aa='off', minimal_detail=False, audio=True)
         after = {'installation.json': json.dumps(config, indent=2) + '\n',
-                 'settings.toml': native_settings(before['settings.toml'] or ''),
                  'rerac_port.py': payload['launcher'], 'README.md': payload['readme']}
+        if not preserve_settings:
+            after['settings.toml'] = native_settings(before['settings.toml'] or '')
         compile(after['rerac_port.py'], str(PORT / 'rerac_port.py'), 'exec')
         # Stage all small files first, then publish the executable selection last.
         staged = []
         try:
             for name, text in after.items():
+                if text == before[name]: continue
                 target = PORT / (name + '.native-update.tmp')
                 with target.open('x') as output:
                     output.write(text)
@@ -80,7 +89,8 @@ def main():
                     os.fsync(output.fileno())
                 staged.append(target)
             for name in ('settings.toml', 'rerac_port.py', 'README.md', 'installation.json'):
-                os.replace(PORT / (name + '.native-update.tmp'), PORT / name)
+                if name in after and after[name] != before[name]:
+                    os.replace(PORT / (name + '.native-update.tmp'), PORT / name)
         finally:
             for path in staged:
                 if path.exists(): path.unlink()
