@@ -1,5 +1,38 @@
 # Current Linux/Codex handoff
 
+**Swingshot crash fixed and installed, November 12:** Commit `b616894`
+replaces the rope's StandardMaterial with a dedicated unlit texture shader.
+The previous runtime `unlit` flag still compiled PBR shadow sampling; Mali
+rejected `GL_EXT_texture_shadow_lod`, invalidated the pipeline and exited.
+See [root cause and reproduction](../plan/swingshot-render-crash-2026-11-12.md).
+
+Normal **Ports → ReRAC** now selects release
+`ec53fde18954c7703ea3650adf77638f7738b4b633c68ce7a196b13d1fe135b9`.
+Local GLES frame-120 capture visibly shows an attached rope. Actual Mali
+Aridia swinging and pulling runs both completed with clean lifecycle and no
+shader/render errors; their final captures are post-use, not held-rope proof.
+Ten-second diagnostic samples: swing 25.53 FPS / 53.35 game Hz; pull 25.33 FPS /
+60.02 game Hz. This fixes the crash; it makes no new performance guarantee.
+
+ARM build `20261112T044331Z-build-d9a599e2a20c` passed; delta deployment
+`20261112T044912Z-deploy-2dfb0b5a843a` reused b4cfa and the existing runtime.
+Guarded retention `20261112T044540Z-guarded-retention-6235c7c878cc` removed only
+oldest 00071. SD2 retains new ec53 plus b4cfa and 70f backups. Both exact test
+run directories were collected and cleaned; device left idle at launcher.
+User saves, brightness, graphics preferences and performance settings preserved.
+Installation receipt (small-file before/after backup):
+`work/handheld/native-pipeline-experiments/swingshot-install-20261112T045430Z/receipt.json`.
+Evidence: `work/handheld/swingshot-crash/20261112T043050Z/` (original crash),
+`20261112T043257Z-host-rope/` (local capture), and native-pipeline-experiments
+`swingshot-20261112-swing` / `swingshot-20261112-pull` (Mali runs).
+
+Prepared replay helpers remain under `work/handheld/native-pipeline-experiments/`:
+`queue_swingshot.py`, existing collect/cleanup, `swingshot-candidate.json`.
+`install_swingshot.py` was a one-shot installer expecting old b4cfa; do not
+rerun it after promotion. The tracked updater supports `preserve_settings=true`
+for future bugfix-only updates. Next is user playtesting, then the previously
+deferred framebuffer investigation. Do not repeat dataset verification.
+
 **Playable native update installed, November 12:** Normal muOS **Ports → ReRAC**
 now selects release `b4cfa466c94dc476a9546c55ac1f840797c38a323f9ac0a2b943f5eb343c3def`
 from playable commit `5f0240e` (experiment commit `ce08363`). Native 640×480,
