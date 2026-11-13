@@ -1,5 +1,21 @@
 # Current Linux/Codex handoff
 
+**Emergency exit implementation, November 13 — LOCAL ONLY, not installed.**
+User reports Menu+Start can hang indefinitely and explicitly wants external
+immediate SIGKILL. They cannot recover a failed device test right now. Root
+implemented firmware-key polling in the independent application supervisor,
+disabling the engine shortcut only for that supervised muOS launch. Kill targets
+the owned unreaped game group; worker/guardian survive for cleanup. Post-kill
+application/compositor/mount-net waits are bounded; repeated signals do not
+extend the guardian deadline. No automatic reboot is implemented.
+See [design, limits and local tests](../plan/handheld-emergency-exit-2026-11-13.md).
+Local emergency tests9/9 and focused existing ownership tests3/3 passed;
+evidence is in work/emergency-exit-20261113/. Code review completed.
+The existing installed d5420 runtime has NOT been patched or fault-tested.
+Future native acceptance should update only small Python runtime helpers, reuse
+all game/runtime images, isolate saves, and preserve the known-good installation.
+Do not initiate a physical hang/reboot test while the user cannot recover it.
+
 **Production update installed, November 13, 06:17 UTC.**
 Ports → ReRAC selects release
 `d5420a82888d3d1017ac6b508eb201f4fbb30a57fd81c5832c6a7c5e239bec0f`,

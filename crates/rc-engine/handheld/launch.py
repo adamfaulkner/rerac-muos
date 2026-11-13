@@ -6,6 +6,7 @@ application process inside its disposable namespaces. No shell wrapper runs.
 """
 
 import hashlib
+import fcntl
 from contextlib import nullcontext
 import json
 import os
@@ -16,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 import client
 import foreground
@@ -121,6 +123,76 @@ def parent_death(parent):
         os._exit(125)
 
 
+class EmergencyKeys:
+    """Observe the pinned built-in pad without grabbing input from the game.
+
+    These are muOS-Keys Linux codes, not the standard BTN_MODE/START names:
+    the firmware maps guide/start to 312/311 (see test_client.py).
+    """
+    MENU, START = 312, 311
+
+    def __init__(self):
+        devices = [p for p in Path('/sys/class/input').glob('event*')
+                   if (p / 'device/name').read_text().strip() == 'muOS-Keys']
+        if len(devices) != 1:
+            raise RuntimeError('Emergency exit requires the built-in muOS-Keys controller')
+        self.fd = os.open('/dev/input/' + devices[0].name,
+                          os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        self.armed = False
+        self.requested = False
+
+    def pressed(self):
+        held = bytearray(96)
+        # EVIOCGKEY: snapshot avoids stale events and SYN_DROPPED recovery.
+        fcntl.ioctl(self.fd, 0x80000000 | (len(held) << 16) | (ord('E') << 8) | 0x18, held, True)
+        menu = bool(held[self.MENU // 8] & (1 << (self.MENU % 8)))
+        start = bool(held[self.START // 8] & (1 << (self.START % 8)))
+        # Do not inherit a launch chord held before the supervisor was ready.
+        if not menu and not start:
+            self.armed = True
+        return self.armed and menu and start
+
+    def close(self):
+        os.close(self.fd)
+
+
+def kill_application(process, timeout=2):
+    """Kill our unreaped session leader/group; never signal a discovered PID.
+
+    The worker is single-threaded and is the only reaper, so the child PID/group
+    cannot be reused between poll and killpg. Keep the worker/guardian alive.
+    """
+    if process.poll() is not None:
+        return process.returncode
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    # A kernel-uninterruptible child may survive SIGKILL. Report, never hang.
+    return process.wait(timeout=timeout)
+
+
+def wait_application(process, keys, root):
+    if keys is None:
+        return process.wait()
+    while process.poll() is None:
+        if keys.pressed():
+            # Write the receipt AFTER kill: SD-card I/O must not delay the signal.
+            keys.requested = True
+            failure = None
+            try:
+                return kill_application(process)
+            except BaseException as error:
+                failure = type(error).__name__ + ': ' + str(error)
+                raise
+            finally:
+                record(root / 'emergency-exit.json', {'requested_signal': 'SIGKILL', 'pid': process.pid,
+                       'exit_code': process.returncode, 'error': failure,
+                       'scope': 'owned application process group'})
+        time.sleep(0.02)
+    return process.returncode
+
+
 def stop_owned(child, *, grace):
     if child is None or child.poll() is not None:
         return False
@@ -135,8 +207,7 @@ def stop_owned(child, *, grace):
         child.wait(timeout=grace)
         return False
     except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGKILL)
-        child.wait()
+        kill_application(child)
         return True
 
 
@@ -224,14 +295,20 @@ def worker(request, device, memory_directory=None):
             if request.get('pgo_directory') is not None:
                 application_env['LLVM_PROFILE_FILE'] = '/tmp/rr-pgo/game.profraw'
             arguments = [request['executable'], *request['arguments']]
-            record(root / 'client-command.json', {'argv': arguments, 'display': display, 'graphics': request['graphics'], 'environment': {key: value for key, value in application_env.items() if key.startswith(('RC_', 'WGPU_', 'CRUSTY_', 'SDL_', 'XDG_', 'PIPEWIRE_')) or key in ['HOME', 'TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'DISPLAY', 'WAYLAND_DISPLAY', 'LC_ALL', 'XLOCALEDIR', 'RUST_LOG']}})
             process, status, error = None, None, None
+            keys = None
             try:
+                if request.get('interactive') and request.get('platform_profile') == client.MUOS_PROFILE:
+                    keys = EmergencyKeys()
+                    # Only the external supervisor owns the force-quit chord.
+                    # Normal in-game menu quitting still uses graceful AppExit.
+                    application_env['RC_HANDHELD_EXIT_CHORD'] = '0'
+                record(root / 'client-command.json', {'argv': arguments, 'display': display, 'graphics': request['graphics'], 'environment': {key: value for key, value in application_env.items() if key.startswith(('RC_', 'WGPU_', 'CRUSTY_', 'SDL_', 'XDG_', 'PIPEWIRE_')) or key in ['HOME', 'TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'DISPLAY', 'WAYLAND_DISPLAY', 'LC_ALL', 'XLOCALEDIR', 'RUST_LOG']}})
                 with (root / 'client.log').open('xb') as log:
                     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                     process = subprocess.Popen(arguments, env=application_env, cwd=root / 'tmp', stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                     record(root / 'client-process.json', {'pid': process.pid, 'argv': arguments})
-                    status = process.wait()
+                    status = wait_application(process, keys, root)
                     if request.get('pgo_directory') is not None and status == 0:
                         profile = Path('/tmp/rr-pgo/game.profraw')
                         if profile.is_symlink() or not profile.is_file() or profile.stat().st_size == 0:
@@ -241,8 +318,12 @@ def worker(request, device, memory_directory=None):
                 error = type(failure).__name__ + ': ' + str(failure)
                 raise
             finally:
-                forced = stop_owned(process, grace=2)
-                record(root / 'client-exit.json', {'exit_code': process.returncode if process is not None else None, 'forced': forced, 'error': error})
+                if keys is not None:
+                    keys.close()
+                emergency = keys is not None and keys.requested
+                forced = True if emergency else stop_owned(process, grace=2)
+                record(root / 'client-exit.json', {'exit_code': process.returncode if process is not None else None, 'forced': forced, 'error': error,
+                       'emergency_exit': (root / 'emergency-exit.json').is_file()})
             return status if status >= 0 else 128 - status
 
         return weston.server(argv, env, root, application, context, [request['seatd']])

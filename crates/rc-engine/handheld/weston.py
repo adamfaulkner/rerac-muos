@@ -102,7 +102,7 @@ def stop(child, leader):
         return {'exit_code': child.returncode, 'forced': False}
     except subprocess.TimeoutExpired:
         os.killpg(child.pid, signal.SIGKILL)
-        child.wait()
+        child.wait(timeout=2)
         return {'exit_code': child.returncode, 'forced': True}
 
 
@@ -136,7 +136,7 @@ def compositor(arguments, env, output, client, context):
             if leader is None:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
+                    child.wait(timeout=2)
                 shutdown = {'exit_code': child.returncode, 'forced': True}
             else:
                 shutdown = stop(child, leader)
@@ -173,7 +173,7 @@ def server(arguments, env, output, client, context, seat_arguments):
             if leader is None:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
+                    child.wait(timeout=2)
                 shutdown = {'exit_code': child.returncode, 'forced': True}
             else:
                 shutdown = stop(child, leader)

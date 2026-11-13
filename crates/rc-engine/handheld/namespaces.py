@@ -174,7 +174,8 @@ def _run_mount_net(body, before):
                 os.kill(child, signal.SIGKILL if orphaned else signum)
             except ProcessLookupError:
                 pass
-            deadline = time.monotonic() + (0 if orphaned else 10)
+            if deadline is None:
+                deadline = time.monotonic() + (0 if orphaned else 10)
 
     signals = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
@@ -240,10 +241,13 @@ def _run_mount_net(body, before):
     try:
         if os.read(reader, 1) != b'R':
             raise RuntimeError('Owned worker failed before guardian handshake')
+        killed_at = None
         while os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-            if deadline is not None and time.monotonic() >= deadline:
+            if killed_at is not None and time.monotonic() >= killed_at + 2:
+                raise RuntimeError('Owned worker survived SIGKILL; kernel recovery may be required')
+            if killed_at is None and deadline is not None and time.monotonic() >= deadline:
                 os.kill(child, signal.SIGKILL)
-                deadline = None
+                killed_at = time.monotonic()
             time.sleep(0.01)
         active = False
         _, value = os.waitpid(child, 0)
