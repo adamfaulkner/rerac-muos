@@ -37,7 +37,7 @@ pub(crate) fn planet_policy() -> Option<PlanetPolicy> {
     PLANET_POLICY.get().copied().flatten()
 }
 
-const OPTIONS: [(&str, &str); 33] = [
+const OPTIONS: [(&str, &str); 34] = [
     ("framebuffer_cache", "WGPU_GLES_FRAMEBUFFER_CACHE"),
     ("skip_empty_command_buffers", "WGPU_GLES_SKIP_EMPTY"),
     ("split_world_alpha", "RC_WORLD_ALPHA_SPLIT"),
@@ -71,11 +71,13 @@ const OPTIONS: [(&str, &str); 33] = [
     ("half_rate_sea_animation", "RC_HALF_RATE_SEA_ANIMATION"),
     ("native_frame_alias", "RC_NATIVE_FRAME_ALIAS"),
     ("opaque_terrain_split", "RC_TFRAG_OPAQUE_SPLIT"),
+    ("opaque_prop_split", "RC_TIE_OPAQUE_SPLIT"),
 ];
 
 #[cfg(feature = "vertex-data-textures")]
 fn default_profile_value(variable: &str, enabled: bool, planet_policy: bool) -> &'static str {
-    if matches!(variable, "RC_TFRAG_FIXED_LOD1" | "RC_WORLD_INDEX_FRESH" | "RC_PARALLEL_POSES") && !enabled && planet_policy { "auto" }
+    if variable == "RC_TIE_OPAQUE_SPLIT" && enabled { "auto" }
+    else if matches!(variable, "RC_TFRAG_FIXED_LOD1" | "RC_WORLD_INDEX_FRESH" | "RC_PARALLEL_POSES") && !enabled && planet_policy { "auto" }
     else if enabled { "1" } else { "0" }
 }
 
@@ -88,7 +90,7 @@ fn parse(text: &str) -> Result<[bool; OPTIONS.len()]> {
         let (key, value) = line.split_once('=').context("Renderer profile expects key = value")?;
         let (key, value) = (key.trim(), value.trim());
         if key == "schema" {
-            ensure!(!schema && value == "25", "Expected one renderer profile schema = 25");
+            ensure!(!schema && value == "26", "Expected one renderer profile schema = 26");
             schema = true;
             continue;
         }
@@ -179,7 +181,7 @@ pub(crate) fn continuous_window_updates(app: &mut bevy::prelude::App) {
 mod tests {
     use super::*;
     const PROFILE: &str = include_str!("../assets/handheld-render.cfg");
-    const VALID: &str = "schema = 25\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\nsparse_actor_uploads = false\nmatrix_rotation_cache = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nfixed_baked_props = false\nreduced_world_detail = false\nminimal_world_detail = false\nfixed_baked_terrain_lod1 = false\nhalf_emitter_density = false\nhalf_rate_sea_animation = false\nnative_frame_alias = true\nopaque_terrain_split = true\n";
+    const VALID: &str = "schema = 26\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\nsparse_actor_uploads = false\nmatrix_rotation_cache = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nfixed_baked_props = false\nreduced_world_detail = false\nminimal_world_detail = false\nfixed_baked_terrain_lod1 = false\nhalf_emitter_density = false\nhalf_rate_sea_animation = false\nnative_frame_alias = true\nopaque_terrain_split = true\nopaque_prop_split = true\n";
 
     #[test]
     fn planet_policy_rejects_invalid_masks_and_resolves_each_level() {
@@ -206,6 +208,8 @@ mod tests {
         assert_eq!(default_profile_value("RC_PARALLEL_POSES", false, true), "auto");
         assert_eq!(default_profile_value("RC_PARALLEL_POSES", false, false), "0");
         assert_eq!(default_profile_value("RC_WORLD_SPATIAL", false, true), "0");
+        assert_eq!(default_profile_value("RC_TIE_OPAQUE_SPLIT", true, true), "auto");
+        assert_eq!(default_profile_value("RC_TIE_OPAQUE_SPLIT", false, true), "0");
     }
 
     #[test]
@@ -218,10 +222,10 @@ mod tests {
 
     #[test]
     fn malformed_profiles_fail_before_app_initialization() {
-        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 25"] {
+        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 26"] {
             assert!(parse(&format!("{VALID}\n{extra}\n")).is_err());
         }
-        assert!(parse(&VALID.replace("schema = 25", "schema = 99")).is_err());
+        assert!(parse(&VALID.replace("schema = 26", "schema = 99")).is_err());
         assert!(parse(&VALID.replace("cpu_staging = true", "cpu_staging = perhaps")).is_err());
         assert!(parse(&VALID.replace("cpu_staging = true", "")).is_err());
     }

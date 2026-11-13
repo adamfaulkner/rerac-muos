@@ -431,7 +431,7 @@ fn report_allocations(assets: Res<RenderAssets<GpuVertexData>>, mut previous: Lo
         if let GpuVertexData::Texture { extent, byte_len, slots, .. } = data {
             counts.0 += 1;
             counts.1 += *byte_len as u64;
-            counts.2 += u64::from(extent.width) * u64::from(extent.height) * 16 * slots.len() as u64;
+            counts.2 += u64::from(extent.width) * u64::from(extent.height) * 16 * slots.len().max(1) as u64;
         }
     }
     if *previous != Some(counts) {
@@ -550,11 +550,17 @@ impl RenderAsset for GpuVertexData {
         let sparse = source.sparse_texture && data.len() <= SNAPSHOT_LIMIT && data.len().is_multiple_of(16);
         let slot_count = if sparse { usize::from(source.texture_slots.max(1)) } else { 1 };
         let (mut slots, cursor) = match previous {
-            Some(Self::Texture { extent: old, slots, cursor, .. }) if *old == extent && slots.len() <= slot_count =>
+            Some(Self::Texture { extent: old, slots, cursor, .. }) if slot_count > 1 && *old == extent && !slots.is_empty() && slots.len() <= slot_count =>
                 (slots.clone(), (cursor + 1) % slot_count),
             _ => (Vec::new(), 0),
         };
-        let old_slot = slots.get(cursor).cloned();
+        let old_slot = if slot_count == 1 {
+            match previous {
+                Some(Self::Texture { texture, view, extent: old, snapshot, .. }) if *old == extent =>
+                    Some(TextureSlot { texture: texture.clone(), view: view.clone(), snapshot: snapshot.clone() }),
+                _ => None,
+            }
+        } else { slots.get(cursor).cloned() };
         let (texture, view) = match old_slot.as_ref() {
             Some(slot) => (slot.texture.clone(), slot.view.clone()),
             _ => {
@@ -627,8 +633,12 @@ impl RenderAsset for GpuVertexData {
         let byte_len = data.len();
         let snapshot = if sparse { streamed.or_else(|| owned_data.take().map(|data| Arc::new(UploadSnapshot(data, None, None)))) }
             else { if previous.is_some() { if let Some(data) = owned_data.take() { recycle_upload_bytes([data]); } } None };
-        let slot = TextureSlot { texture: texture.clone(), view: view.clone(), snapshot: snapshot.clone() };
-        if cursor == slots.len() { slots.push(slot); } else { slots[cursor] = slot; }
+        // The ordinary path retains its original single texture/snapshot and
+        // does not allocate or clone a slot vector for every asset update.
+        if slot_count > 1 {
+            let slot = TextureSlot { texture: texture.clone(), view: view.clone(), snapshot: snapshot.clone() };
+            if cursor == slots.len() { slots.push(slot); } else { slots[cursor] = slot; }
+        }
         Ok(Self::Texture { texture, view, extent, byte_len, snapshot, slots, cursor })
     }
 }

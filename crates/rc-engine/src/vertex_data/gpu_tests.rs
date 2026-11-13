@@ -402,9 +402,10 @@ fn check_integer_updates(texture_slots: u8) {
         assert_eq!(bound_view.id(), view.id(), "material helper must bind the selected slot");
         if let GpuVertexData::Texture { slots, cursor, .. } = &prepared {
             assert!(slots.len() <= usize::from(texture_slots.max(1)));
-            assert_eq!(slots[*cursor].texture.id(), texture.id());
-            assert_eq!(slots[*cursor].snapshot.as_ref().map(|s| s.0.as_slice()),
-                bytes.len().is_multiple_of(16).then_some(bytes.as_slice()));
+            if texture_slots > 1 && bytes.len().is_multiple_of(16) {
+                assert_eq!(slots[*cursor].texture.id(), texture.id());
+                assert_eq!(slots[*cursor].snapshot.as_ref().map(|s| s.0.as_slice()), Some(bytes.as_slice()));
+            } else { assert!(slots.is_empty(), "ordinary updates must not allocate a slot vector"); }
         }
         assert_eq!(extent.width, if count == 37 { 16 } else { 2048 });
         assert_eq!(extent.height, if count == 37 { 1 } else { 2 });

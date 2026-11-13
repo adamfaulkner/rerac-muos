@@ -101,3 +101,76 @@ unchanged during Cargo runs, finish exact cleanup before next device ticket,
 and expand only a useful Gaspar candidate to four-planet coverage. Do not repeat
 passing checks unless relevant code changes. The separate workflow advisor
 suggested process changes only, not renderer algorithms.
+
+## First native screen: Gaspar
+
+Frozen candidate: `work/handheld/20261113T153501Z-build-6def782d183f/candidate`,
+release4451df46a9e3981b12ae02e607068f7ed97f7ac78877371e294a66e50f6e7280.
+Build passed; deployment20261113T154218Z-deploy-07dd56a8c0b9 transferred13,002,415
+bytes using d5420 as delta base and reused the runtime. Guarded retention
+20261113T154200Z-guarded-retention-e4d989fbcc4d removed only ec53; d5420 and e4
+remain as backups. The installed Ports selection remains d5420 during tests.
+
+| Gaspar variant | FPS | p95 ms | Game Hz |
+|---|---:|---:|---:|
+| Ordinary control | 27.795 | 50.638 | 60.024 |
+| Exact opaque props | 28.320 | 47.670 | 60.038 |
+| One palette slot + refresh | 28.273 | 52.541 | 60.010 |
+| Three palette slots + refresh | 27.916 | 51.023 | 60.030 |
+
+All four completed unforced with clean runtime/memory and intact640×480 frames.
+Each exact SD2 run was removed after collection. First cleanup refused the new
+name because the inner allowlist had not been extended with the host wrapper;
+root added only the four-level×five-mode explicit names, retaining all guards,
+and cleanup was retried without repeating the benchmark.
+
+**Reject palette rotation for this batch.** It does not beat its matched rebind
+control and improves ordinary mean by only0.4%, with worse p95. Do not run a
+combined variant or enable rotation in production. This is a negative result
+for this implementation/workload, not proof that no texture hazard exists.
+The ordinary uploader was subsequently restored to keep its single texture and
+snapshot directly, avoiding slot-vector allocation/cloning when rotation is off.
+The opt-in prototype and regression remain available for future evidence.
+
+Prop classification moves185,912 triangles to exact opaque and keeps19,712 mixed
+(allLODs, not per-frame submission counts). Vertices remain172,751, but spatial
+prop draws increase116→164. The1.9% mean gain alone is inconclusive, especially
+because the refresh-only control shows a similarly small variation. Continue
+other three scene pairs before deciding; review p95 and images as well as mean.
+
+## Four-scene prop result and production selection
+
+| Scene | Control FPS | Props FPS | Control p95 ms | Props p95 ms | Control / props Game Hz |
+|---|---:|---:|---:|---:|---:|
+| Veldin00 (opening + gameplay) | 27.047 | 32.672 | 55.792 | 45.561 | 59.024 / 59.515 |
+| Novalis01 | 28.628 | 28.710 | 49.003 | 47.851 | 60.019 / 59.984 |
+| Gaspar09 | 27.795 | 28.320 | 50.638 | 47.670 | 60.024 / 60.038 |
+| Pokitaru11 | 30.946 | 31.218 | 39.307 | 40.250 | 59.627 / 59.637 |
+
+All eight runs completed cleanly and each exact disposable SD2 directory was
+removed after collection. Captures retain the expected scenes and cutouts. These
+are30-second sampled routes, not whole-planet minima or full-game qualification.
+The long tails are not eliminated: Veldin's props run max115ms and Pokitaru's
+max256ms remain despite improved/adequate mean throughput.
+
+**Select only Veldin.** Its20.8% mean and18.3% p95 gains are large enough to
+justify final-artifact confirmation. Novalis+0.29%, Gaspar+1.9%, and Pokitaru
++0.88% do not establish useful mean gains; Pokitaru's p95 gets worse. Do not
+enable globally or add more geometry/neighbor-merging experiments to this batch.
+Schema26 adds opaque_prop_split=true, which resolves to RC_TIE_OPAQUE_SPLIT=auto.
+The automatic policy selects level0 only; explicit1 retains the all-scene
+experiment, while0 disables it. Fixed baked geometry remains required.
+
+Production candidate differences from measured4451: selective profile/policy,
+and removal of unused slot-vector allocation from ordinary vertex-data uploads.
+The latter passed both exact GPU readbacks again (vertex-data-gpu-post-no-slot.log
+and rotating-palette-gpu-post-no-slot.log). No palette rotation, extra frame
+queue, new visual reduction, control/physics change, or new runtime is selected.
+Existing local-only emergency-supervisor work remains outside this installation.
+Final acceptance uses same-artifact Veldin finalcontrol (explicit0) versus
+production (no prop override, testing actual profile) before updating Ports.
+
+Workflow checkpoint16:01UTC: device sequence is the critical path; no extra
+coordination or broad tests would shorten it. Host GPU checks overlapped device
+runs. Freeze once, make one final build, and use one exact-artifact paired check;
+keep cleanup names in both allowlists before queueing new variants.

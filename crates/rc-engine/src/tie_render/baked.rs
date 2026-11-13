@@ -14,6 +14,16 @@ struct Batch {
     meshopt_eligible: Vec<bool>,
 }
 
+fn opaque_split_policy(level: u32, option: Option<&str>) -> bool {
+    match option {
+        Some("1") => true,
+        // Four-scene screening found a clear gain on Veldin. Keep neutral
+        // scenes on their existing batching path; explicit experiments override.
+        Some("auto") => level == 0,
+        _ => false,
+    }
+}
+
 /// Fixed baked vertices use only their selected color slot. The atlas range
 /// covers every source mip; unknown layers and any non-128 alpha stay tested.
 fn exact_opaque_triangle(triangle: &[u32], info: &[u32], meta: &[u32], palette: &[[u8; 4]], layers: &[bool; 256]) -> bool {
@@ -257,7 +267,7 @@ pub(super) fn spawn(
     let narrow = fixed && narrow_indices_policy(level.particles.level,
         std::env::var("RC_FIXED_PROP_U16_INDICES").ok().as_deref(),
         std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"));
-    let opaque_split = fixed && std::env::var("RC_TIE_OPAQUE_SPLIT").as_deref() == Ok("1");
+    let opaque_split = fixed && opaque_split_policy(level.particles.level, std::env::var("RC_TIE_OPAQUE_SPLIT").ok().as_deref());
     let mut opaque_layers = [false; 256];
     for entry in atlas.entries.values() {
         opaque_layers[(entry.bits & 255) as usize] = entry.alpha == AlphaRange::OPAQUE;
@@ -477,6 +487,16 @@ pub(super) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_prop_auto_policy_only_selects_measured_winner() {
+        for level in 0..19 {
+            assert_eq!(opaque_split_policy(level, Some("auto")), level == 0);
+            assert!(opaque_split_policy(level, Some("1")));
+            assert!(!opaque_split_policy(level, Some("0")));
+            assert!(!opaque_split_policy(level, None));
+        }
+    }
 
     #[test]
     fn opaque_props_require_every_texture_and_color_to_be_exact() {
