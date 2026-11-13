@@ -741,6 +741,26 @@ pub fn write_point_light(rec: &mut [u8], merged: Option<([f32; 3], [f32; 3])>) -
     changed
 }
 
+#[cfg(feature = "vertex-data-textures")]
+fn palette_texture_slots() -> u8 {
+    match std::env::var("RC_PALETTE_TEXTURE_SLOTS").ok().as_deref() {
+        Some("1") => 1, Some("3") => 3, _ => 0,
+    }
+}
+
+/// Texture views rotate in PrepareAssets. Re-extract the materials using this
+/// palette so PrepareMaterials binds this frame's selected view. Slot1 is the
+/// matched rebind-overhead control; other actor sets and materials stay intact.
+#[cfg(feature = "vertex-data-textures")]
+fn refresh_palette_materials(anim: Option<Res<moby_anim::MobyAnim>>,
+    mut materials: ResMut<Assets<MobyMaterial>>, mut metal: ResMut<Assets<MobyMetalMaterial>>) {
+    let Some(anim) = anim else { return };
+    let ids: Vec<_> = materials.iter().filter_map(|(id, m)| (m.palette == anim.palette).then_some(id)).collect();
+    for id in ids { let _ = materials.get_mut(id); }
+    let ids: Vec<_> = metal.iter().filter_map(|(id, m)| (m.palette == anim.palette).then_some(id)).collect();
+    for id in ids { let _ = metal.get_mut(id); }
+}
+
 pub struct MobyRenderPlugin;
 
 impl Plugin for MobyRenderPlugin {
@@ -760,6 +780,15 @@ impl Plugin for MobyRenderPlugin {
 
             // After moby_attach's PostUpdate upload of the extra records (read here).
             .add_systems(Last, update_extra_metal);
+        #[cfg(feature = "vertex-data-textures")]
+        if palette_texture_slots() != 0 {
+            app.add_systems(PostUpdate, refresh_palette_materials.before(bevy::asset::AssetEventSystems));
+            use bevy::render::{Render, RenderApp, render_asset::prepare_assets, erased_render_asset::prepare_erased_assets};
+            app.sub_app_mut(RenderApp).add_systems(Render,
+                (|| {}).after(prepare_assets::<crate::vertex_data::GpuVertexData>)
+                    .before(prepare_erased_assets::<MeshMaterial3d<MobyMaterial>>)
+                    .before(prepare_erased_assets::<MeshMaterial3d<MobyMetalMaterial>>));
+        }
         if reduce_kalebo_traffic() {
             app.add_systems(PostUpdate, hide_kalebo_traffic_meshes
                 .after(update_moby_occlusion)
@@ -1305,6 +1334,8 @@ fn spawn_mobys(
     let mut palette_source = ShaderBuffer::new(&moby_anim::identity_palette(palette_len), RenderAssetUsages::default());
     #[cfg(feature = "vertex-data-textures")]
     if std::env::var("RC_SPARSE_PALETTE_UPLOADS").as_deref() == Ok("1") { palette_source.enable_sparse_texture_updates(); }
+    #[cfg(feature = "vertex-data-textures")]
+    palette_source.set_texture_slots(palette_texture_slots());
     let palette = buffers.add(palette_source);
     let table_bytes: Vec<u8> = match &m.lighting {
         Some(l) => l.table.0.iter().flatten().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2049,6 +2080,36 @@ mod tests {
         assert_eq!(&record[64..192], &eager[64..192], "unchanged lighting is retained");
         assert_eq!(&record[192..], &[0xa5; 16]);
         assert!(!materialize_driven_record(&mut record, &mut last, moved, Some(&bank)));
+    }
+
+    /// Upper bound: assumes every texture is opaque. No GPU or runtime changes.
+    #[test]
+    #[ignore = "focused four-scene classification audit; requires RC_EXTRACTED"]
+    fn actor_mixed_multiplier_opacity_opportunity() {
+        for level in [0, 1, 9, 11] {
+            let core = rc_formats::test_data::core(level).expect("RC_EXTRACTED required");
+            let classes = moby::parse_level_mobys(&core.core, &core.data).unwrap();
+            let (mut total, mut recoverable) = (0usize, 0usize);
+            for class in &classes {
+                for (low, lod) in [(false, &class.class.high_lod), (true, &class.class.low_lod)] {
+                    let mults = moby_light::vertex_multipliers(lod);
+                    let mut groups = BTreeMap::<usize, (usize, usize)>::new();
+                    for (si, sub) in lod.iter().enumerate().take(glow_from(class, low)) {
+                        for triangle in &sub.triangles {
+                            let Some(tex) = part_texture(class, triangle.texture) else { continue };
+                            let group = groups.entry(tex).or_default();
+                            group.0 += 1;
+                            if [triangle.a, triangle.b, triangle.c].iter().all(|&v| mults[si][v as usize][3] == 128) { group.1 += 1; }
+                        }
+                    }
+                    for (all, opaque) in groups.into_values() {
+                        total += all;
+                        if opaque != all { recoverable += opaque; }
+                    }
+                }
+            }
+            println!("actor opacity audit: level={level} all_non_glow_triangles={total} recoverable_upper_bound={recoverable}");
+        }
     }
 
     #[test]

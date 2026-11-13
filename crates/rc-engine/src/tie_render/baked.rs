@@ -14,6 +14,17 @@ struct Batch {
     meshopt_eligible: Vec<bool>,
 }
 
+/// Fixed baked vertices use only their selected color slot. The atlas range
+/// covers every source mip; unknown layers and any non-128 alpha stay tested.
+fn exact_opaque_triangle(triangle: &[u32], info: &[u32], meta: &[u32], palette: &[[u8; 4]], layers: &[bool; 256]) -> bool {
+    triangle.iter().all(|&index| {
+        let i = index as usize;
+        meta[i] & crate::world_atlas::ENABLED_BIT != 0
+            && layers[(meta[i] & 255) as usize]
+            && palette[(info[i] & 63) as usize][3] == 128
+    })
+}
+
 /// Experimental opt-in screen. Groups are isolated before meshoptimizer moves
 /// vertices, so updates cannot change another material or instance.
 #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
@@ -235,7 +246,7 @@ pub(super) fn spawn(
     lods: &Handle<ShaderBuffer>, state: &mut crate::tie_lod::TieLodState,
     layer: Option<&bevy::camera::visibility::RenderLayers>, st: &mut Stats,
 ) {
-    let mut batches: BTreeMap<(i32, i32), Batch> = BTreeMap::new();
+    let mut batches: BTreeMap<(i32, i32, bool), Batch> = BTreeMap::new();
     let spatial = std::env::var("RC_WORLD_SPATIAL").as_deref() == Ok("1");
     let coarse = std::env::var("RC_COARSE_WORLD_PROPS").as_deref() == Ok("1");
     let requested_fixed = std::env::var("RC_FIXED_BAKED_PROPS").as_deref() == Ok("1");
@@ -246,6 +257,12 @@ pub(super) fn spawn(
     let narrow = fixed && narrow_indices_policy(level.particles.level,
         std::env::var("RC_FIXED_PROP_U16_INDICES").ok().as_deref(),
         std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"));
+    let opaque_split = fixed && std::env::var("RC_TIE_OPAQUE_SPLIT").as_deref() == Ok("1");
+    let mut opaque_layers = [false; 256];
+    for entry in atlas.entries.values() {
+        opaque_layers[(entry.bits & 255) as usize] = entry.alpha == AlphaRange::OPAQUE;
+    }
+    let mut opacity_triangles = [0usize; 2];
     if fixed { state.enable_fixed_lod_bank(); }
     if requested_fixed && !fixed {
         println!("fixed baked props: {} instances exceed {} packed records; using morphing baked path",
@@ -261,8 +278,6 @@ pub(super) fn spawn(
         let model = models[ii];
         let origin = model.w_axis;
         let cell = if spatial { ((origin.x / 64.0).floor() as i32, (origin.z / 64.0).floor() as i32) } else { (0, 0) };
-        let batch = batches.entry(cell).or_default();
-        batch.instances.push(ii);
         let palette = &level.ties.colors[ii];
         for part in &parts[&class] {
             let mesh = meshes.get(&part.mesh).unwrap();
@@ -273,11 +288,16 @@ pub(super) fn spawn(
             let Some(VertexAttributeValues::Uint32(morph)) = mesh.attribute(ATTRIBUTE_TIE_MORPH) else { unreachable!() };
             let Some(VertexAttributeValues::Uint32(meta)) = mesh.attribute(ATTRIBUTE_TIE_TEXTURE) else { unreachable!() };
             let Some(Indices::U32(indices)) = mesh.indices() else { unreachable!() };
-            let mut remap = vec![u32::MAX; positions.len()];
+            let mut remaps = [vec![u32::MAX; positions.len()], vec![u32::MAX; positions.len()]];
             for triangle in indices.as_chunks::<3>().0 {
                 let lod = (morph[triangle[0] as usize] >> 13) & 3;
                 if lod < minimum { continue; }
                 st.triangles[lod as usize] += 1;
+                let opaque = opaque_split && exact_opaque_triangle(triangle, info, meta, palette, &opaque_layers);
+                opacity_triangles[usize::from(opaque)] += 1;
+                let batch = batches.entry((cell.0, cell.1, opaque)).or_default();
+                if batch.instances.last() != Some(&ii) { batch.instances.push(ii); }
+                let remap = &mut remaps[usize::from(opaque)];
                 let start = batch.indices.len();
                 if let Some(group) = batch.groups.last_mut().filter(|group| matches!(
                     group.selection, crate::world_indices::Selection::Tie { instance, lod: prior_lod }
@@ -332,6 +352,12 @@ pub(super) fn spawn(
         params: TieParams { misc: Vec4::new(crate::game_camera::NEAR, 7.0, 0.0, 0.0) },
         instances: instances.clone(), lods: lods.clone(), fixed_lod_bank: state.fixed_lod_bank.clone(), pass, original_textures: false,
     })).collect();
+    let opaque_material = opaque_split.then(|| materials.add(TieMaterial {
+        texture: atlas.image.clone(), fog: crate::game_camera::fog_buffer(),
+        params: TieParams { misc: Vec4::new(crate::game_camera::NEAR, 7.0, 0.0, 0.0) },
+        instances: instances.clone(), lods: lods.clone(), fixed_lod_bank: state.fixed_lod_bank.clone(),
+        pass: GsPass::Opaque, original_textures: false,
+    }));
     st.meshes = 0; st.vertices = 0; st.entities = 0;
     // Six neighboring cell pairs are co-visible throughout the Kerwan sample.
     // Keep the source order and never exceed the largest existing allocation;
@@ -360,7 +386,7 @@ pub(super) fn spawn(
     // This exact six-edge set was stable across three independent 60-frame
     // windows. Revalidate every edge against the loaded geometry before use.
     const KERWAN_PAIR_EDGES: [usize; 6] = [9, 11, 17, 19, 24, 26];
-    let pair_edges = if spatial && crate::level_load::level_index() == 1 {
+    let pair_edges = if !opaque_split && spatial && crate::level_load::level_index() == 1 {
         KERWAN_PAIR_EDGES.iter().copied().filter(|&edge| eligible.get(edge) == Some(&true)).collect::<Vec<_>>()
     } else { Vec::new() };
     let mut entries = batches.into_iter().enumerate()
@@ -427,7 +453,8 @@ pub(super) fn spawn(
         let mut stream = Some((if let Some(indices) = source_u16 {
             crate::world_indices::Source::new_u16(&mesh, indices, batch.groups)
         } else { crate::world_indices::Source::new(&mesh, batch.indices, batch.groups) }).with_owner(lods.id()));
-        let entities = material_handles.iter().map(|material| {
+        let handles = if cell.2 { std::slice::from_ref(opaque_material.as_ref().unwrap()) } else { material_handles.as_slice() };
+        let entities = handles.iter().map(|material| {
             let mut entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()),
                 NoFrustumCulling, WorldDrawOrder([WorldDrawOrder::TIE, index as u32, chunk as u32, 0, 0]),
                 Name::new(name.clone())));
@@ -440,6 +467,7 @@ pub(super) fn spawn(
         }
     }
     st.draw_batches = st.entities; st.images = 1; st.blended_materials = material_handles.len();
+    if opaque_split { println!("baked prop opacity: {} opaque / {} mixed triangles across all LODs", opacity_triangles[1], opacity_triangles[0]); }
     println!("baked prop bounded pairs: {pair_count} pairs, largest original vertex/index/total bytes {}/{}/{}", limits.0, limits.1, limits.2);
     if narrow_used { println!("experimental: fixed baked prop u16 indices enabled; oversized batches fall back to u32"); }
     println!("handheld baked props alpha: low-alpha colour-only pass {split_alpha}; omitted pixels fail the retained depth-writing alpha test");
@@ -449,6 +477,24 @@ pub(super) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_props_require_every_texture_and_color_to_be_exact() {
+        let mut layers = [false; 256]; layers[3] = true;
+        let mut palette = [[0, 0, 0, 128]; 64];
+        let info = [0, 1, 2];
+        let mut meta = [crate::world_atlas::ENABLED_BIT | 3; 3];
+        assert!(exact_opaque_triangle(&[0, 1, 2], &info, &meta, &palette, &layers));
+        for alpha in [0, 96, 127, 129, 255] {
+            palette[1][3] = alpha;
+            assert!(!exact_opaque_triangle(&[0, 1, 2], &info, &meta, &palette, &layers));
+        }
+        palette[1][3] = 128;
+        meta[2] = crate::world_atlas::ENABLED_BIT | 4;
+        assert!(!exact_opaque_triangle(&[0, 1, 2], &info, &meta, &palette, &layers));
+        meta[2] = 3;
+        assert!(!exact_opaque_triangle(&[0, 1, 2], &info, &meta, &palette, &layers));
+    }
 
     #[test]
     fn split_fixed_u16_preserves_instance_groups_and_vertices() {

@@ -125,6 +125,7 @@ pub struct VertexDataBuffer {
     #[deref]
     buffer: bevy::render::storage::ShaderBuffer,
     sparse_texture: bool,
+    texture_slots: u8,
     streamed: Option<Arc<UploadSnapshot>>,
     // Publication ownership is not shared with extracted or user clones.
     snapshot_pool: Option<Arc<Mutex<SnapshotRecycle>>>,
@@ -139,13 +140,13 @@ impl Clone for VertexDataBuffer {
             buffer_description: self.buffer.buffer_description.clone(),
             asset_usage: self.buffer.asset_usage,
             copy_on_resize: self.buffer.copy_on_resize,
-        }, sparse_texture: self.sparse_texture, streamed: self.streamed.clone(), snapshot_pool: None }
+        }, sparse_texture: self.sparse_texture, texture_slots: self.texture_slots, streamed: self.streamed.clone(), snapshot_pool: None }
     }
 }
 
 impl VertexDataBuffer {
     pub fn new(data: &[u8], usage: RenderAssetUsages) -> Self {
-        Self { buffer: bevy::render::storage::ShaderBuffer::new(data, usage), sparse_texture: false, streamed: None, snapshot_pool: None }
+        Self { buffer: bevy::render::storage::ShaderBuffer::new(data, usage), sparse_texture: false, texture_slots: 0, streamed: None, snapshot_pool: None }
     }
 
     /// Opt in a large, changing vertex-data texture. Other assets retain their
@@ -160,6 +161,13 @@ impl VertexDataBuffer {
                 self.streamed = Some(Arc::new(UploadSnapshot(data, None, tag)));
             }
         }
+    }
+
+    /// Experimental bounded texture rotation. Queue ordering still protects a
+    /// busy reused slot; rotation is a performance opportunity, not a GPU fence.
+    pub(crate) fn set_texture_slots(&mut self, slots: u8) {
+        assert!(slots <= 3);
+        self.texture_slots = if self.sparse_texture { slots } else { 0 };
     }
 
     pub(crate) fn source_bytes(&self) -> Option<&[u8]> {
@@ -420,10 +428,10 @@ fn report_allocations(assets: Res<RenderAssets<GpuVertexData>>, mut previous: Lo
     if std::env::var("RC_RENDER_DIAG").as_deref() != Ok("1") { return; }
     let mut counts = (0, 0, 0);
     for (_, data) in assets.iter() {
-        if let GpuVertexData::Texture { extent, byte_len, .. } = data {
+        if let GpuVertexData::Texture { extent, byte_len, slots, .. } = data {
             counts.0 += 1;
             counts.1 += *byte_len as u64;
-            counts.2 += u64::from(extent.width) * u64::from(extent.height) * 16;
+            counts.2 += u64::from(extent.width) * u64::from(extent.height) * 16 * slots.len() as u64;
         }
     }
     if *previous != Some(counts) {
@@ -460,8 +468,13 @@ fn pack(bytes: &[u8], maximum: u32) -> Result<(Extent3d, Vec<u8>), String> {
     Ok((Extent3d { width, height, depth_or_array_layers: 1 }, packed))
 }
 
+#[derive(Clone)]
+pub struct TextureSlot {
+    texture: Texture, view: TextureView, snapshot: Option<Arc<UploadSnapshot>>,
+}
+
 pub enum GpuVertexData {
-    Texture { texture: Texture, view: TextureView, extent: Extent3d, byte_len: usize, snapshot: Option<Arc<UploadSnapshot>> },
+    Texture { texture: Texture, view: TextureView, extent: Extent3d, byte_len: usize, snapshot: Option<Arc<UploadSnapshot>>, slots: Vec<TextureSlot>, cursor: usize },
     /// Small, shared frame constants use the uniform cache rather than texel
     /// reads in every vertex/fragment. The source marks these with UNIFORM.
     Uniform { buffer: Buffer, byte_len: usize },
@@ -534,8 +547,16 @@ impl RenderAsset for GpuVertexData {
         let (width, height) = dimensions(data.len(), device.limits().max_texture_dimension_2d)
             .expect("Vertex data texture allocation exceeds device limits");
         let extent = Extent3d { width, height, depth_or_array_layers: 1 };
-        let (texture, view) = match previous {
-            Some(Self::Texture { texture, view, extent: old_extent, .. }) if *old_extent == extent => (texture.clone(), view.clone()),
+        let sparse = source.sparse_texture && data.len() <= SNAPSHOT_LIMIT && data.len().is_multiple_of(16);
+        let slot_count = if sparse { usize::from(source.texture_slots.max(1)) } else { 1 };
+        let (mut slots, cursor) = match previous {
+            Some(Self::Texture { extent: old, slots, cursor, .. }) if *old == extent && slots.len() <= slot_count =>
+                (slots.clone(), (cursor + 1) % slot_count),
+            _ => (Vec::new(), 0),
+        };
+        let old_slot = slots.get(cursor).cloned();
+        let (texture, view) = match old_slot.as_ref() {
+            Some(slot) => (slot.texture.clone(), slot.view.clone()),
             _ => {
                 let _create = crate::performance::render_asset_scope("vertex.prepare.create_texture");
                 let texture = device.create_texture(&TextureDescriptor {
@@ -549,11 +570,10 @@ impl RenderAsset for GpuVertexData {
                 (texture, view)
             }
         };
-        let sparse = source.sparse_texture && data.len() <= SNAPSHOT_LIMIT && data.len().is_multiple_of(16);
         let regions = if sparse {
             let _compare = crate::performance::render_asset_scope("vertex.prepare.changed_rows");
-            match previous {
-                Some(Self::Texture { extent: old, snapshot: Some(snapshot), .. }) if *old == extent => {
+            match old_slot.as_ref().and_then(|slot| slot.snapshot.as_ref()) {
+                Some(snapshot) => {
                     if let Some(current) = streamed.as_ref() {
                         snapshot_changed_rows(snapshot, current, width)
                     } else {
@@ -607,7 +627,9 @@ impl RenderAsset for GpuVertexData {
         let byte_len = data.len();
         let snapshot = if sparse { streamed.or_else(|| owned_data.take().map(|data| Arc::new(UploadSnapshot(data, None, None)))) }
             else { if previous.is_some() { if let Some(data) = owned_data.take() { recycle_upload_bytes([data]); } } None };
-        Ok(Self::Texture { texture, view, extent, byte_len, snapshot })
+        let slot = TextureSlot { texture: texture.clone(), view: view.clone(), snapshot: snapshot.clone() };
+        if cursor == slots.len() { slots.push(slot); } else { slots[cursor] = slot; }
+        Ok(Self::Texture { texture, view, extent, byte_len, snapshot, slots, cursor })
     }
 }
 

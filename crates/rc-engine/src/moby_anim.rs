@@ -254,7 +254,8 @@ impl Plugin for MobyAnimPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Time::<Fixed>::from_hz(60.0))
             .add_systems(FixedUpdate, tick)
-            .add_systems(PostUpdate, upload_palette.after(crate::moby_render::update_moby_occlusion));
+            .add_systems(PostUpdate, upload_palette.after(crate::moby_render::update_moby_occlusion)
+                .before(bevy::asset::AssetEventSystems));
     }
 }
 

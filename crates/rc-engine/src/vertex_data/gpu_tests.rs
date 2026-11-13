@@ -228,7 +228,13 @@ fn retained_hud_float_target_preserves_updates_and_clears_exactly() {
 
 #[test]
 #[ignore = "requires actual native GLES 3.2; cargo xtask test-handheld vertex-data-gpu"]
-fn integer_vertex_words_and_dynamic_updates_are_exact() {
+fn integer_vertex_words_and_dynamic_updates_are_exact() { check_integer_updates(0); }
+
+#[test]
+#[ignore = "requires actual native GLES 3.2; run as a focused xtask test"]
+fn rotating_palette_slots_preserve_exact_gpu_words() { check_integer_updates(3); }
+
+fn check_integer_updates(texture_slots: u8) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
     descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
@@ -351,7 +357,7 @@ fn integer_vertex_words_and_dynamic_updates_are_exact() {
     let mut previous_uniform: Option<GpuVertexData> = None;
     let sparse_before = SPARSE_REGIONS.load(Ordering::Relaxed);
     for (update, count) in [(0u32, 8208u32), (1, 8191), (2, 37),
-        (3, 8208), (4, 8208), (5, 8208), (6, 8208), (7, 8192), (8, 8208)] {
+        (3, 8208), (4, 8208), (5, 8208), (6, 8208), (7, 8192), (8, 8208), (9, 8208), (10, 8208), (11, 8208)] {
         let pattern = if update >= 3 { 3 } else { update };
         let mut values: Vec<_> = (0..count).map(|index| {
             if index < 32 { (index as f32 * 0.25 - 1.875 + pattern as f32).to_bits() }
@@ -360,12 +366,13 @@ fn integer_vertex_words_and_dynamic_updates_are_exact() {
         // Point-light nibble lists travel in float-typed legacy records.
         // Check their subnormal bit patterns and signed zero without arithmetic.
         values[16..20].copy_from_slice(&[0x0000_ffff ^ pattern, 1 ^ pattern, 0x8000_0000, 0x8000_1234 ^ pattern]);
-        if update == 4 { for at in [0, 8188, 8191, 8207] { values[at] ^= 0x8000_1234; } }
+        if update == 4 || update == 9 { for at in [0, 8188, 8191, 8207] { values[at] ^= 0x8000_1234; } }
         let mut bytes: Vec<_> = values.iter().flat_map(|word| word.to_le_bytes()).collect();
         if update == 2 { bytes.extend_from_slice(&[0xa5, 0x5a, 0xcc]); }
         let usage = if update == 0 { RenderAssetUsages::RENDER_WORLD } else { RenderAssetUsages::default() };
         let mut asset = ShaderBuffer::new(&bytes, usage);
         asset.enable_sparse_texture_updates();
+        asset.set_texture_slots(texture_slots);
         // Match Bevy's actual extraction dispatch: move render-only data,
         // clone assets retained by both the main and render worlds.
         let extracted = if usage == RenderAssetUsages::RENDER_WORLD {
@@ -384,12 +391,28 @@ fn integer_vertex_words_and_dynamic_updates_are_exact() {
             extracted
         };
         let prepared = GpuVertexData::prepare_asset(extracted, Handle::<ShaderBuffer>::default().id(), &mut params.get_mut(&mut world).unwrap(), previous.as_ref()).unwrap();
-        let GpuVertexData::Texture { texture, view, extent, .. } = &prepared else { panic!("Expected texture") };
+        let handle = Handle::<ShaderBuffer>::default();
+        let mut render_assets = RenderAssets::<GpuVertexData>::default();
+        render_assets.insert(handle.id(), prepared);
+        let prepared = render_assets.get(handle.id()).unwrap();
+        let GpuVertexData::Texture { texture, view, extent, .. } = prepared else { panic!("Expected texture") };
+        let mut bindings = UnpreparedBindGroup { bindings: BindingResources(Vec::new()) };
+        append_binding(&mut bindings, 0, &handle, &render_assets).unwrap();
+        let OwnedBindingResource::TextureView(_, bound_view) = &bindings.bindings.0[0].1 else { panic!("texture binding") };
+        assert_eq!(bound_view.id(), view.id(), "material helper must bind the selected slot");
+        if let GpuVertexData::Texture { slots, cursor, .. } = &prepared {
+            assert!(slots.len() <= usize::from(texture_slots.max(1)));
+            assert_eq!(slots[*cursor].texture.id(), texture.id());
+            assert_eq!(slots[*cursor].snapshot.as_ref().map(|s| s.0.as_slice()),
+                bytes.len().is_multiple_of(16).then_some(bytes.as_slice()));
+        }
         assert_eq!(extent.width, if count == 37 { 16 } else { 2048 });
         assert_eq!(extent.height, if count == 37 { 1 } else { 2 });
         if let Some(GpuVertexData::Texture { texture: old, extent: old_extent, .. }) = &previous {
-            if old_extent == extent {
+            if old_extent == extent && (texture_slots <= 1 || !bytes.len().is_multiple_of(16)) {
                 assert_eq!(texture.id(), old.id(), "same-size updates must reuse the GPU allocation");
+            } else if old_extent == extent {
+                assert_ne!(texture.id(), old.id(), "rotating updates must bind a different slot at update {update}");
             } else {
                 assert_ne!(texture.id(), old.id(), "resizing must replace the GPU allocation");
             }
@@ -411,7 +434,7 @@ fn integer_vertex_words_and_dynamic_updates_are_exact() {
             assert_eq!(buffer.id() == old.id(), byte_len == old_len, "uniform allocation reuse must follow its byte length");
         }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(bound_view) },
             wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: normal_buffer.as_entire_binding() },
         ] });
@@ -457,10 +480,10 @@ fn integer_vertex_words_and_dynamic_updates_are_exact() {
         assert_eq!(mismatch, None, "GPU bytes differ at {mismatch:?} on update {update}, {samples}x MSAA");
         drop(actual);
         readback.unmap();
-        previous = Some(prepared);
+        previous = render_assets.remove(handle.id());
         previous_uniform = Some(uniform);
     }
-    assert!(SPARSE_REGIONS.load(Ordering::Relaxed) >= sparse_before + 4, "real partial row writes must execute");
+    assert!(SPARSE_REGIONS.load(Ordering::Relaxed) >= sparse_before + if texture_slots <= 1 { 4 } else { 1 }, "real partial row writes must execute");
     println!("integer vertex readback: 8192 exact words across rows, float/matrix decoding, length/bounds and same-allocation update passed twice; requested storage limit 0");
     println!("sparse palette GPU: partial row updates, restore, unchanged frame, same-extent shrink/grow headers and full resize are exact");
     println!("packed vertex reads: all vector/matrix alignments, texel/row crossings and partial-vector zero padding passed");
