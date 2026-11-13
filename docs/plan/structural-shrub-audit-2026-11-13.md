@@ -110,3 +110,53 @@ expects installed e4. Reuse prior ARM flags: vertex-data-textures, thin-LTO,
 combined PGO profile from `20261105T201720Z-pgo-merge-three-scene`.
 Delta base is `20261112T061734Z-build-d2665936b80d`; runtime 5badaa is unchanged.
 Build, device acceptance and installation receipts will be recorded here.
+
+## Production candidate
+
+Code and investigation notes committed as `5a48778`. ARM production build
+`work/handheld/20261113T060012Z-build-686b4dd7e8e1` passed, with the existing
+vertex-data-textures/thin-LTO/PGO configuration (316.1 seconds compilation).
+An earlier attempt stopped before compilation because its SDK image identity
+environment variable was absent; the corrected invocation is retained with
+the build evidence. No SDK/runtime image rebuild was performed.
+
+Candidate acceptance uses actual menu input through frame4800, targeting the
+primary window (`RC_CAPTURE_WINDOW=1`) with native alias enabled. The earlier
+corrupt frame2100 was an image-target screenshot, not independent evidence of
+the LCD. A later clean arrival does not explain that earlier noisy image.
+The second focused device view checks Orxon/class554 with foliage omitted.
+Both runs keep saves/settings/cache disabled and are removed after collection.
+
+Delta deployment `20261113T060720Z-deploy-9b26c0c0241e` passed, publishing
+release `d5420a82888d3d1017ac6b508eb201f4fbb30a57fd81c5832c6a7c5e239bec0f`.
+Transferred archive: 12,429,558 bytes; unchanged assets/runtime reused. Guarded
+retention removed only oldest b4cfa, preserving installed e4 and ec53. Physical
+acceptance is running; the Ports selection has not yet been switched.
+
+Physical candidate departure passed: `departure-20261113-fixed` under
+`work/handheld/native-pipeline-experiments/`. Actual Mali ES3.2 logs show
+ShipTravelTo(2), level03→02 load, landing start and landing end at tick739.
+Frame4800 is a clean 640×480 Aridia gameplay view, reviewed by root. Controller,
+app and worker exit0; unforced, runtime/memory clean; no shader/GLES/panic failure.
+This establishes this candidate completes the tested journey; it does not prove
+the original unreproduced crash was caused by the corrected actor leak.
+
+## Installed result
+
+Orxon physical acceptance also passed on the same d5420 candidate. Frame120
+shows the retained grate under Ratchet; 13 placed instances, one class, 1,053 raw
+triangles. Controller/app/worker exit0, unforced and clean, no shader/GLES/panic
+failure. Both `departure-20261113-fixed` and `departure-20261113-orxon-fixed`
+owned SD2 runs were collected and removed; their host evidence remains.
+
+Ports → ReRAC now selects release d5420, built from commit `5a48778`. Install
+receipt: `work/handheld/native-pipeline-experiments/
+structural-travel-install-20261113T061704Z/receipt.json`. The updater reports
+updated=true; runtime controller and game performance configuration unchanged,
+settings file not rewritten, `/mnt/sdcard/rerac/port/memcard` untouched. Device
+left idle at the muOS launcher. Current d5420 plus e4/ec53 backups remain; the
+shared runtime and dataset were reused, with no data provenance revalidation.
+
+The production update fixes the confirmed missing grates and actor ownership
+leak, and passes the full tested Metropolis→Aridia journey. The original crash
+was not reproduced; its causal diagnosis remains open if it recurs in play.

@@ -1,23 +1,37 @@
 # Current Linux/Codex handoff
 
-**Active, November 13 UTC: surface sweep and production update.**
-Read [the current audit](../plan/structural-shrub-audit-2026-11-13.md) for results,
-reproduction commands, evidence and remaining device acceptance.
-All 19 levels audited; five planets visually sampled. Preserve Metropolis/218
-and Orxon/554 structural grates with foliage omitted. User confirmed Metropolis.
-The actor ownership leak is fixed and its focused regression passed. Actual
-map-input departure passed locally and on installed e4 through flight, but the
-physical screenshot was corrupt and the reported crash is NOT reproduced.
-Do not claim its root cause is established. Both temporary SD2 departure runs
-are cleaned. Local rebuild and corrected Orxon capture passed (13 grates, one class).
-The production source is ready to freeze.
+**Production update installed, November 13, 06:17 UTC.**
+Ports → ReRAC selects release
+`d5420a82888d3d1017ac6b508eb201f4fbb30a57fd81c5832c6a7c5e239bec0f`,
+built from code commit `5a48778`. User saves, settings and performance config
+preserved; device left idle at muOS launcher. Install receipt:
+`work/handheld/native-pipeline-experiments/structural-travel-install-20261113T061704Z/receipt.json`.
 
-User authorizes production build/install after fixes. Preserve SD2 saves/settings,
-shared runtime, current plus max two backups; delta-update from installed e4.
-No data verification or broad tests. Prepared installer:
-`work/handheld/native-pipeline-experiments/install_structural_travel_fix.py`.
-Root owns code; Astra ideas; Luna builds/tests; separate Astra workflow review
-only. Latest workflow review requested around05:55UTC. Build/install pending.
+All 19 levels audited, five planets visually sampled for omitted structural
+surfaces. Preserve Metropolis/class218 (15 grates, user-confirmed) and
+Orxon/class554 (13 grates); foliage remains omitted. Both mesh paths filter
+consistently and atlas uploads only selected textures. The ship-scene actor
+ownership leak is fixed; its focused regression passed. Local builds/captures
+and physical Mali Orxon capture pass.
+
+Physical actual menu-input Metropolis→Aridia test on d5420 completed takeoff,
+selection, flight, level swap, landing and gameplay; frame4800 is clean. Both
+candidate runs exited0, unforced, runtime/memory clean and exact SD2 run dirs
+were removed. Evidence: native-pipeline-experiments/departure-20261113-{fixed,orxon-fixed}.
+The original reported crash was NOT reproduced, so do not claim its cause was
+established by the independent leak fix. Old e4 frame2100 image-target capture
+was corrupted; new acceptance used primary-window capture with native alias
+still enabled. No unrelated alias/volume/flip changes were made.
+
+ARM build `20261113T060012Z-build-686b4dd7e8e1` (316.1s), delta deployment
+`20261113T060720Z-deploy-9b26c0c0241e` (12.43MB archive). Shared runtime reused;
+current d5420 plus e4/ec53 backups retained. Guarded cleanup removed only b4cfa.
+No data verification or full test sweep. See
+[the audit and reproduction notes](../plan/structural-shrub-audit-2026-11-13.md).
+Next: user play feedback, particularly the previously reported departure crash.
+Root owns code, Astra program ideas, Luna builds/tests; separate Astra reviews
+workflow only every30 active minutes. Last workflow review05:54UTC, saved under
+work/process-audit/20261113T0554Z-omission-audit-workflow.md.
 
 **Input-edge fix installed, November12:** Normal Ports → ReRAC now selects
 `e4d0aca8531481a3ef505ae920fc8a952365bc1b26b1d3c0157f0d897f60cfd8` from code
