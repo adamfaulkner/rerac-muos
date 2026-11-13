@@ -85,6 +85,23 @@ pub const DRAW_DISTANCE_CAP: f32 = 500.0;
 /// The loader's minimum draw distance (`0x41800000`).
 pub const DRAW_DISTANCE_MIN: f32 = 16.0;
 
+/// The shrub category includes structural props. These audited classes supply
+/// walkable grates over gaps, with collision baked into the level. Keep them
+/// when omitting foliage; ordinary floor overlays still have visible terrain
+/// beneath them and remain optional. See docs/plan/structural-shrub-audit-2026-11-13.md.
+fn draw_shrub_class(level: u32, class: &LevelShrubClass, omit_decorative: bool) -> bool {
+    class.class.header.mode_bits & 1 == 0
+        && (!omit_decorative || matches!((level, class.o_class),
+            (3, 218)  // Kerwan: train-approach grates.
+            | (10, 554))) // Orxon: circular platform grates.
+}
+
+fn shrub_meshes_enabled(level: &LoadedLevel) -> bool {
+    let omit = std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1");
+    level.shrubs.class_of.iter().flatten().any(|&ci|
+        draw_shrub_class(level.particles.level, &level.shrubs.classes[ci], omit))
+}
+
 /// Per vertex: the palette entry VU1 reads the colour from | TEX1 K (s12, 1/16 units) << 20.
 pub const ATTRIBUTE_SHRUB_INFO: MeshVertexAttribute = MeshVertexAttribute::new("ShrubInfo", 0x5348_5242, VertexFormat::Uint32);
 #[cfg(feature = "vertex-data-textures")]
@@ -485,8 +502,8 @@ fn spawn_system(
     mut materials: ResMut<Assets<ShrubMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
-    // `RC_NO_SHRUBS=1`: draw no shrubs (for comparisons).
-    if std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1") { return; }
+    // `RC_NO_SHRUBS=1`: omit decorative shrubs, preserving known walking surfaces.
+    if !shrub_meshes_enabled(&level.0) { return; }
     let (s, sway) = spawn_shrubs(&mut commands, &level.0, &mut meshes, &mut images, &mut materials, &mut buffers);
     let t = &level.0.shrubs;
     println!(
@@ -597,6 +614,7 @@ pub(crate) fn spawn_shrubs_layered(
     buffers: &mut Assets<ShaderBuffer>,
     layer: &bevy::camera::visibility::RenderLayers,
 ) -> usize {
+    if !shrub_meshes_enabled(level) { return 0; }
     let (s, sway) = spawn_shrubs_on(commands, level, meshes, images, materials, buffers, Some(layer));
     commands.insert_resource(sway);
     s.entities
@@ -616,14 +634,21 @@ fn spawn_shrubs_on(
     let mut st = Stats::default();
 
     // In class order (asset ids follow it).
-    let used: BTreeSet<usize> = shrubs.class_of.iter().flatten().copied().filter(|&ci| shrubs.classes[ci].class.header.mode_bits & 1 == 0).collect();
+    let omit = std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1");
+    let used: BTreeSet<usize> = shrubs.class_of.iter().flatten().copied().filter(|&ci|
+        draw_shrub_class(level.particles.level, &shrubs.classes[ci], omit)).collect();
     st.classes_used = used.len();
-    let complete = used.iter().all(|&ci| shrubs.classes[ci].class.packets.iter()
-        .flat_map(|packet| packet.draws.iter().filter_map(|draw| shrubs.classes[ci].texture_table_index(draw.texture as u16)))
-        .all(|texture| shrubs.mips.contains_key(&texture)));
+    let mut textures = BTreeSet::new();
+    for &ci in &used {
+        let class = &shrubs.classes[ci];
+        textures.extend(class.class.packets.iter().flat_map(|packet| &packet.draws)
+            .filter_map(|draw| class.texture_table_index(draw.texture as u16)));
+    }
+    let complete = textures.iter().all(|texture| shrubs.mips.contains_key(texture));
     let atlas = if cfg!(feature = "vertex-data-textures") && complete
         && std::env::var("RC_SHRUB_ATLAS").as_deref() != Ok("0") {
-        crate::world_atlas::build(&shrubs.mips, images)
+        crate::world_atlas::build_refs(textures.iter().map(|texture|
+            (*texture, shrubs.mips[texture].as_slice())), images)
     } else { None };
     let mut parts: HashMap<usize, Vec<Part>> = HashMap::new();
     for &ci in &used {
@@ -706,7 +731,7 @@ fn spawn_shrubs_on(
     for (ii, inst) in shrubs.instances.iter().enumerate() {
         let Some(ci) = shrubs.class_of[ii] else { st.no_class += 1; continue };
         let c = &shrubs.classes[ci];
-        if c.class.header.mode_bits & 1 != 0 { st.skipped_class += 1; continue; }
+        let Some(class_parts) = parts.get(&ci) else { st.skipped_class += 1; continue; };
         if let Some(f) = billboard_f(c) {
             if f == 0.0 { st.billboard_only += 1; continue; }
             st.billboard_mesh += 1;
@@ -726,7 +751,7 @@ fn spawn_shrubs_on(
         // The lean moves the top by up to ~0.1 of the height outside the mesh AABB: no Bevy frustum test.
         let swayed = mode != 0 && sway.enabled;
         if swayed && exact { st.sway_sheared += 1; }
-        for (pi, part) in parts[&ci].iter().enumerate() {
+        for (pi, part) in class_parts.iter().enumerate() {
             st.triangles += part.triangles;
             let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
                 (atlas.image.clone(), part.atlas_alpha.unwrap(), 7)

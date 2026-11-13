@@ -225,7 +225,7 @@ fn retire_handheld_scenery(
         *retired = false;
         return;
     }
-    if !cfg!(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64"))
+    if !crate::level_switch::handheld_lifecycle()
         || crate::saves::front_end_active() || *retired {
         return;
     }

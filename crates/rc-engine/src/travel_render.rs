@@ -228,7 +228,8 @@ impl Plugin for TravelPlugin {
         // without replaying the opening. Never enable it with a writable card.
         if std::env::var("RC_SAVE_DIR").is_ok_and(|v| v == "0") {
             if let Some(dest) = std::env::var("RERAC_TEST_TRAVEL_DEST").ok().and_then(|v| v.parse::<u32>().ok()).filter(|v| *v < 19) {
-                app.insert_resource(TestTravel { dest: dest as i32, frames: 0, requested: false })
+                let ship = std::env::var("RERAC_TEST_TRAVEL_SHIP").as_deref() == Ok("1");
+                app.insert_resource(TestTravel { dest: dest as i32, frames: 0, requested: false, ship })
                     .add_systems(FixedUpdate, test_travel.before(pre_tick));
             }
         }
@@ -236,16 +237,22 @@ impl Plugin for TravelPlugin {
 }
 
 #[derive(Resource)]
-struct TestTravel { dest: i32, frames: u32, requested: bool }
+struct TestTravel { dest: i32, frames: u32, requested: bool, ship: bool }
 
-fn test_travel(mut test: ResMut<TestTravel>, play: Option<Res<Play>>, mm: Res<MenuMode>, travel: Res<Travel>) {
+fn test_travel(mut test: ResMut<TestTravel>, mut play: Option<ResMut<Play>>, mm: Res<MenuMode>, travel: Res<Travel>) {
     if test.requested || play.is_none() || crate::saves::front_end_active()
         || travel.tr.is_some() || mm.state.mode != Mode::Gameplay { return; }
     test.frames += 1;
     if test.frames >= 300 {
         test.requested = true;
         println!("travel: isolated test requests destination {}", test.dest);
-        request_leave(test.dest);
+        if test.ship {
+            let play = play.as_deref_mut().expect("play checked above");
+            play.svc.travel.autoskip = false;
+            play.svc.travel.take_off = true;
+        } else {
+            request_leave(test.dest);
+        }
     }
 }
 
@@ -486,7 +493,10 @@ fn level_entry(t: &mut Travel, p: &mut Play, mm: &mut MenuMode, gs: Option<&mut 
 /// The space scene's actors are set up from the lump on the next upload.
 fn start_actors(t: &mut Travel, l: SpaceLump) {
     t.lump = Some(l);
-    t.gfx = ActorGfx::default();
+    // Keep ownership of the previous scene's entities until upload_actors can
+    // despawn them. Dropping this list leaked hidden landing actors on takeoff.
+    // Invalidate even when restarting the same lump so its poses are rebuilt.
+    t.gfx.lump = None;
     t.poses.clear();
 }
 
@@ -527,6 +537,43 @@ fn apply_audio(reqs: &[SpaceAudio]) {
     }
 }
 
+#[cfg(test)]
+mod actor_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn restarting_ship_scene_retires_previous_actor_entities() {
+        let mut app = App::new();
+        let visible = app.world_mut().spawn(Mesh3d::default()).id();
+        let dormant = app.world_mut().spawn(crate::hidden_world::DormantMesh(Mesh3d::default())).id();
+        let already_retired = app.world_mut().spawn_empty().id();
+        app.world_mut().despawn(already_retired);
+        let unrelated = app.world_mut().spawn_empty().id();
+        let mut travel = Travel::default();
+        travel.gfx.lump = Some((1, false));
+        travel.gfx.frames = 42;
+        travel.gfx.uploaded = Some(42);
+        travel.gfx.actors.push(GfxActor {
+            anim: MobyAnimClass { joint_count: 0, skeleton: vec![], rest: vec![], parent_word: vec![], sequences: vec![] },
+            slot: 0, chunk: None, scale: 1.0, base: 0, slots: 0,
+            entities: vec![visible, dormant, already_retired], glow: None,
+        });
+        start_actors(&mut travel, SpaceLump {
+            index: 1, scene: Arc::new(Scene { index: 1, region: Region::Ntsc, chunks: vec![] }),
+        });
+        assert_ne!(travel.gfx.lump, Some((1, false)), "same-lump restart must force a new upload");
+        app.insert_resource(travel);
+        app.add_systems(Update, |mut travel: ResMut<Travel>, mut commands: Commands| {
+            despawn_gfx(&mut travel.gfx, &mut commands);
+        });
+        app.update();
+        assert!(app.world().get_entity(visible).is_err());
+        assert!(app.world().get_entity(dormant).is_err());
+        assert!(app.world().get_entity(unrelated).is_ok());
+        assert!(app.world().resource::<Travel>().gfx.uploaded.is_none());
+    }
+}
+
 /// The main camera's transform and projection (the view of the last drawn frame).
 type ViewCams<'w, 's> = Query<'w, 's, (&'static Transform, &'static Projection), (With<FlyCam>, Without<crate::sky_render::SkyCamera>)>;
 
@@ -545,6 +592,7 @@ fn post_tick(
     mut audio: Option<ResMut<crate::audio_out::AudioOut>>,
     mut flight: ResMut<crate::flight_render::FlightRender>,
     cams: ViewCams,
+    test: Option<Res<TestTravel>>,
 ) {
     let t = &mut *t;
     let Some(mut play) = play else { return };
@@ -595,7 +643,13 @@ fn post_tick(
         Some(SpaceEvent::PlanetPage) => {
             // GameStateUpdate's end of the take-off: EnterMenuMode(0) with kind 0xe (the planet select page).
             mm.state.set(Mode::Gameplay);
-            crate::media_render::request_menu(0xe);
+            // Isolated regression: retain actual takeoff and fly-away, replacing
+            // only the planet-page selection. TestTravel cannot exist with a save card.
+            if let Some(test) = test.as_deref().filter(|test| test.ship && test.requested) {
+                request_ship_travel(test.dest);
+            } else {
+                crate::media_render::request_menu(0xe);
+            }
             t.hud_off = false;
             println!("travel: tick {}: the take-off ended: the planet page (kind 0xe)", p.game.counter);
         }
@@ -787,7 +841,8 @@ fn transition_frame(
                 flight.active = true;
                 flight.draw = None;
                 t.lump = None;
-                t.gfx = ActorGfx::default();
+                // upload_actors must still own the outgoing scene's entities
+                // so it can retire them while the flight has no active lump.
                 tr.state = StepState::Flight;
                 return false;
             }
@@ -1070,7 +1125,14 @@ pub(crate) fn gfx_len(g: &ActorGfx) -> usize { g.actors.len() }
 
 /// Despawns every entity of `g` and empties it.
 pub(crate) fn despawn_gfx(g: &mut ActorGfx, commands: &mut Commands) {
-    for a in g.actors.drain(..) { for e in a.entities { commands.entity(e).despawn(); } }
+    let entities: Vec<_> = g.actors.drain(..).flat_map(|a| a.entities).collect();
+    // Handheld world retirement may already have removed world-layer actors.
+    // Retire the remaining owned entities without treating that as an error.
+    commands.queue(move |world: &mut bevy::prelude::World| {
+        for entity in entities {
+            if let Ok(entity) = world.get_entity_mut(entity) { entity.despawn(); }
+        }
+    });
     *g = ActorGfx::default();
 }
 

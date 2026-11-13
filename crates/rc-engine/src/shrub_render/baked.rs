@@ -42,7 +42,7 @@ pub(super) fn spawn(
     for (ii, instance) in shrubs.instances.iter().enumerate() {
         let Some(ci) = shrubs.class_of[ii] else { st.no_class += 1; continue };
         let class = &shrubs.classes[ci];
-        if class.class.header.mode_bits & 1 != 0 { st.skipped_class += 1; continue; }
+        let Some(class_parts) = parts.get(&ci) else { st.skipped_class += 1; continue; };
         if let Some(f) = billboard_f(class) {
             if f == 0.0 { st.billboard_only += 1; continue; }
             st.billboard_mesh += 1;
@@ -60,7 +60,7 @@ pub(super) fn spawn(
         let batch = batches.entry(cell).or_default();
         batch.culls.push(culls[ii]);
         let instance_start = batch.indices.len();
-        for part in &parts[&ci] {
+        for part in class_parts {
             let mesh = meshes.get(&part.mesh).unwrap();
             let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { unreachable!() };
             let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else { unreachable!() };

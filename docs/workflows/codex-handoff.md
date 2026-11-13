@@ -1,5 +1,24 @@
 # Current Linux/Codex handoff
 
+**Active, November 13 UTC: surface sweep and production update.**
+Read [the current audit](../plan/structural-shrub-audit-2026-11-13.md) for results,
+reproduction commands, evidence and remaining device acceptance.
+All 19 levels audited; five planets visually sampled. Preserve Metropolis/218
+and Orxon/554 structural grates with foliage omitted. User confirmed Metropolis.
+The actor ownership leak is fixed and its focused regression passed. Actual
+map-input departure passed locally and on installed e4 through flight, but the
+physical screenshot was corrupt and the reported crash is NOT reproduced.
+Do not claim its root cause is established. Both temporary SD2 departure runs
+are cleaned. Local rebuild and corrected Orxon capture passed (13 grates, one class).
+The production source is ready to freeze.
+
+User authorizes production build/install after fixes. Preserve SD2 saves/settings,
+shared runtime, current plus max two backups; delta-update from installed e4.
+No data verification or broad tests. Prepared installer:
+`work/handheld/native-pipeline-experiments/install_structural_travel_fix.py`.
+Root owns code; Astra ideas; Luna builds/tests; separate Astra workflow review
+only. Latest workflow review requested around05:55UTC. Build/install pending.
+
 **Input-edge fix installed, November12:** Normal Ports → ReRAC now selects
 `e4d0aca8531481a3ef505ae920fc8a952365bc1b26b1d3c0157f0d897f60cfd8` from code
 commit`7715157`, retaining the Swingshot fix and user settings/saves. Render-frame

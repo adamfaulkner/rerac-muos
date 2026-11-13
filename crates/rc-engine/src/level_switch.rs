@@ -95,12 +95,21 @@ struct Load {
     result: Option<anyhow::Result<LevelBundle>>,
 }
 
+/// Replay the handheld's retirement/delayed-load ordering on a local GLES
+/// renderer. The diagnostic override is disabled whenever a save card is enabled.
+pub(crate) fn handheld_lifecycle() -> bool {
+    cfg!(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64"))
+        || (cfg!(feature = "vertex-data-textures")
+            && std::env::var("RC_SAVE_DIR").as_deref() == Ok("0")
+            && std::env::var("RERAC_TEST_HANDHELD_LIFECYCLE").as_deref() == Ok("1"))
+}
+
 impl LevelChange {
     /// `read_file_entry_with_retry(level)` and the async loader: level `index` loads on a worker thread.
     pub fn start_load(&mut self, index: u32, save: rc_formats::moby_spawn::SpawnSave) {
         if self.load.as_ref().is_some_and(|l| l.index == index)
             || self.pending.as_ref().is_some_and(|l| l.index == index) { return; }
-        if cfg!(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64")) {
+        if handheld_lifecycle() {
             // Allow the blanked title's deferred despawns and render assets to
             // retire before allocating the next level on the worker thread.
             self.load = None;
