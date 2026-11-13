@@ -71,8 +71,8 @@ image-target capture corruption. No new runtime image is required.
 
 ## Local evidence and actor decision
 
-Focused prop tests9/9, vertex-data CPU tests10/10 and both exact native GLES
-GPU readbacks1/1 passed. Evidence: work/handheld/graphics-followups/props-tests.log,
+Focused prop tests 9/9, vertex-data CPU tests 10/10 and both exact native GLES
+GPU readbacks 1/1 passed. Evidence: work/handheld/graphics-followups/props-tests.log,
 vertex-data-cpu.log, integer-vertex-words-gpu.log and rotating-palette-gpu-retry.log.
 The first ring test incorrectly required rotation for an intentionally unaligned
 payload, where the uploader correctly takes its ordinary full-upload fallback.
@@ -105,8 +105,8 @@ suggested process changes only, not renderer algorithms.
 ## First native screen: Gaspar
 
 Frozen candidate: `work/handheld/20261113T153501Z-build-6def782d183f/candidate`,
-release4451df46a9e3981b12ae02e607068f7ed97f7ac78877371e294a66e50f6e7280.
-Build passed; deployment20261113T154218Z-deploy-07dd56a8c0b9 transferred13,002,415
+release 4451df46a9e3981b12ae02e607068f7ed97f7ac78877371e294a66e50f6e7280.
+Build passed; deployment 20261113T154218Z-deploy-07dd56a8c0b9 transferred 13,002,415
 bytes using d5420 as delta base and reused the runtime. Guarded retention
 20261113T154200Z-guarded-retention-e4d989fbcc4d removed only ec53; d5420 and e4
 remain as backups. The installed Ports selection remains d5420 during tests.
@@ -118,23 +118,23 @@ remain as backups. The installed Ports selection remains d5420 during tests.
 | One palette slot + refresh | 28.273 | 52.541 | 60.010 |
 | Three palette slots + refresh | 27.916 | 51.023 | 60.030 |
 
-All four completed unforced with clean runtime/memory and intact640×480 frames.
+All four completed unforced with clean runtime/memory and intact 640×480 frames.
 Each exact SD2 run was removed after collection. First cleanup refused the new
 name because the inner allowlist had not been extended with the host wrapper;
 root added only the four-level×five-mode explicit names, retaining all guards,
 and cleanup was retried without repeating the benchmark.
 
 **Reject palette rotation for this batch.** It does not beat its matched rebind
-control and improves ordinary mean by only0.4%, with worse p95. Do not run a
+control and improves ordinary mean by only 0.4%, with worse p95. Do not run a
 combined variant or enable rotation in production. This is a negative result
 for this implementation/workload, not proof that no texture hazard exists.
 The ordinary uploader was subsequently restored to keep its single texture and
 snapshot directly, avoiding slot-vector allocation/cloning when rotation is off.
 The opt-in prototype and regression remain available for future evidence.
 
-Prop classification moves185,912 triangles to exact opaque and keeps19,712 mixed
-(allLODs, not per-frame submission counts). Vertices remain172,751, but spatial
-prop draws increase116→164. The1.9% mean gain alone is inconclusive, especially
+Prop classification moves 185,912 triangles to exact opaque and keeps 19,712 mixed
+(all LODs, not per-frame submission counts). Vertices remain 172,751, but spatial
+prop draws increase 116→164. The 1.9% mean gain alone is inconclusive, especially
 because the refresh-only control shows a similarly small variation. Continue
 other three scene pairs before deciding; review p95 and images as well as mean.
 
@@ -149,19 +149,19 @@ other three scene pairs before deciding; review p95 and images as well as mean.
 
 All eight runs completed cleanly and each exact disposable SD2 directory was
 removed after collection. Captures retain the expected scenes and cutouts. These
-are30-second sampled routes, not whole-planet minima or full-game qualification.
-The long tails are not eliminated: Veldin's props run max115ms and Pokitaru's
-max256ms remain despite improved/adequate mean throughput.
+are 30-second sampled routes, not whole-planet minima or full-game qualification.
+The long tails are not eliminated: Veldin's props run max 115 ms and Pokitaru's
+max 256 ms remain despite improved/adequate mean throughput.
 
-**Select only Veldin.** Its20.8% mean and18.3% p95 gains are large enough to
-justify final-artifact confirmation. Novalis+0.29%, Gaspar+1.9%, and Pokitaru
+**Select only Veldin.** Its 20.8% mean and 18.3% p95 gains are large enough to
+justify final-artifact confirmation. Novalis +0.29%, Gaspar +1.9%, and Pokitaru
 +0.88% do not establish useful mean gains; Pokitaru's p95 gets worse. Do not
 enable globally or add more geometry/neighbor-merging experiments to this batch.
-Schema26 adds opaque_prop_split=true, which resolves to RC_TIE_OPAQUE_SPLIT=auto.
-The automatic policy selects level0 only; explicit1 retains the all-scene
-experiment, while0 disables it. Fixed baked geometry remains required.
+Schema 26 adds opaque_prop_split=true, which resolves to RC_TIE_OPAQUE_SPLIT=auto.
+The automatic policy selects level 0 only; explicit 1 retains the all-scene
+experiment, while 0 disables it. Fixed baked geometry remains required.
 
-Production candidate differences from measured4451: selective profile/policy,
+Production candidate differences from measured 4451: selective profile/policy,
 and removal of unused slot-vector allocation from ordinary vertex-data uploads.
 The latter passed both exact GPU readbacks again (vertex-data-gpu-post-no-slot.log
 and rotating-palette-gpu-post-no-slot.log). No palette rotation, extra frame
@@ -170,7 +170,47 @@ Existing local-only emergency-supervisor work remains outside this installation.
 Final acceptance uses same-artifact Veldin finalcontrol (explicit0) versus
 production (no prop override, testing actual profile) before updating Ports.
 
-Workflow checkpoint16:01UTC: device sequence is the critical path; no extra
+Workflow checkpoint 16:01 UTC: device sequence is the critical path; no extra
 coordination or broad tests would shorten it. Host GPU checks overlapped device
 runs. Freeze once, make one final build, and use one exact-artifact paired check;
 keep cleanup names in both allowlists before queueing new variants.
+
+## Final-artifact acceptance
+
+Final code commit c522752. Focused final policy/profile tests passed 10/10 and 4/4.
+Final ARM build 20261113T160823Z-build-1d5425415e72 passed; delta deployment
+20261113T161411Z-deploy-05ba1162d687 transferred 7,348,197 bytes from 4451 without
+copying the runtime. Guarded retention 20261113T161357Z-guarded-retention-fa9e97546d10
+removed only e4 and retained installed d5420 plus experimental 4451. Final release:
+8b0f597a3fbb805b0926886db009b1372ee8a2f8d88c33544bbde322fb035a71.
+
+| Final Veldin candidate | FPS | p95 ms | p99 ms | Max ms | Game Hz |
+|---|---:|---:|---:|---:|---:|
+| Explicit prop split off | 27.318 | 56.253 | 82.377 | 105.999 | 59.601 |
+| Automatic production profile | 34.023 | 48.397 | 72.791 | 99.991 | 59.624 |
+
+This confirms 24.5% higher sampled throughput and 14.0% lower p95 on the exact
+final artifact, with effectively unchanged game tick rate. Both runs completed
+unforced with clean runtime/memory and intact 640×480 primary-window captures;
+root reviewed the production image and log confirming opaque_prop_split=auto.
+The two exact SD2 run directories were collected and removed. Full evidence:
+work/handheld/native-pipeline-experiments/native-pipeline-20261111-level00-reduced-lod0-both-graphics-{finalcontrol,production}/.
+This is opening Veldin plus gameplay on the fixed camera route, not a locked
+30 FPS guarantee or all-area/full-game qualification.
+
+All proposed investigations are resolved:
+palette rotation rejected, actor finer classification ruled out by four-scene
+census, fixed-prop opacity measured on four scenes and selected only on Veldin.
+
+
+## Installed final build
+
+Installation completed November 13 at 16:19 UTC. Ports → ReRAC selects final
+release 8b0f597a3fbb805b0926886db009b1372ee8a2f8d88c33544bbde322fb035a71.
+Receipt: work/handheld/native-pipeline-experiments/graphics-install-20261113T161928Z/receipt.json.
+Saves and settings were preserved, and the shared runtime controller was unchanged.
+Final device-status 20261113T162001Z-device-status-e37bfb69ef3b passed with the
+native menu ready; device was left at the launcher. SD2 retains the installed
+8b0 release plus d5420 and experimental 4451 backups, exactly three game releases.
+All disposable experiment run directories were cleaned. No further work remains
+in this experiment batch; subsequent optimization should start from these results.

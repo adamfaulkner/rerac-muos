@@ -1,5 +1,38 @@
 # Current Linux/Codex handoff
 
+**Graphics follow-ups completed and installed, November 13, 16:19 UTC.**
+Ports → ReRAC now selects release
+`8b0f597a3fbb805b0926886db009b1372ee8a2f8d88c33544bbde322fb035a71`,
+code commit `c522752`. Native 640×480/audio tests compared exact-opaque fixed
+props on Veldin, Novalis, Gaspar and Pokitaru. Only starting Veldin showed a clear
+win; schema 26 `opaque_prop_split=auto` enables level 0 only. The exact final-build
+pair confirmed **27.318 → 34.023 FPS**, p95 **56.253 → 48.397 ms**, with game
+clock **59.601 → 59.624 Hz**. This is the sampled opening/gameplay route, not a
+whole-planet minimum or full-game 30 FPS guarantee. Other planets retain their
+previous batching; no new visual reductions were selected.
+
+Palette texture rotation lost to its matched refresh control and remains off.
+The ordinary uploader avoids the prototype's slot-vector allocation. Actor
+opacity census found zero additional recoverable triangles in the four scenes;
+existing actor classification already covers them. AlphaMask reordering was
+excluded because those passes blend while writing depth. No more flip/queue
+experiments, broad tests, or game-data verification were performed.
+
+Experiments commit `05756b9`; selected production code `c522752`. Focused CPU,
+profile/policy and actual GLES readbacks passed, as did native image/lifecycle
+checks. Build `20261113T160823Z-build-1d5425415e72`; delta deployment
+`20261113T161411Z-deploy-05ba1162d687` transferred 7.35MB and reused the runtime.
+Install receipt:
+`work/handheld/native-pipeline-experiments/graphics-install-20261113T161928Z/receipt.json`.
+Saves/settings preserved; final status
+`20261113T162001Z-device-status-e37bfb69ef3b` passed. Device left at muOS launcher.
+SD2 retains installed 8b0 + d5420 + experimental 4451, no extra game candidates.
+All disposable run directories cleaned. Separate local-only emergency-exit
+supervisor work below is still not installed. Full methods, results and evidence:
+[graphics follow-up report](../plan/native-graphics-followups-2026-11-13.md).
+This batch is complete; next work should use these results and user play feedback.
+
+
 **Emergency exit implementation, November 13 — LOCAL ONLY, not installed.**
 User reports Menu+Start can hang indefinitely and explicitly wants external
 immediate SIGKILL. They cannot recover a failed device test right now. Root
