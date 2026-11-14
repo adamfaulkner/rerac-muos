@@ -441,6 +441,8 @@ pub(super) fn spawn(
             if padded.len() % 2 != 0 { padded.push(0); }
             Indices::U16(padded)
         } else { Indices::U32(batch.indices.clone()) };
+        let opaque_positions = (cell.2 && crate::world_indices::opaque_order_enabled())
+            .then(|| batch.positions.clone());
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, batch.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, batch.uvs)
@@ -457,7 +459,7 @@ pub(super) fn spawn(
         let mesh = meshes.add(mesh);
         let mut stream = Some((if let Some(indices) = source_u16 {
             crate::world_indices::Source::new_u16(&mesh, indices, batch.groups)
-        } else { crate::world_indices::Source::new(&mesh, batch.indices, batch.groups) }).with_owner(lods.id()));
+        } else { crate::world_indices::Source::new(&mesh, batch.indices, batch.groups) }).with_owner(lods.id()).with_opaque_positions(opaque_positions.as_deref()));
         let handles = if cell.2 { std::slice::from_ref(opaque_material.as_ref().unwrap()) } else { material_handles.as_slice() };
         let entities = handles.iter().map(|material| {
             let mut entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()),
@@ -482,6 +484,17 @@ pub(super) fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_graphics_tests_screen_lod_cannot_improve_coarse_policy() {
+        // Exhaustively cover missing, cheaper, equal and more expensive LODs.
+        // The production minimum already chooses the cheapest available medium/far.
+        for a in 0..8 { for b in 0..8 { for c in 0..8 {
+            let counts = [a,b,c];
+            let current = minimum_lod(counts, true) as usize;
+            assert!((current+1..3).all(|lod| counts[lod] == 0 || counts[lod] >= counts[current]));
+        }}}
+    }
 
     #[test]
     fn opaque_prop_auto_policy_is_global_with_explicit_opt_out() {

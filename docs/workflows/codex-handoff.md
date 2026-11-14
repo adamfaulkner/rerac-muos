@@ -13,6 +13,73 @@ The separate external SIGKILL patch remains uninstalled pending its qualificatio
 User's unrelated graphics edits below were preserved, included in the frozen
 production source snapshot, and remain uncommitted. Do not discard them.
 
+## Completed handheld larger-cell comparison — 2026-11-14
+
+The user authorized a console trial after the local-only task. Compared 64 vs
+128-unit prop cells on four planets at 640×480, audio enabled, with one frozen
+ARM candidate and unchanged simulation settings. All eight runs completed cleanly.
+128-cell FPS regressed on Gaspar (−2.67%), Novalis (−7.63%), Pokitaru (−2.89%)
+and Veldin (−0.87%); all four p95 frame times worsened despite fewer draw calls.
+Rejected and removed the runtime cell-size switch; fixed 64-unit cells remain.
+Opaque group ordering remains an independent disabled, unproven experiment.
+
+[Protocol, results and cleanup receipts](../plan/handheld-larger-prop-cells-2026-11-14.md).
+All test runs, failed candidate5930 and deployment staging were exact-cleaned.
+Installed Ports51eb7, backup8b0, runtime, data and saves/settings were preserved.
+No promotion or further device experiment is pending. Changes are uncommitted.
+After pruning, the focused baked-prop tests passed 11/11; no ARM rebuild needed.
+Root implemented/interpreted, Luna built/tested, Astra advised; separate Astra
+reviewed workflow only. No game-data re-verification or full suite.
+
+## Completed local graphics exploration — 2026-11-14
+
+User requested local-only work so they can play the handheld. **The console was
+never accessed during that local task; the subsequent authorized trial is above.**
+This task is complete; do not automatically resume the matrix or deploy.
+
+Full plan, measured results, image limitations and reproduction:
+[local graphics candidates](../plan/local-graphics-candidates-2026-11-14.md).
+Root implemented; Astra reviewed program ideas; Luna ran local builds/tests;
+separate Astra reviewed workflow only. No game-data verification or broad suite.
+
+At the end of the local screen, retained disabled experiments were
+`RC_PROP_CELL_SIZE=128` (subsequently rejected and removed above) and
+`RC_OPAQUE_GROUP_ORDER=1`. Defaults remain64-unit cells/order off. Larger cells
+are the leading candidate: local FPS changes +1.74%, −0.72% (provisional timing),
++4.59%, +2.40% on Veldin/Novalis/Gaspar/Pokitaru, with small pixel differences
+on Gaspar/Pokitaru. This is AMD desktop GLES, not a Mali gain. Ordering is mixed
+and inconclusive; all four sampled ordering images matched baseline exactly.
+
+Removed projected LOD (already cheapest coarse geometry),32-unit cells (slower
+in all four local scenes), tiny-spark filtering (negligible work), and bounded
+single-triangle occlusion (zero extra removable indices in70 sampled views).
+The complete tested prototype patch and rejected LOD source remain under
+`work/local-graphics-20261114/`, alongside frozen candidate, runner, reports,
+captures, `summary.json` and `workflow-trace.md`.
+
+Final-pruned focused tests passed21/21 (world indices10, baked props11), with
+only two existing unrelated warnings. One Novalis128-cell timed run completed
+its report/image but lost wrapper status/log tail after exit143; treat its
+measurement as provisional. Its separate matched capture passed. Audio mixing
+was enabled locally but no audio output device existed. No production profile,
+launcher, saves/settings or installed handheld release changed. Changes remain
+uncommitted at this handoff.
+
+## SD2 lab backlog cleanup — 2026-11-14
+
+At the user’s request, removed 681 obsolete lab run directories using exact
+inventoried paths and the guarded retention helper. Reclaimed 1,639,840 KiB
+(1.56 GiB); SD2 now has 20,522,848 KiB (19.57 GiB) free, 34% used.
+Installed releases, two game backups, shared runtime, game data, saves/settings,
+and unrelated ports were preserved. Lab releases occupy 250 MiB; two historical
+session directories (768 KiB total) remain. The run directory itself is empty.
+
+Host inventory and preserved small records:
+`work/handheld/lab-backlog-cleanup-20261114/`.
+Successful exact-path cleanup receipt:
+`work/handheld/20261114T054904Z-guarded-retention-28c3c7e3f5d4/cleanup-receipt.json`.
+No benchmarks or game-data verification were performed.
+
 # Current Linux/Codex handoff
 
 **Global opaque-prop optimization installed — November14, 05:26 UTC.**

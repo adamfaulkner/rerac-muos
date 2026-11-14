@@ -10,6 +10,12 @@ use bevy::render::{extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets, renderer::{RenderDevice, RenderQueue}, Render, RenderApp, RenderSystems};
 use std::{collections::{HashMap, HashSet}, ops::Range, sync::Arc};
 
+pub fn opaque_order_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_OPAQUE_GROUP_ORDER").as_deref() == Ok("1"));
+    *ENABLED
+}
+
 pub struct WorldIndicesPlugin;
 impl Plugin for WorldIndicesPlugin {
     fn build(&self, app: &mut App) {
@@ -74,6 +80,17 @@ impl IndexStream {
         match self { Self::U16(v) => select!(v, U16), Self::U32(v) => select!(v, U32) }
     }
 
+    fn select_order(&self, groups: &[Group], order: &[usize], count: usize) -> Self {
+        macro_rules! select_order {
+            ($indices:expr, $variant:ident) => {{
+                let mut result = Vec::with_capacity(count);
+                for &i in order { result.extend_from_slice(&$indices[groups[i].range.clone()]); }
+                Self::$variant(result.into())
+            }};
+        }
+        match self { Self::U16(v) => select_order!(v, U16), Self::U32(v) => select_order!(v, U32) }
+    }
+
     #[cfg(test)]
     fn to_u32(&self) -> Vec<u32> {
         match self { Self::U16(v) => v.iter().map(|&x| u32::from(x)).collect(), Self::U32(v) => v.to_vec() }
@@ -87,6 +104,8 @@ pub struct Source {
     inputs: Option<SelectionInputs>,
     dependencies: u8, relevant_keys: bool,
     owner: Option<AssetId<crate::render_data::ShaderBuffer>>,
+    opaque_centres: Option<Vec<Vec3>>,
+    opaque_order: Vec<usize>,
 }
 
 const DEP_TIE: u8 = 1;
@@ -134,7 +153,26 @@ impl Source {
         });
         let published = match indices { IndexStream::U16(_) => IndexStream::U16(Arc::from([])), IndexStream::U32(_) => IndexStream::U32(Arc::from([])) };
         Self { mesh: mesh.id(), indices, groups, selected, published, inputs: None,
-            dependencies, relevant_keys, owner: None }
+            dependencies, relevant_keys, owner: None, opaque_centres: None, opaque_order: Vec::new() }
+    }
+
+    /// Opt-in ordering only for streams whose entire draw is proven opaque.
+    pub fn with_opaque_positions(mut self, positions: Option<&[[f32; 3]]>) -> Self {
+        if let Some(positions) = positions {
+            let index = |i: usize| match &self.indices {
+                IndexStream::U16(v) => v[i] as usize, IndexStream::U32(v) => v[i] as usize,
+            };
+            self.opaque_centres = Some(self.groups.iter().map(|g| {
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for i in g.range.clone() {
+                    let p = Vec3::from_array(positions[index(i)]);
+                    min = min.min(p); max = max.max(p);
+                }
+                (min + max) * 0.5
+            }).collect());
+        }
+        self
     }
 
     /// Bind a terrain or prop stream to the world state that created it.
@@ -152,7 +190,7 @@ impl Source {
 
     fn select_cached(&mut self, mut inputs: SelectionInputs, show: impl FnMut(&Selection) -> bool) -> bool {
         if self.relevant_keys {
-            if self.dependencies & DEP_SHRUB == 0 {
+            if self.dependencies & DEP_SHRUB == 0 && self.opaque_centres.is_none() {
                 inputs.eye = Vec3::ZERO; inputs.forward = Vec3::ZERO;
                 inputs.scale = 0.0; inputs.planes = [Vec4::ZERO; 6];
             }
@@ -160,7 +198,23 @@ impl Source {
             if self.dependencies & DEP_TERRAIN == 0 { inputs.terrain = None; }
         }
         if self.inputs == Some(inputs) { return false; }
-        self.select(show);
+        if let Some(centres) = &self.opaque_centres {
+            let mut show = show;
+            for (g, selected) in self.groups.iter().zip(&mut self.selected) { *selected = show(&g.selection); }
+            let mut order: Vec<usize> = self.groups.iter().enumerate()
+                .filter_map(|(i, _)| self.selected[i].then_some(i)).collect();
+            // Stable ties retain packet order. Only group order changes, never
+            // triangle winding, membership, vertices or alpha-mask draws.
+            order.sort_by(|&a, &b| {
+                let depth = |i: usize| (centres[i] - inputs.eye).dot(inputs.forward);
+                depth(a).total_cmp(&depth(b))
+            });
+            if order != self.opaque_order {
+                let count = order.iter().map(|&i| self.groups[i].range.len()).sum();
+                self.published = self.indices.select_order(&self.groups, &order, count);
+                self.opaque_order = order;
+            }
+        } else { self.select(show); }
         self.inputs = Some(inputs);
         true
     }
@@ -597,5 +651,32 @@ mod tests {
         assert!(shrub_key.select_cached(moved, |_| true));
         let mut moved_with_tie_change = moved; moved_with_tie_change.ties = changed_tie.ties;
         assert!(!shrub_key.select_cached(moved_with_tie_change, |_| panic!("shrub keys ignore tie revisions")));
+    }
+}
+
+#[cfg(test)]
+mod local_graphics_tests {
+    use super::*;
+    #[test]
+    fn opaque_order_tracks_camera_and_visibility_for_both_index_widths() {
+        for narrow in [false, true] {
+            let groups = (0..2).map(|i| Group { range: i*3..i*3+3, selection: Selection::Tie { instance: i, lod: 0 } }).collect();
+            let h = Handle::<Mesh>::default();
+            let mut source = if narrow { Source::new_u16(&h, vec![0,1,2,3,4,5], groups) }
+                else { Source::new(&h, vec![0,1,2,3,4,5], groups) }.with_opaque_positions(Some(&[
+                    [0.,0.,10.], [1.,0.,10.], [0.,1.,10.], [0.,0.,2.], [1.,0.,2.], [0.,1.,2.]]));
+            source.relevant_keys = true;
+            let mut input = SelectionInputs { eye: Vec3::ZERO, forward: Vec3::Z, scale: 1., planes: [Vec4::ZERO;6], ties: None, terrain: None };
+            source.select_cached(input, |_| true);
+            assert_eq!(source.published.to_u32(), vec![3,4,5,0,1,2]);
+            input.forward = -Vec3::Z;
+            source.select_cached(input, |_| true);
+            assert_eq!(source.published.to_u32(), vec![0,1,2,3,4,5]);
+            input.eye.x = 1.;
+            source.select_cached(input, |g| matches!(g, Selection::Tie { instance: 1, .. }));
+            assert_eq!(source.published.to_u32(), vec![3,4,5]);
+            input.eye.x = 2.; source.select_cached(input, |_| false);
+            assert!(source.published.is_empty());
+        }
     }
 }

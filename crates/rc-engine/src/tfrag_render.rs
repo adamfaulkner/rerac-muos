@@ -840,6 +840,9 @@ pub fn spawn_tfrags_on(
         // MXL = ty - 1: GS LOD = log2(1/Q) + K, level = nearest, clamped to 0..MXL (K comes per vertex).
         lod.tex = Vec4::new(0.0, mxl as f32, 0.0, 0.0);
         #[cfg(feature = "vertex-data-textures")]
+        let opaque_positions = (passes == [GsPass::Opaque] && crate::world_indices::opaque_order_enabled())
+            .then(|| b.positions.clone());
+        #[cfg(feature = "vertex-data-textures")]
         let metadata = if atlas.is_some() { b.meta } else { vec![0; b.positions.len()] };
         #[cfg(feature = "vertex-data-textures")]
         let index_source = if atlas.is_some() {
@@ -902,7 +905,7 @@ pub fn spawn_tfrags_on(
         let mut index_source = index_source.map(|(indices, groups)| (match narrow_indices {
             Some(narrow) => crate::world_indices::Source::new_u16(&mesh, narrow, groups),
             None => crate::world_indices::Source::new(&mesh, indices, groups),
-        }).with_owner(modes.id()));
+        }).with_owner(modes.id()).with_opaque_positions(opaque_positions.as_deref()));
         for pass in passes {
             let mut e = commands.spawn((
                 Mesh3d(mesh.clone()),
