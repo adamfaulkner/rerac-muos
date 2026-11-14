@@ -1,5 +1,25 @@
 # Current Linux/Codex handoff
 
+**Global opaque-prop adoption IN PROGRESS, November14 UTC / November13 local.**
+User explicitly stopped the expanded sweep and requested global adoption unless
+significant slowdown. Do NOT resume the remaining planet queue or final-artifact
+benchmarks. Completed27 valid areas on levels00–08:19 gain>=3% FPS, worstaverage
+loss1.46%; five single-pair p95 regressions retained as risks. Levels09–18 not
+covered by this expanded audit. See [complete results/methods](../plan/opaque-prop-all-area-audit-2026-11-13.md).
+
+Root changed baked.rs auto policy toglobal (same existingclassifier/shaders,
+explicit0 opt-out). All74 physicalruns terminal/exact-cleaned after finalBatalia
+pair; no furtherbenchmarks. Luna runsfocusedpolicyunit, thenstandardARMbuild
+with existingPGO/ThinLTO. Root willcommitbeforebuild, delta-deployfrom installed8b0,
+reuse runtime5badaa, preserve-settings Portsupdate. Removeonlyoldexperimental4451
+before newcandidate soSD2 retainsnew+8b0+d5420. No dataverification/fullsuite or
+emergencyruntimeinstallation. Current playable still8b0 untilnewinstallreceipt.
+
+Evidence: work/handheld/opaque-prop-audit/accepted-at-adoption.json (27pairs),
+runs.jsonl (74runs), reviews.jsonl, frozenareasv1–v7. HostSIGTERM duringBatalia0OFF
+was recoveredwithoutreplay, lifecycle/cleanup clean. Stop-level08 sentinel set.
+Lastworkflowreview~04:44UTC; reviewagainif30active minutes elapse duringadoption.
+
 **Graphics follow-ups completed and installed, November 13, 16:19 UTC.**
 Ports → ReRAC now selects release
 `8b0f597a3fbb805b0926886db009b1372ee8a2f8d88c33544bbde322fb035a71`,
