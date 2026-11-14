@@ -1,0 +1,803 @@
+{
+  "purpose": "Durable accepted scenarios and results; user stopped sweep and selected global adoption. Do not automatically rerun.",
+  "resolution": [
+    640,
+    480
+  ],
+  "detail": "reduced",
+  "audio": true,
+  "scene_arrival": false,
+  "per_planet_lod": "existing auto policy",
+  "palette_texture_slots": 0,
+  "native_frame_alias": 1,
+  "opaque_terrain_split": 1,
+  "opaque_prop_split_arms": [
+    0,
+    1
+  ],
+  "release": "8b0f597a3fbb805b0926886db009b1372ee8a2f8d88c33544bbde322fb035a71",
+  "areas": [
+    {
+      "level": 0,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        132.09,
+        115.48,
+        31.43,
+        0.6627015
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        127.36000190630308,
+        111.78850734341466,
+        35.43,
+        133.6666660312323,
+        116.71049755219511,
+        32.93
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after30s",
+      "qualified_repeat": 1,
+      "fps_off": 27.258439330900607,
+      "fps_on": 38.82318327994476,
+      "p95_off_ms": 55.261984,
+      "p95_on_ms": 35.252495,
+      "actual_hz_off": 59.55,
+      "actual_hz_on": 59.548,
+      "actual_hz_scope": "whole60s including intro"
+    },
+    {
+      "level": 0,
+      "area": 1,
+      "instance": 61,
+      "hero": [
+        151.7171,
+        289.02307,
+        31.872339999999998,
+        -1.6834142164138934
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        152.39137993424887,
+        294.9850618291012,
+        35.872339999999994,
+        151.49234002191702,
+        287.0357393902996,
+        33.372339999999994
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after30s",
+      "qualified_repeat": 1,
+      "fps_off": 24.970957875003204,
+      "fps_on": 33.09026246338738,
+      "p95_off_ms": 54.984232,
+      "p95_on_ms": 36.734213000000004,
+      "actual_hz_off": 59.779,
+      "actual_hz_on": 59.769,
+      "actual_hz_scope": "whole60s including intro"
+    },
+    {
+      "level": 0,
+      "area": 2,
+      "instance": 97,
+      "hero": [
+        107.55238,
+        198.5219,
+        34.679004000000006,
+        -1.2834870393535338
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        109.25261700549365,
+        192.76784107388966,
+        38.679004000000006,
+        106.98563433150211,
+        200.43991964203676,
+        36.179004000000006
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after30s",
+      "qualified_repeat": 1,
+      "fps_off": 31.773112007657602,
+      "fps_on": 40.80289765994032,
+      "p95_off_ms": 40.263157,
+      "p95_on_ms": 35.362252,
+      "actual_hz_off": 59.656,
+      "actual_hz_on": 59.67,
+      "actual_hz_scope": "whole60s including intro"
+    },
+    {
+      "level": 1,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        162.53032,
+        136.39348,
+        60.5,
+        1.9872903
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        164.95765983513056,
+        130.90640233289994,
+        64.5,
+        159.29386688649257,
+        143.70958355613342,
+        62.0
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 26.993356622711993,
+      "fps_on": 30.634481894139494,
+      "p95_off_ms": 52.561986,
+      "p95_on_ms": 42.392716,
+      "actual_hz_off": 60.019,
+      "actual_hz_on": 60.037,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 1,
+      "area": 1,
+      "instance": 908,
+      "hero": [
+        254.51292,
+        183.20473,
+        95.57948,
+        2.5274882
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        259.4166588746263,
+        179.7473690050389,
+        99.57948,
+        247.97460150049824,
+        187.81454465994818,
+        97.07948
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 28.726479903814788,
+      "fps_on": 31.98137821676432,
+      "p95_off_ms": 51.954571,
+      "p95_on_ms": 34.850726,
+      "actual_hz_off": 60.019,
+      "actual_hz_on": 59.998,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 1,
+      "area": 2,
+      "instance": 907,
+      "hero": [
+        159.50531,
+        208.44345,
+        40.0,
+        -0.25802854
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        153.7039404570821,
+        209.97449912609113,
+        44.0,
+        167.24046939055722,
+        206.40205116521184,
+        41.5
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 34.11867030251957,
+      "fps_on": 34.431514988958725,
+      "p95_off_ms": 37.810213000000005,
+      "p95_on_ms": 46.502153,
+      "actual_hz_off": 60.008,
+      "actual_hz_on": 59.797,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 2,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        210.41,
+        170.35,
+        25.35,
+        2.3099957
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        214.4521787471938,
+        165.91595095023357,
+        29.35,
+        209.06260708426873,
+        171.82801634992214,
+        26.85
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 30.007529595568094,
+      "fps_on": 35.08331333069718,
+      "p95_off_ms": 36.514758,
+      "p95_on_ms": 35.759091,
+      "actual_hz_off": 60.015,
+      "actual_hz_on": 60.005,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 2,
+      "area": 1,
+      "instance": 711,
+      "hero": [
+        89.499916,
+        267.95456,
+        61.0,
+        0.63196087
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        84.6586916839956,
+        264.41019163283954,
+        65.0,
+        91.11365743866813,
+        269.1360161223868,
+        62.5
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 32.45828596536093,
+      "fps_on": 34.45636577072895,
+      "p95_off_ms": 37.935883,
+      "p95_on_ms": 47.709395,
+      "actual_hz_off": 57.918,
+      "actual_hz_on": 57.583,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 2,
+      "area": 2,
+      "instance": 710,
+      "hero": [
+        255.7933,
+        267.02814,
+        24.884567,
+        -0.8229782
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        251.7130558812494,
+        271.4271862524735,
+        28.884567,
+        257.15338137291684,
+        265.5617912491755,
+        26.384567
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 38.53811259078968,
+      "fps_on": 41.19020384503308,
+      "p95_off_ms": 36.490354,
+      "p95_on_ms": 34.929437,
+      "actual_hz_off": 59.989,
+      "actual_hz_on": 59.986,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 3,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        263.98196,
+        102.092476,
+        54.5,
+        1.5707964
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        263.98196043923065,
+        96.09247600000002,
+        58.5,
+        263.98195985358984,
+        104.092476,
+        56.0
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 32.4621934261879,
+      "fps_on": 31.98747596379463,
+      "p95_off_ms": 40.224493,
+      "p95_on_ms": 44.814618,
+      "actual_hz_off": 59.825,
+      "actual_hz_on": 60.01,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 3,
+      "area": 1,
+      "instance": 915,
+      "hero": [
+        201.58258,
+        343.23138,
+        80.45493,
+        2.3561945
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        205.82522072872965,
+        338.9887393544911,
+        84.45493,
+        200.1683664237568,
+        344.645593548503,
+        81.95493
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 35.899607875763095,
+      "fps_on": 35.82334227362579,
+      "p95_off_ms": 33.141189000000004,
+      "p95_on_ms": 32.181739,
+      "actual_hz_off": 59.999,
+      "actual_hz_on": 60.017,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 3,
+      "area": 2,
+      "instance": 918,
+      "hero": [
+        114.83306,
+        87.64484,
+        65.83348,
+        -1.1205093
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        112.22171618818244,
+        93.04677331099914,
+        69.83348,
+        115.70350793727252,
+        85.84419556300028,
+        67.33348
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 23.860588412420956,
+      "fps_on": 40.86628747247184,
+      "p95_off_ms": 58.263757,
+      "p95_on_ms": 29.421485,
+      "actual_hz_off": 59.851,
+      "actual_hz_on": 59.999,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 4,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        220.25,
+        162.04,
+        56.0,
+        0.73705256
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        215.80728337202152,
+        158.0073496353535,
+        60.0,
+        221.7309055426595,
+        163.3842167882155,
+        57.5
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 29.94114352250992,
+      "fps_on": 33.65963192589082,
+      "p95_off_ms": 40.164913,
+      "p95_on_ms": 36.561269,
+      "actual_hz_off": 59.982,
+      "actual_hz_on": 59.987,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 4,
+      "area": 1,
+      "instance": 507,
+      "hero": [
+        261.05145,
+        232.52792,
+        55.99966,
+        1.5707964
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        261.0514504392306,
+        226.52792000000002,
+        59.99966,
+        261.0514498535898,
+        234.52792,
+        57.49966
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 34.34668124532684,
+      "fps_on": 36.994157156383245,
+      "p95_off_ms": 39.974046,
+      "p95_on_ms": 38.709911,
+      "actual_hz_off": 59.998,
+      "actual_hz_on": 59.957,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 4,
+      "area": 2,
+      "instance": 324,
+      "hero": [
+        142.20003,
+        232.91922,
+        60.2,
+        -0.7372865985647898
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        146.64180271061068,
+        228.8855299787819,
+        64.2,
+        140.7194390964631,
+        234.263783340406,
+        61.7
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 1,
+      "fps_off": 47.52775150309691,
+      "fps_on": 50.16073505608076,
+      "p95_off_ms": 32.832878,
+      "p95_on_ms": 31.336484,
+      "actual_hz_off": 59.993,
+      "actual_hz_on": 59.993,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 5,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        338.32,
+        110.8,
+        62.7,
+        1.5899949
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        338.43518436305084,
+        104.80110572167598,
+        66.7,
+        338.2816052123164,
+        112.799631426108,
+        64.2
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 33.083400632008356,
+      "fps_on": 32.99183864171655,
+      "p95_off_ms": 34.071762,
+      "p95_on_ms": 33.901933,
+      "actual_hz_off": 60.003,
+      "actual_hz_on": 59.985,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 5,
+      "area": 1,
+      "instance": 1032,
+      "hero": [
+        223.39854,
+        223.3955,
+        45.0,
+        1.0053089
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        220.18357543496373,
+        218.32953485547313,
+        49.0,
+        224.4701948550121,
+        225.08415504817563,
+        46.5
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 1,
+      "fps_off": 40.28380879721261,
+      "fps_on": 39.69960889003978,
+      "p95_off_ms": 28.607958,
+      "p95_on_ms": 29.736296,
+      "actual_hz_off": 59.743,
+      "actual_hz_on": 59.766,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 5,
+      "area": 2,
+      "instance": 1035,
+      "hero": [
+        398.611,
+        263.485,
+        61.85,
+        -4.2290335
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        401.3995171862813,
+        258.1723573523327,
+        65.85,
+        397.68149427123956,
+        265.2558808825558,
+        63.35
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 27.565674591820944,
+      "fps_on": 28.77847209032272,
+      "p95_off_ms": 50.446009,
+      "p95_on_ms": 42.726987,
+      "actual_hz_off": 59.731,
+      "actual_hz_on": 59.755,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 6,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        247.95,
+        148.68,
+        138.3,
+        1.4269812
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        247.0900806628651,
+        142.74194150133047,
+        142.3,
+        248.23663977904496,
+        150.65935283288985,
+        139.8
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 29.73538960019838,
+      "fps_on": 31.529100693446193,
+      "p95_off_ms": 38.476729,
+      "p95_on_ms": 42.322382999999995,
+      "actual_hz_off": 60.004,
+      "actual_hz_on": 59.992,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 6,
+      "area": 1,
+      "instance": 377,
+      "hero": [
+        264.53278,
+        396.02182,
+        128.09296,
+        1.5653163
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        264.5163400018997,
+        393.02186504592777,
+        130.59296,
+        264.54373999873354,
+        398.0217899693815,
+        129.59296
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 1,
+      "fps_off": 35.74251500845111,
+      "fps_on": 37.12696369778427,
+      "p95_off_ms": 40.930951,
+      "p95_on_ms": 38.220416,
+      "actual_hz_off": 59.993,
+      "actual_hz_on": 59.923,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 6,
+      "area": 2,
+      "instance": 380,
+      "hero": [
+        177.99445,
+        318.62607,
+        141.82149,
+        -2.3646333
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        182.27274203424759,
+        322.8327572084449,
+        145.82149,
+        176.5683526552508,
+        317.2238409305184,
+        143.32149
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 39.874256863433196,
+      "fps_on": 39.76627169186662,
+      "p95_off_ms": 36.673261,
+      "p95_on_ms": 39.282202000000005,
+      "actual_hz_off": 59.995,
+      "actual_hz_on": 59.982,
+      "actual_hz_scope": "whole30s"
+    },
+    {
+      "level": 7,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        264.55,
+        72.13,
+        45.77,
+        2.4569
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        269.19768076174773,
+        68.33539019965423,
+        49.77,
+        263.00077307941746,
+        73.39486993344858,
+        47.27
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after40s",
+      "qualified_repeat": 1,
+      "fps_off": 42.468297075071476,
+      "fps_on": 42.677428715350004,
+      "p95_off_ms": 33.393397,
+      "p95_on_ms": 31.904316,
+      "actual_hz_off": 59.706,
+      "actual_hz_on": 59.712,
+      "actual_hz_scope": "whole70s including intro"
+    },
+    {
+      "level": 7,
+      "area": 1,
+      "instance": 397,
+      "hero": [
+        289.99704,
+        413.4627,
+        73.918755,
+        1.5700313
+      ],
+      "camera_mode": "follow",
+      "fly_eye_target": null,
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after40s",
+      "qualified_repeat": 2,
+      "fps_off": 35.77721132362383,
+      "fps_on": 42.10560894150087,
+      "p95_off_ms": 37.194117,
+      "p95_on_ms": 35.496072,
+      "actual_hz_off": 59.803,
+      "actual_hz_on": 59.808,
+      "actual_hz_scope": "whole70s including intro"
+    },
+    {
+      "level": 7,
+      "area": 2,
+      "instance": 396,
+      "hero": [
+        248.57687,
+        305.85278,
+        72.00877,
+        1.0617946
+      ],
+      "camera_mode": "fly",
+      "fly_eye_target": [
+        245.65303540205375,
+        300.61339155822054,
+        76.00877,
+        249.55148153264878,
+        307.5992428139265,
+        73.50877
+      ],
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after40s",
+      "qualified_repeat": 1,
+      "fps_off": 38.98376898256251,
+      "fps_on": 39.42767805193133,
+      "p95_off_ms": 31.909643000000003,
+      "p95_on_ms": 30.627824,
+      "actual_hz_off": 59.704,
+      "actual_hz_on": 59.679,
+      "actual_hz_scope": "whole70s including intro"
+    },
+    {
+      "level": 8,
+      "area": 0,
+      "instance": 0,
+      "hero": [
+        151.52,
+        196.72,
+        37.83,
+        -0.16999507
+      ],
+      "camera_mode": "follow",
+      "fly_eye_target": null,
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after40s",
+      "qualified_repeat": 1,
+      "fps_off": 22.368697803151147,
+      "fps_on": 26.296827865371696,
+      "p95_off_ms": 56.150284,
+      "p95_on_ms": 57.45124,
+      "actual_hz_off": 59.786,
+      "actual_hz_on": 59.798,
+      "actual_hz_scope": "whole70s including intro"
+    },
+    {
+      "level": 8,
+      "area": 1,
+      "instance": 801,
+      "hero": [
+        311.3389,
+        97.47155,
+        37.416378,
+        -2.6623545
+      ],
+      "camera_mode": "follow",
+      "fly_eye_target": null,
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "post-intro tail after40s",
+      "qualified_repeat": 1,
+      "fps_off": 28.199376860509908,
+      "fps_on": 34.50205029583951,
+      "p95_off_ms": 55.681729,
+      "p95_on_ms": 38.091012,
+      "actual_hz_off": 59.76,
+      "actual_hz_on": 59.809,
+      "actual_hz_scope": "whole70s including intro"
+    },
+    {
+      "level": 8,
+      "area": 2,
+      "instance": 800,
+      "hero": [
+        268.33002,
+        287.57867,
+        36.235,
+        2.9561234
+      ],
+      "camera_mode": "follow",
+      "fly_eye_target": null,
+      "input": "0-100000:stick 0 0",
+      "timing_scope": "whole30s",
+      "qualified_repeat": 0,
+      "fps_off": 23.09947283017843,
+      "fps_on": 28.404962324407222,
+      "p95_off_ms": 59.048735,
+      "p95_on_ms": 40.856363,
+      "actual_hz_off": 56.051,
+      "actual_hz_on": 56.41,
+      "actual_hz_scope": "whole30s"
+    }
+  ]
+}

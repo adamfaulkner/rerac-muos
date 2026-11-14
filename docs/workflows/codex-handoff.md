@@ -1,24 +1,35 @@
 # Current Linux/Codex handoff
 
-**Global opaque-prop adoption IN PROGRESS, November14 UTC / November13 local.**
-User explicitly stopped the expanded sweep and requested global adoption unless
-significant slowdown. Do NOT resume the remaining planet queue or final-artifact
-benchmarks. Completed27 valid areas on levels00–08:19 gain>=3% FPS, worstaverage
-loss1.46%; five single-pair p95 regressions retained as risks. Levels09–18 not
-covered by this expanded audit. See [complete results/methods](../plan/opaque-prop-all-area-audit-2026-11-13.md).
+**Global opaque-prop optimization installed — November14, 05:26 UTC.**
+User stopped the expanded sweep and requested global adoption unless significant
+slowdown. This task is complete: do NOT resume the remaining planet queue or add
+final-artifact benchmarks. Code commit `249c6e7` makes the existing exact-opaque
+fixed-prop `auto` policy global; explicit `RC_TIE_OPAQUE_SPLIT=0` remains an opt-out.
+No new shader, geometry reduction, audio or framebuffer change was introduced.
 
-Root changed baked.rs auto policy toglobal (same existingclassifier/shaders,
-explicit0 opt-out). All74 physicalruns terminal/exact-cleaned after finalBatalia
-pair; no furtherbenchmarks. Luna runsfocusedpolicyunit, thenstandardARMbuild
-with existingPGO/ThinLTO. Root willcommitbeforebuild, delta-deployfrom installed8b0,
-reuse runtime5badaa, preserve-settings Portsupdate. Removeonlyoldexperimental4451
-before newcandidate soSD2 retainsnew+8b0+d5420. No dataverification/fullsuite or
-emergencyruntimeinstallation. Current playable still8b0 untilnewinstallreceipt.
+Completed 27 valid areas across levels 00–08: 19 gain at least 3% FPS; worst observed
+average loss 1.46%. Five single-pair p95 regressions remain documented playtest
+risks. Levels 09–18 were not covered by this expanded sweep. All 74 physical runs
+are terminal/exact-cleaned. See [results, limitations and reproduction](../plan/opaque-prop-all-area-audit-2026-11-13.md)
+and the [tracked accepted-scenario manifest](../plan/opaque-prop-audit-scenarios-2026-11-13.json).
 
-Evidence: work/handheld/opaque-prop-audit/accepted-at-adoption.json (27pairs),
-runs.jsonl (74runs), reviews.jsonl, frozenareasv1–v7. HostSIGTERM duringBatalia0OFF
-was recoveredwithoutreplay, lifecycle/cleanup clean. Stop-level08 sentinel set.
-Lastworkflowreview~04:44UTC; reviewagainif30active minutes elapse duringadoption.
+**Ports → ReRAC** selects release
+`51eb7e700712773e1e2c726fa6648501980e8ddb5d6e61a79ad3e1882b6e3bb9`,
+executable SHA256 `7a112207a49ab012f0c6e3d1dc9c82cd17223e2283dd4fa7bfabd15510f4e174`.
+Focused policy test 1/1 and ARM PGO/ThinLTO build passed. Build:
+`work/handheld/20261114T051933Z-build-5d65482c9f35`; delta deployment:
+`work/handheld/20261114T052529Z-deploy-ec24df262bf6` (427,627-byte archive from 8b0).
+Install receipt:
+`work/handheld/native-pipeline-experiments/global-props-install-20261114T052603Z/receipt.json`.
+Only executable selection/digest changed. Existing launcher/readme/runtime,
+performance settings and saves were preserved; runtime 5badaa was reused.
+
+Guarded retention `20261114T052032Z-guarded-retention-f1b47ca10df7` removed only
+old experimental 4451. SD2 retains new 51eb7e7 + 8b0 + d5420 game candidates, the
+shared runtime/dataset and user content. No further benchmark, data verification,
+full-suite run or automatic launch was performed. Device left at native launcher.
+Separate local-only emergency-exit supervisor work below remains uninstalled.
+Next work should follow user play feedback, not reopen the cancelled audit.
 
 **Graphics follow-ups completed and installed, November 13, 16:19 UTC.**
 Ports → ReRAC now selects release

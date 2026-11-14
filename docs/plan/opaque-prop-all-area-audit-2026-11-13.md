@@ -5,7 +5,7 @@
 On November14 UTC (November13 local), the user stopped the requested all-planet
 sweep and directed global adoption unless there was a significant slowdown.
 At that point, **27 qualified areas across nine levels** had completed matched
-ON/OFF comparisons. Nineteen areas gained at least3% average FPS; the worst
+ON/OFF comparisons. Nineteen areas gained at least 3% average FPS; the worst
 average-FPS loss was1.46%. The Veldin-only conclusion was too narrow.
 
 Enable the existing exact-opaque fixed-prop split globally through the default
@@ -14,8 +14,8 @@ reduction, alpha threshold, shader algorithm, audio change or framebuffer scheme
 is introduced. Eligibility still requires exact opacity for every vertex color
 and the complete source texture mip chain; morphing geometry remains excluded.
 
-This is a pragmatic adoption decision, not completion of the original19-level
-audit. Levels09–18 were not reached in this expanded sweep. The earlier single
+This is a pragmatic adoption decision, not completion of the original 19-level
+audit. Levels 09–18 were not reached in this expanded sweep. The earlier single
 starting-route samples on Gaspar09/Pokitaru11 were approximately neutral and do
 not constitute three-area coverage. Do not resume the cancelled sweep or demand
 a new final-artifact benchmark before installing this policy-only change.
@@ -24,7 +24,7 @@ a new final-artifact benchmark before installing this policy-only change.
 
 Each entry is the percent change in average FPS, ON versus OFF. Area numbering
 refers to the frozen manifest and documented replacements below. All runs use
-native640×480, Reduced detail, audio on, existing per-planet LOD policy and normal
+native 640×480, Reduced detail, audio on, existing per-planet LOD policy and normal
 clocks. These are sampled areas, not whole-planet minimum frame rates.
 
 | Level | Area0 | Area1 | Area2 | Median gain |
@@ -39,7 +39,7 @@ clocks. These are sampled areas, not whole-planet minimum frame rates.
 | 07 Umbris | +0.5% | +17.7% | +1.1% | +1.1% |
 | 08 Batalia | +17.6% | +22.4% | +23.0% | +22.4% |
 
-No significant average-FPS regression was observed in these27 areas. Five pairs
+No significant average-FPS regression was observed in these 27 areas. Five pairs
 did show worse p95 frame times: Novalis2 +23.0%, Aridia1 +25.8%, Metropolis0
 +11.4%, Blarg0 +10.0%, Blarg2 +7.1%. Those are single-pair observations, not
 confirmed repeatable regressions; retain them as playtest risks. Global adoption
@@ -47,7 +47,7 @@ does not mean every frame-time metric improved. No planet exception is selected
 from a roughly neutral average-FPS result.
 
 Metropolis2 had the largest gain (23.861→40.866 FPS). Existing logs show the same
-45,432 selected world indices and469,677 resident prop vertices, with similar
+45,432 selected world indices and 469,677 resident prop vertices, with similar
 actor/audio activity. Mean eglSwapBuffers differed21.151→0.312ms; the cause is
 not proven to be shader cost rather than presentation backpressure. A reversed
 repeat was planned but cancelled with the sweep; do not call that magnitude
@@ -94,9 +94,9 @@ while FPS/p95 score only the final settled gameplay interval.
 
 ## Method and exclusions
 
-The original plan froze57 candidate positions before timings: ordinary start
+The original plan froze 57 candidate positions before timings: ordinary start
 plus two widely separated checkpoint regions selected by maximum minimum XY
-distance (at least30units). Veldin and one Eudora location used crate landmarks
+distance (at least 30 units). Veldin and one Eudora location used crate landmarks
 where checkpoint coverage was insufficient. Neither FPS nor opaque-triangle
 counts selected positions. Every ON/OFF pair used the same release, region,
 camera mode and neutral input. Pair order alternated by level+area+repeat.
@@ -105,13 +105,13 @@ All runs reused installed release8b0f597a3fbb805b0926886db009b1372ee8a2f8d88c335
 executable4ccd8764b781a6de932951828c2550d920767b979c0e7c35b594464b18f91ddd.
 No game/runtime binary was transferred during the audit, and no dataset
 provenance was reverified. Every completed disposable SD2 run was collected and
-exact-cleaned. There are74 collected runs:54 form the27 accepted pairs;20 are
+exact-cleaned. There are 74 collected runs: 54 form the 27 accepted pairs; 20 are
 retained as invalid timing or framing evidence.
 
-Ordinary samples measure30seconds after pipeline readiness and5seconds warmup.
-Veldin repeat1 collects60seconds and scores complete intervals starting after30s.
-Umbris and Batalia conversation replacements collect70seconds and score intervals
-starting after40s. The crossing interval is discarded; FPS uses actual retained
+Ordinary samples measure 30 seconds after pipeline readiness and 5 seconds warmup.
+Veldin repeat1 collects 60 seconds and scores complete intervals starting after 30s.
+Umbris and Batalia conversation replacements collect 70 seconds and score intervals
+starting after 40s. The crossing interval is discarded; FPS uses actual retained
 duration and percentiles use the engine nearest-rank rule. Original performance
 JSON is unchanged. Log timestamp bounds prove scene completion before the cutoff;
 unclosed scenes, later scene/travel events, deaths, frozen heroes, scripted gold
@@ -119,10 +119,10 @@ bolt pickups and runtime errors invalidate a sample.
 
 Veldin scene4 and Umbris scene0 are mandatory fresh-game introductions. Batalia
 area0 scene0 moves only the NPC; area1 scene3 settles Ratchet beside the same NPC
-with at most10.2units displacement. Its Infobot price prompt is ordinary HUD and
+with at most 10.2 units displacement. Its Infobot price prompt is ordinary HUD and
 does not pause gameplay. The settled samples preserve distinct regions.
 
-Fixed fly views initially used an eye6units behind/+4Z; v2 aimed closer to the
+Fixed fly views initially used an eye 6 units behind/+4Z; v2 aimed closer to the
 hero. Valid paired views remain accepted. Obstructed views were replaced: Veldin2
 and Eudora2 reverse the view, Blarg1 uses a shorter/lower eye. Rilgar1 originally
 triggered a gold-bolt pickup/relocation; replace checkpoint1034 with1032 at
@@ -141,10 +141,14 @@ those in the same elevated context when recovery is actually needed.
 
 ## Reproduction and custody
 
+The [tracked scenario manifest](opaque-prop-audit-scenarios-2026-11-13.json)
+preserves accepted hero/camera coordinates, modes, timing scopes and raw result
+values, so reproduction does not depend solely on ignored local work files.
+
 Host evidence root: `work/handheld/opaque-prop-audit/`. `areas-v1.json` through
 `areas-v7.json` preserve frozen scenario revisions; `runs.jsonl` stores measurements,
 `reviews.jsonl` stores qualification decisions, and `accepted-at-adoption.json`
-freezes the27 accepted pairs. `protocol-before-adoption.md` retains the full
+freezes the 27 accepted pairs. `protocol-before-adoption.md` retains the full
 pre-adoption protocol history. Device runs/captures live in corresponding host
 `work/handheld/native-pipeline-experiments/*propaudit*` directories.
 
@@ -157,7 +161,39 @@ area2 r1v4;05 areas0/2 r0v2 andarea1 r1v5;06 areas0/2 r0v2 andarea1 r1v6;
 
 Root owned code/helpers/conclusions; Luna operated builds/tests/device runs;
 Astra advised methods/source questions; a separate Astra reviewed workflow only
-at30-minute checkpoints. The final adoption needs only the focused policy test,
+at 30-minute checkpoints. The final adoption needs only the focused policy test,
 one standard ARM build, delta deployment and settings-preserving Ports update.
 Retain current plus at most two older game candidates on SD2; reuse runtime,
 preserve saves/settings, and perform no additional performance sweep.
+
+## Installed result — November14, 05:26 UTC
+
+Code commit `249c6e7` enables `auto` globally. The focused existing policy test
+passed 1/1 in rerac-dev; the standard ARM PGO/ThinLTO build passed. No GPU test,
+full suite or additional physical benchmark was run after the user stopped the
+sweep. An initial build invocation failed before compilation because its image-ID
+environment was missing; the corrected invocation used the existing container's
+actual image ID and succeeded. No container rebuild or dataset check was needed.
+
+Normal **Ports → ReRAC** now selects release
+`51eb7e700712773e1e2c726fa6648501980e8ddb5d6e61a79ad3e1882b6e3bb9`,
+executable SHA256 `7a112207a49ab012f0c6e3d1dc9c82cd17223e2283dd4fa7bfabd15510f4e174`.
+The 427,627-byte delta archive used installed 8b0 as its base and reused unchanged
+assets/runtime. This is transfer size, not total SD write volume when reconstructing
+the new executable. The settings-preserving installer changed only the executable
+selection/digest; launcher/readme/runtime controller and performance settings are
+identical in its before/after receipt, with no settings-file or save writes.
+
+Evidence:
+
+- Policy test: `work/handheld/opaque-prop-audit/global-policy-test.log`.
+- ARM build: `work/handheld/20261114T051933Z-build-5d65482c9f35`.
+- Delta deployment: `work/handheld/20261114T052529Z-deploy-ec24df262bf6`.
+- Installation: `work/handheld/native-pipeline-experiments/global-props-install-20261114T052603Z/receipt.json`.
+- Guarded retention: `work/handheld/20261114T052032Z-guarded-retention-f1b47ca10df7/cleanup-receipt.json`.
+
+Only old experimental 4451 was removed. SD2 retains installed 51eb7e7 plus 8b0 and
+d5420 backups; shared runtime 5badaa, dataset and user content remain. All audit
+runs were already terminal and exact-cleaned. The device remains at the native
+launcher; no final benchmark or automatic game launch was added. Separate local
+emergency-exit runtime work remains uninstalled.
