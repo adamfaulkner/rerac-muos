@@ -92,19 +92,18 @@ boundaries by source inspection, not exhaustive gameplay validation.
 | `display_blend`, `gs_post`, `render_compat/view_bindings` | Deferred writes target current render-world views in preparation schedules, after main-world extraction/synchronization. No direct commands through retired main-world entity cache. `EffectEntities` and tagged entity maps rebuild on extraction. | Safe for audited main-world lifetime. |
 | `render_data`, `render_compat`, `world_atlas`, materials/mesh factories | Asset owners and setup helpers; no additional persistent entity command producer found. | Outside stale Entity risk, no modification recommended. |
 
-## Remaining verification for root/tester
+## Verification rationale
 
 1. Keep the strict `ExtraMobys` entity inserts: a newly spawned/reserved entity
    and an actually stale cached entity must not be conflated.
-2. Run the focused Last ordering and repeated scene-owner release regressions
-   and skipped-generation lifecycle regressions (root/tester responsibility).
-3. Exercise travel actor replacement versus hidden-world membership with the
-   actual PostUpdate dependency used in production; assert an outgoing actor is
-   removed and no queued membership write targets it. This tests L4 rather than
-   only a generic despawn helper.
-4. A gameplay departure/arrival acceptance run should cover outgoing world
-   retirement, flight, level swap, lazy destination setup, and resumed world
-   uploads. The source audit cannot substitute for that runtime evidence.
+2. Focused Last ordering, repeated scene-owner release and skipped-generation
+   regressions pass (results below).
+3. Four full ship runs exercise travel actor replacement and hidden-world
+   membership using the production PostUpdate dependency; no queued write
+   targets a removed actor. The explicit ordering prevents the audited race.
+4. All four successful routes cover outgoing world retirement, flight, level
+   swap, lazy destination setup, and resumed uploads. Source inspection alone
+   would not establish this runtime evidence.
 
 No recommendation to blanket-add `try_insert`, retain all outgoing render
 resources, or disable entity error handling. No production edits were made by
@@ -112,23 +111,64 @@ this agent. Further limitations: loader-error recovery after committing early
 retirement is pre-existing behavior outside the captured stale-entity fault;
 this audit does not claim all gameplay, rendering or driver bugs are eliminated.
 
-## Validation and installation status
+## Validation and production candidate
 
-The focused Last retirement ordering tests (2/2), actor lifetime tests (3/3), and repeated scene slot-release test (1/1; ten cycles with one available
-slot) passed. Evidence: `work/transition-exit-20261114/`. The skipped-generation test passes; four full departure/flight/arrival routes
-are pending against one frozen local executable.
-The actual Ports shell fixture already passed eight entry/exit combinations
-(content/application, normal/panic); see the incident report below.
+Focused Rust tests passed: Last ordering 2/2, actor lifetimes 3/3 (including
+skipped-generation reset), scene retirement 1/1 (ten cycles with one simulation
+slot). The actual Ports shell passed one fixture covering eight entry/exit
+combinations. No broad suite or game-data re-verification was performed.
 
-Production installation remains pending until the focused local routes pass.
-Build from the current source snapshot, preserving the user's unrelated graphics
-work. Deploy as a delta from installed51eb7; reuse the existing runtime/image.
-Select the new game and corrected `/mnt/sdcard/ROMS/Ports/ReRAC.sh` together under
-the existing play lock, refusing an active application or pending launch. Preserve
-saves, settings, brightness and dataset. Installation helper and exact receipts:
-`work/lifecycle-sweep-20261114/`. Retain current plus at most two old game builds.
+Four full ship routes passed on one frozen dev+vertex-data-textures executable:
 
-The separate external SIGKILL runtime patch is not part of this incident fix;
-it remains uninstalled pending its own qualification. The captured incident had
-already terminated the game, so fixing the Ports return action is essential.
-See [incident evidence and menu repair](handheld-long-session-exit-2026-11-14.md).
+| Route | Departure, world retirement, flight, swap, landing | Capture |
+| --- | --- | --- |
+| 04→06: Eudora→Blarg Station | Passed, destination landing ended in mode0 | frame4800, 640×480 |
+| 06→04: Blarg Station→Eudora | Passed, including station movie/card step | frame4800, 640×480 |
+| 03→02: Metropolis→Aridia | Passed, destination landing ended in mode0 | frame4800, 640×480 |
+| 01→03: Novalis→Metropolis | Passed, destination landing ended in mode0 | frame4800, 640×480 |
+
+Root reviewed all four images; Ratchet and destination geometry are visible.
+Logs confirm actual destination entry and resumed gameplay; no stale-entity,
+shader or fatal GLES failure. Three existing EGL context-probe0x3009 messages
+precede the successful ES3.2 adapter selection and are the established baseline.
+Local audio mixing was enabled, but no local sound-output device was available.
+These are correctness runs, not performance measurements or a full playthrough.
+Evidence: `work/transition-exit-20261114/routes/`, with per-route logs/captures;
+focused test logs are in its parent directory.
+
+Fix commits: `e1ffd9c` and `5552d65`. Local executable SHA256:
+`b2f151424d27906141fe7d75a37da7dc1bcbffbfb32bd488008a4f2fc7626b5d`.
+Production PGO/ThinLTO build passed in5m23s:
+`work/handheld/20261114T212010Z-build-873af475aedf`.
+ARM executable SHA256:
+`668c23c5ff7c75a1e40b07c198747aed04866663a9cc98548f213fde55e0362e`.
+The build preserves the user's unrelated dirty graphics changes; source archive
+SHA256 `43b9732bcb9247068aa5cd4b01e6fa7c14a240a6084388d973ffcb911bb7a968`
+records the exact snapshot. Those unrelated edits were not included in this
+bug-fix commit.
+
+Installation pending delta deployment from51eb7. Select the new engine and
+corrected `/mnt/sdcard/ROMS/Ports/ReRAC.sh` under the existing play lock, refusing
+an active application or pending launch. Preserve saves, settings, brightness,
+shared runtime/image and dataset. Helper/receipts: `work/lifecycle-sweep-20261114/`.
+Retain current plus at most two old game builds. No forced hardware fault test.
+
+The separate external SIGKILL runtime patch remains uninstalled pending its own
+qualification. The captured incident had already terminated the game; the Ports
+return-action repair addresses that observed frozen screen. See
+[incident evidence and menu repair](handheld-long-session-exit-2026-11-14.md).
+
+## Excluded synthetic Veldin departure
+
+The forced-fullship 00→01 fixture stalled in fly-away both at frame4800 and
+during its longer frame10000 attempt (stopped after approximately7800 ticks).
+Neither counts as a successful route. A registered class531 transport exists,
+so absence of a ship is **not** the diagnosis. The natural first departure is
+`story::level_exit(w, 1)` in `moby_update/classes/units/veldin_story.rs`, after
+Clank dialogue; it bypasses the generic ship fly-away forced by this fixture.
+A missing fly-away path could explain the synthetic stall, but the actual
+settings value was not established. No production workaround was added.
+Use Novalis→Metropolis (01→03) as the fourth normal ship lifecycle route.
+The source audit and successful routes do not establish first-departure
+story-progression acceptance; these unsuitable fixture attempts are retained
+under `work/transition-exit-20261114/routes/00-to-01*`.
