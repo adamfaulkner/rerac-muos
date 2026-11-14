@@ -285,7 +285,7 @@ impl Plugin for GameplayPlugin {
                 PostUpdate,
                 (
                     publish_statics.before(upload).before(caster_order),
-                    upload.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
+                    upload.run_if(crate::travel_render::world_uploads_enabled).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
                     write_visible.after(moby_render::update_moby_occlusion).after(upload),
                     caster_order.before(moby_render::update_moby_occlusion),
                 ),

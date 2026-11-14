@@ -33,7 +33,7 @@ impl Plugin for AfterImagePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             PostUpdate,
-            draw.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
+            draw.run_if(crate::travel_render::world_uploads_enabled).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
         );
     }
 }

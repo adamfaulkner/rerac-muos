@@ -211,6 +211,13 @@ impl Travel {
 #[derive(Component)]
 pub(crate) struct TravelHidden;
 
+/// Outgoing gameplay meshes are retired during Update while flight retains Play.
+/// Do not queue PostUpdate writes through their cached entity IDs in that interval.
+/// Flight's own actor renderer deliberately does not use this condition.
+pub(crate) fn world_uploads_enabled(travel: Option<Res<Travel>>) -> bool {
+    travel.is_none_or(|travel| !travel.blanked())
+}
+
 pub struct TravelPlugin;
 
 impl Plugin for TravelPlugin {
@@ -540,6 +547,41 @@ fn apply_audio(reqs: &[SpaceAudio]) {
 #[cfg(test)]
 mod actor_lifetime_tests {
     use super::*;
+
+    #[test]
+    fn retired_world_uploads_stop_while_flight_continues_and_resume_on_arrival() {
+        #[derive(Resource)]
+        struct CachedWorld(Entity);
+        #[derive(Resource, Default)]
+        struct FlightFrames(u32);
+        fn retire(mut commands: Commands, cached: Res<CachedWorld>, travel: Res<Travel>) {
+            if travel.blanked() { commands.entity(cached.0).despawn(); }
+        }
+        fn upload(mut commands: Commands, cached: Res<CachedWorld>) {
+            // Same deferred command as ExtraMobys::show_slot: this panics if
+            // it runs after Update retires the cached outgoing world entity.
+            commands.entity(cached.0).insert((Visibility::Inherited, Transform::IDENTITY));
+        }
+        let mut app = App::new();
+        let old = app.world_mut().spawn_empty().id();
+        app.insert_resource(CachedWorld(old)).init_resource::<Travel>()
+            .init_resource::<FlightFrames>()
+            .add_systems(Update, retire)
+            .add_systems(PostUpdate, upload.run_if(world_uploads_enabled))
+            .add_systems(PostUpdate, |mut frames: ResMut<FlightFrames>| frames.0 += 1);
+        app.update();
+        assert!(app.world().get::<Transform>(old).is_some());
+        app.world_mut().resource_mut::<Travel>().blank = true;
+        app.update();
+        assert!(app.world().get_entity(old).is_err());
+        assert_eq!(app.world().resource::<FlightFrames>().0, 2);
+        let next = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<CachedWorld>().0 = next;
+        app.world_mut().resource_mut::<Travel>().blank = false;
+        app.update();
+        assert!(app.world().get::<Transform>(next).is_some());
+        assert_eq!(app.world().resource::<FlightFrames>().0, 3);
+    }
 
     #[test]
     fn restarting_ship_scene_retires_previous_actor_entities() {
