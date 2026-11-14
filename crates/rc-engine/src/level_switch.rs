@@ -48,6 +48,11 @@ pub struct LevelPostStartup;
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LevelUnload;
 
+/// Frame-boundary lifecycle: flush all Update/PostUpdate entity writes before
+/// retiring the outgoing world, then start/commit the destination load.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LevelEndFrame { Retire, Switch }
+
 /// An entity a level change keeps (the main camera, the movie UI).
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct KeepAcrossLevels;
@@ -166,8 +171,9 @@ impl Plugin for LevelSwitchPlugin {
             .init_resource::<LevelGeneration>()
             .init_resource::<LevelChange>()
             .add_systems(PostStartup, run_level_startup)
-            .add_systems(Last, launch_pending.before(apply_switch))
-            .add_systems(Last, apply_switch);
+            .configure_sets(Last, (LevelEndFrame::Retire, LevelEndFrame::Switch).chain())
+            .add_systems(Last, launch_pending.before(apply_switch).in_set(LevelEndFrame::Switch))
+            .add_systems(Last, apply_switch.in_set(LevelEndFrame::Switch));
         #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
         {
             app.add_systems(Last, reclaim_loading_heap.before(apply_switch));
@@ -288,6 +294,38 @@ fn despawn_level_entities(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_follows_deferred_frame_writes_and_precedes_destination_spawn() {
+        #[derive(Component)]
+        struct Outgoing;
+        #[derive(Component)]
+        struct Updated;
+        #[derive(Component)]
+        struct Destination;
+        fn write(mut commands: Commands, entities: Query<Entity, With<Outgoing>>) {
+            for entity in &entities { commands.entity(entity).insert(Updated); }
+        }
+        fn retire(mut commands: Commands, entities: Query<(Entity, Has<Updated>), With<Outgoing>>) {
+            for (entity, updated) in &entities {
+                assert!(updated, "frame writes must be applied before retirement");
+                commands.entity(entity).despawn();
+            }
+        }
+        fn switch(mut commands: Commands, outgoing: Query<Entity, With<Outgoing>>) {
+            assert!(outgoing.is_empty(), "retirement commands must apply before the swap");
+            commands.spawn(Destination);
+        }
+        let mut app = App::new();
+        let old = app.world_mut().spawn(Outgoing).id();
+        app.configure_sets(Last, (LevelEndFrame::Retire, LevelEndFrame::Switch).chain())
+            .add_systems(PostUpdate, write)
+            .add_systems(Last, retire.in_set(LevelEndFrame::Retire))
+            .add_systems(Last, switch.in_set(LevelEndFrame::Switch));
+        app.update();
+        assert!(app.world().get_entity(old).is_err());
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<Destination>>().iter(app.world()).count(), 1);
+    }
 
     #[test]
     fn dormant_meshes_unload_with_their_level_and_keep_rules_still_apply() {

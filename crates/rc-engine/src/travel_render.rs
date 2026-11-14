@@ -211,7 +211,7 @@ impl Travel {
 #[derive(Component)]
 pub(crate) struct TravelHidden;
 
-/// Outgoing gameplay meshes are retired during Update while flight retains Play.
+/// Outgoing gameplay meshes are retired at frame end while flight retains Play.
 /// Do not queue PostUpdate writes through their cached entity IDs in that interval.
 /// Flight's own actor renderer deliberately does not use this condition.
 pub(crate) fn world_uploads_enabled(travel: Option<Res<Travel>>) -> bool {
@@ -229,7 +229,7 @@ impl Plugin for TravelPlugin {
             .add_systems(FixedUpdate, pre_tick.before(GameTick).after(crate::scene_render::SceneFrameSet))
             .add_systems(FixedUpdate, post_tick.after(GameTick).after(crate::scene_render::actor_mobys).before(crate::menu_render::MenuFrameSet))
             .add_systems(Update, hud_layer.after(MenuPrims).before(HudBuild))
-            .add_systems(PostUpdate, (upload_actors, view_layers))
+            .add_systems(PostUpdate, (upload_actors.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate), view_layers))
             .add_systems(PostUpdate, force_hidden.after(moby_render::update_moby_occlusion).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
         // A bounded lab-only shortcut to exercise a real level transition
         // without replaying the opening. Never enable it with a writable card.
@@ -581,6 +581,37 @@ mod actor_lifetime_tests {
         app.update();
         assert!(app.world().get::<Transform>(next).is_some());
         assert_eq!(app.world().resource::<FlightFrames>().0, 3);
+    }
+
+    #[test]
+    fn skipped_upload_observes_generation_change_on_resume() {
+        #[derive(Resource)]
+        struct Destination(Entity);
+        fn upload(
+            mut commands: Commands, generation: Res<crate::level_switch::LevelGeneration>,
+            destination: Res<Destination>, mut cached: Local<Option<Entity>>,
+        ) {
+            if generation.is_changed() { *cached = Some(destination.0); }
+            commands.entity(cached.expect("generation initializes cache"))
+                .insert((Visibility::Inherited, Transform::IDENTITY));
+        }
+        let mut app = App::new();
+        let old = app.world_mut().spawn_empty().id();
+        app.insert_resource(Destination(old)).init_resource::<Travel>()
+            .init_resource::<crate::level_switch::LevelGeneration>()
+            .add_systems(PostUpdate, upload.run_if(world_uploads_enabled));
+        app.update();
+        app.world_mut().resource_mut::<Travel>().blank = true;
+        app.world_mut().despawn(old);
+        let next = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<Destination>().0 = next;
+        app.world_mut().resource_mut::<crate::level_switch::LevelGeneration>().0 += 1;
+        app.update();
+        app.update();
+        assert!(app.world().get::<Transform>(next).is_none());
+        app.world_mut().resource_mut::<Travel>().blank = false;
+        app.update();
+        assert!(app.world().get::<Transform>(next).is_some());
     }
 
     #[test]

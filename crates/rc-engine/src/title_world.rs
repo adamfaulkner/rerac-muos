@@ -191,7 +191,8 @@ impl Plugin for TitleWorldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TitleWorldRt>()
             .add_systems(crate::level_switch::LevelUnload, unload)
-            .add_systems(Update, (spawn, retire_handheld_scenery).chain())
+            .add_systems(Update, spawn)
+            .add_systems(Last, retire_handheld_scenery.in_set(crate::level_switch::LevelEndFrame::Retire))
             .add_systems(FixedUpdate, tick.after(crate::menu_render::MenuFrameSet))
             .add_systems(
                 PostUpdate,
