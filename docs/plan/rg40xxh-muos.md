@@ -12,6 +12,12 @@ working hardware procedures and observed inventory are in the
 
 ## Current position and task queue
 
+**2026-11-14:** Captured transition panic and muOS Ports return-action failure
+fixed and installed as SD2 release124a0. Comprehensive render-owner audit also
+fixed deferred retirement races and a cutscene simulation-slot leak. Six focused
+Rust tests and four local ship routes pass; user hardware playtest remains.
+See [lifecycle sweep and installation](render-lifecycle-sweep-2026-11-14.md).
+
 **Current user priority, 2026-11-09:** Prepare an interactive muOS Ports
 build for human playtesting, including normal front end, new game, persistent
 SD2 save/load, audio and controls, and address the reported dark display. See

@@ -1,5 +1,12 @@
 # Long-session Menu+Start freeze investigation
 
+**Update, November14 21:46UTC:** the captured transition panic and Ports return-action
+fixes are committed and installed on SD2 (release124a0). The comprehensive render
+lifetime sweep found and fixed additional ordering/scene-slot issues; six focused
+Rust tests and four normal ship routes pass. [Audit and installation receipts](render-lifecycle-sweep-2026-11-14.md). Earlier pending-install statements below
+describe the investigation timeline. The separate external SIGKILL runtime patch
+remains uninstalled; no new physical fault was induced.
+
 The user reports a frozen last frame after Menu+Start following prolonged play.
 A hard reset boots into the game again; Menu+Start then works in that short
 session. Preserve all newer graphics work. No game was launched, stopped,

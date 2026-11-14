@@ -147,11 +147,28 @@ SHA256 `43b9732bcb9247068aa5cd4b01e6fa7c14a240a6084388d973ffcb911bb7a968`
 records the exact snapshot. Those unrelated edits were not included in this
 bug-fix commit.
 
-Installation pending delta deployment from51eb7. Select the new engine and
-corrected `/mnt/sdcard/ROMS/Ports/ReRAC.sh` under the existing play lock, refusing
-an active application or pending launch. Preserve saves, settings, brightness,
-shared runtime/image and dataset. Helper/receipts: `work/lifecycle-sweep-20261114/`.
-Retain current plus at most two old game builds. No forced hardware fault test.
+Installed at21:46UTC on SD2. Selected release:
+`124a0a21f37a4f50e0abc1c865e6c5c049445756ccba0423893fa9c810343049`.
+Delta publication: `work/handheld/20261114T214513Z-deploy-99c0d59abe5f/`;
+12,962,801 transport bytes for85,093,278 candidate bytes. Shared runtime/image
+and game data were reused. Delta tmpfs staging reports cleaned.
+
+Installation receipt:
+`work/lifecycle-sweep-20261114/install-20261114T214558Z/receipt.json`.
+The updater acquired play.lock, required idle muxfrontend/no pending launch,
+checked expected old selection and Ports bytes, staged both small files and
+published selection last. Readback matches the fixed Ports script and new
+executable selection/hash. Comparing parsed configuration before/after confirms
+**only** executable and executable_sha256 changed. Saves, settings, brightness,
+runtime/controller, dataset and performance configuration are untouched.
+No game was launched or force-killed on hardware; muOS remains available for
+user playtesting. Current124a0 plus backups51eb7/8b0 meet the retention limit.
+Exact deployment run was removed by guarded retention; receipt:
+`work/handheld/20261114T214655Z-guarded-retention-19bd75822401/cleanup-receipt.json`.
+The guard confirmed idle muxfrontend, writable SD2 and no owned lab processes or
+loops. No release, runtime, data or user files were cleanup targets. The three
+retained game identities follow the existing ledger plus this deployment; no
+new broad inventory was performed.
 
 The separate external SIGKILL runtime patch remains uninstalled pending its own
 qualification. The captured incident had already terminated the game; the Ports

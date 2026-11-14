@@ -1,3 +1,18 @@
+## Installed transition and menu-return fixes — 2026-11-14 21:46 UTC
+
+Ports selects SD2 release124a0 (executable SHA668c23c5…), with corrected real
+`/mnt/sdcard/ROMS/Ports/ReRAC.sh`. Runtime/controller, saves, settings, brightness,
+performance options and game data are unchanged. No physical game/fault test was
+run; leave muOS ready for user play. Six focused Rust tests and four local full
+ship routes pass. The forced opening-Veldin ship fixture is unsuitable and was
+excluded; normal first departure uses a different story exit.
+
+Fix commits `e1ffd9c`, `5552d65`; verification report `ac4c00f`.
+[Audit, exact identities, evidence, installation and limitations](../plan/render-lifecycle-sweep-2026-11-14.md).
+The separate external SIGKILL patch remains uninstalled pending its qualification.
+User's unrelated graphics edits below were preserved, included in the frozen
+production source snapshot, and remain uncommitted. Do not discard them.
+
 # Current Linux/Codex handoff
 
 **Global opaque-prop optimization installed — November14, 05:26 UTC.**
