@@ -118,8 +118,8 @@ pub struct WorldMaterialKey {
 }
 
 impl WorldMaterialKey {
-    pub fn specialize(self, descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
-        self.pass.specialize(descriptor);
+    pub fn specialize_world(self, descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
+        self.pass.specialize_world(descriptor);
         if self.original_textures {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push("RERAC_ORIGINAL_TEXTURES".into());

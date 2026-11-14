@@ -172,6 +172,7 @@ pub fn row(id: i32) -> Option<&'static GloveRow> { GLOVES.iter().find(|r| r.id =
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
 fn scale3(a: [f32; 3], k: f32) -> [f32; 3] { [a[0] * k, a[1] * k, a[2] * k] }
 fn len2f(a: [f32; 3]) -> f32 { (a[0] * a[0] + a[1] * a[1]).sqrt() }
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 
 /// The shared glove update (the module doc's steps 1–8), for the row of the hand item.
 pub fn update(hero: &mut Hero, table: &mut MobyTable, _anim: &dyn super::anim::AnimCtl, env: &ItemEnv, hits: &mut dyn HitSink, rng: &mut Rng) {
@@ -182,17 +183,29 @@ pub fn update(hero: &mut Hero, table: &mut MobyTable, _anim: &dyn super::anim::A
         hero.weapons.glove.warmup += 1;
         return;
     }
-    // 2. The hand point: joint list 0 + the row's offset in the glove's frame.
+    // 2. The hand point: joint list 0 + the row's offset in the glove's frame. The joint-0 matrix is kept too
+    // (`MobyAttachToJoint(glove, 0)`): the held mine's frame (`0x2bfe40`) is it turned by π about x.
     {
         let it = hero.items.slot.item.as_ref().unwrap();
-        let rows: [[f32; 3]; 3] = [0, 1, 2].map(|i| [0, 1, 2].map(|k| f32::from_bits(it.rows[i][k])));
-        let base = class.chains.first().filter(|c| !c.is_empty()).map_or(from_f32x3(it.position), |chain| {
-            let p = moby_anim::evaluate_chains(&class.anim, &it.anim, it.snapshot.as_ref(), &[chain.as_slice()]);
-            super::melee::list_point(&p[0], &it.rows, it.position, it.scale)
-        });
+        let j0 = class.chains.first().filter(|c| !c.is_empty())
+            .map(|chain| moby_anim::evaluate_chains(&class.anim, &it.anim, it.snapshot.as_ref(), &[chain.as_slice()])[0]);
+        let base = j0.map_or(from_f32x3(it.position), |j| super::melee::list_point(&j, &it.rows, it.position, it.scale));
+        let mtx = j0.map_or_else(
+            || {
+                let mut f = [[0.0f32; 4]; 4];
+                for i in 0..3 { f[i] = it.rows[i].map(f32::from_bits); }
+                f[3] = [it.position[0], it.position[1], it.position[2], 1.0];
+                f
+            },
+            |j| moby_anim::attach_matrix(&j, &it.rows, it.position, it.scale),
+        );
+        // `fun_0020cca8(glove, 0, M)` (`MobyAttachToJoint`) then `fun_001f9d20(o, M)` = M0·o.x + M1·o.y + M2·o.z (o.w = 0):
+        // the offset turns with joint 0's frame, not the glove moby's rows (the mine stuck out of the glove's front).
         let o = row.hand;
-        let off: [f32; 3] = std::array::from_fn(|k| rows[0][k] * o[0] + rows[1][k] * o[1] + rows[2][k] * o[2]);
-        hero.weapons.glove.hand = add3(to_f32x3(base), off);
+        let off: [f32; 3] = std::array::from_fn(|k| mtx[0][k] * o[0] + mtx[1][k] * o[1] + mtx[2][k] * o[2]);
+        let g = &mut hero.weapons.glove;
+        g.hand = add3(to_f32x3(base), off);
+        g.hand_mtx = mtx;
     }
     // 3. The held object.
     if let Some(b) = hero.weapons.glove.held {
@@ -267,6 +280,7 @@ pub fn update(hero: &mut Hero, table: &mut MobyTable, _anim: &dyn super::anim::A
         _ => {}
     }
     // 8. The tail.
+    hero.weapons.glove.placed = None;
     if row.refill == Refill::AmmoAfterDelay && hero.weapons.glove.respawn > 0 { hero.weapons.glove.respawn -= 1; }
     match hero.weapons.glove.held {
         None => {
@@ -282,6 +296,7 @@ pub fn update(hero: &mut Hero, table: &mut MobyTable, _anim: &dyn super::anim::A
             let h = hero.weapons.glove.hand;
             let m = &mut table.mobys[b];
             m.position = [h[0], h[1], h[2], m.position[3]];
+            hero.weapons.glove.placed = Some((b, h));
         }
     }
 }
@@ -291,7 +306,7 @@ pub fn update(hero: &mut Hero, table: &mut MobyTable, _anim: &dyn super::anim::A
 
 /// Ratchet's facing row (0x13f9c0: `(1, 0, 0)` through his rows 0x13f990) and its yaw.
 fn facing(hero: &Hero) -> ([f32; 3], f32) {
-    let fwd = to_f32x3(hero.moby_rows[0]);
+    let fwd = to_f32x3(hero.aim_rows[0]);
     (fwd, fwd[1].atan2(fwd[0]))
 }
 
@@ -328,6 +343,19 @@ pub fn launch_at(hero: &Hero, height: f32) -> [f32; 3] {
     p
 }
 
+/// `FUN_00275290(0x13f64c)`: Ratchet's ground moby is a carrier (the Metropolis train, a lift), so a throw adds his
+/// displacement this tick (0x13f450) to the object's velocity and it keeps his momentum; None on ordinary ground.
+pub(crate) fn carrier_disp(hero: &Hero, table: &MobyTable) -> Option<[f32; 3]> {
+    let carried = hero.ground_moby.and_then(|g| table.mobys.get(g)).is_some_and(|m| crate::moby_update::triggers::platform_block(m).is_some());
+    carried.then(|| to_f32x3(hero.disp))
+}
+
+/// The Bomb Glove's release displacement (0x2c27a8): Ratchet's while grinding (group 0xf) or standing on a carrier. The
+/// mine, decoy and canister releases add only the carrier's (their copies have no grind branch).
+fn throw_disp(hero: &Hero, table: &MobyTable) -> Option<[f32; 3]> {
+    if hero.group == 0xf { Some(to_f32x3(hero.disp)) } else { carrier_disp(hero, table) }
+}
+
 /// The releases' wall test `CollLine_Fix(from, to, 0, Ratchet, 0)` (the mine's and the decoy's: the world and the
 /// mobys, Ratchet ignored): the hit point and its raw normal. Through the hit sink's probe; a sink without collision
 /// tests the world mesh alone.
@@ -341,22 +369,30 @@ fn wall_probe(table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, from
 // ------------------------------------------------------------------------------------------------
 // The Bomb Glove (0x2d8330): the bomb class 121 (crate::moby_update::classes::bomb)
 
-/// The Bomb Glove's aim: 8.5 ahead of the launch point, or at the target the glove's search picks (without L1 / L2),
-/// or along the camera (with them); `0x2d80f0` with gravity 11 into the bomb's velocity.
+/// The Bomb Glove's aim: 8.5 ahead of the launch point (with L1 / L2 held 8.5 + 2.5·the gold byte 0x13e52a), or at the
+/// target the glove's search picks (without L1 / L2), or along the camera (with them); `0x2d80f0` with gravity 11 into
+/// the bomb's velocity.
 fn bomb_aim(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, b: MobyId) -> [f32; 3] {
     let (fwd, yawf) = facing(hero);
     let launch = super::weapons::launch_point(to_f32x3(hero.pos), fwd);
-    let k = 8.5f32;
     let strafe = env.pad.held & button::STRAFE != 0;
+    let k = bomb_reach(hero, strafe);
     let mut target = add3(launch, scale3(fwd, k));
     if !strafe || hero.items.f13fc != 0 {
-        // The target search over 0x1abe80 (crate::targeting); its line of sight from the camera, world only.
+        // The target search over 0x1abe80 (crate::targeting); its line of sight `CollLine_Fix(camera, point, 6, glove,
+        // 0)`: the world and the mobys' meshes (the tick's scene), no primitives.
         hero.weapons.aim = None;
         let cam = env.camera.map(|c| c.0);
+        let flags = targeting::BOMB_GLOVE.los_flags;
         let clear = |p: [f32; 3]| match (cam, env.coll) {
-            (Some(c), Some(coll)) => line_world(coll, from_f32x3(c), from_f32x3(p), targeting::BOMB_GLOVE.los_flags).is_none(),
+            (Some(c), Some(coll)) => match env.mobys {
+                Some(sc) => crate::collision_query::coll_line_m(coll, Some(sc), c, p, crate::collision_query::QueryFlags(flags), None).is_none(),
+                None => line_world(coll, from_f32x3(c), from_f32x3(p), flags).is_none(),
+            },
             _ => true,
         };
+        // The search's first reference is the facing's yaw (`FastArcTan` of (1, 0, 0) through Ratchet's rows 0x13f990);
+        // the launch point's turn 0xbeb953df only places the point.
         if let Some(t) = targeting::aim_search(&targeting::BOMB_GLOVE, table, env.targets, launch, yawf, clear) {
             target = t.point;
             hero.weapons.aim = Some(t.id);
@@ -374,6 +410,51 @@ fn bomb_aim(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, b: MobyId) ->
     launch
 }
 
+/// The Bomb Glove's reach (`0x2d8330` / `0x2c27a8`): 8.5, with L1 / L2 held (0x13cae0 & 5) `0x13e52a·2.5 + 8.5`.
+fn bomb_reach(hero: &Hero, strafe: bool) -> f32 {
+    if strafe { hero.weapons.gold.get(10).copied().unwrap_or(0) as f32 * 2.5 + 8.5 } else { 8.5 }
+}
+
+/// `0x2c27a8`'s lead (not grinding, not on a carrier): the moby the preview holds (+0x60, `bomb::aim_preview`) — its
+/// motion a tick (+0x40) added for the classes 0x56e / 0x58e; any other once held for a tick (+0x64): the point it will
+/// be at when the bomb gets there (along the line to Ratchet when it comes closer, else along its motion; ahead of
+/// Ratchet at half the distance when that point is more than 90° off his facing), `0x2d80f0` toward it, and the
+/// velocity 0.65 of that and 0.35 of the aimed one.
+fn bomb_lead(hero: &Hero, table: &mut MobyTable, env: &ItemEnv, b: MobyId, from: [f32; 3]) {
+    use crate::moby_update::services::pvar;
+    let pv = &table.mobys[b].pvars;
+    let Some(t) = (pvar::i32(pv, bomb::pv::TARGET) as usize).checked_sub(1).filter(|&t| t < table.mobys.len()) else { return };
+    let vel = pvar::v4f(pv, bomb::pv::VEL);
+    let motion = pvar::v4f(pv, 0x40);
+    let held = pvar::i32(pv, 0x64);
+    let (tp, class) = (table.mobys[t].position, table.mobys[t].o_class);
+    let new = if class == 0x56e || class == 0x58e {
+        [vel[0] + motion[0], vel[1] + motion[1], vel[2] + motion[2], vel[3] + motion[3]]
+    } else if held != 0 {
+        let hp = to_f32x3(hero.pos);
+        let len = len2f([vel[0], vel[1], vel[2]]);
+        let d = sub3(hp, [tp[0], tp[1], tp[2]]);
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let diff = if l == 0.0 { [0.0; 3] } else { scale3(d, 1.0 / l) };
+        let dot = diff[0] * motion[0] + diff[1] * motion[1] + diff[2] * motion[2];
+        let ticks = len2f(sub3(from, [tp[0], tp[1], tp[2]])) / (dot + len);
+        let base = [tp[0], tp[1], tp[2]];
+        let mut to = if dot > 0.0 { add3(scale3(diff, ticks * dot), base) } else { add3(scale3([motion[0], motion[1], motion[2]], ticks), base) };
+        let (_, yawf) = facing(hero);
+        let toward = (to[1] - hp[1]).atan2(to[0] - hp[0]);
+        if std::f32::consts::FRAC_PI_2 < crate::moby_update::creature::diff_rots(yawf, toward) {
+            let r = len2f(sub3(hp, to)) * 0.5;
+            to = [hp[0] + yawf.cos() * r, hp[1] + yawf.sin() * r, hp[2]];
+        }
+        let k = bomb_reach(hero, env.pad.held & button::STRAFE != 0);
+        let a = super::weapons::launch_velocity(DT * DT * 11.0, k, hero.rot[2].to_f32(), from, to);
+        [a[0] * 0.65 + vel[0] * 0.35, a[1] * 0.65 + vel[1] * 0.35, a[2] * 0.65 + vel[2] * 0.35, vel[3]]
+    } else {
+        return;
+    };
+    pvar::set_v4f(&mut table.mobys[b].pvars, bomb::pv::VEL, new);
+}
+
 /// `0x2c2640`: a bomb in the glove (`CreateMoby(0x79)` through the hit sink).
 fn create_bomb(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, rng: &mut Rng) -> Option<MobyId> {
     let b = hits.create_moby(table, bomb::BOMB_CLASS, env.frame as u64)?;
@@ -382,15 +463,23 @@ fn create_bomb(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut
     Some(b)
 }
 
-/// `0x2c27a8`: the bomb released at the launch point (plus Ratchet's displacement while grinding); a wall between
-/// Ratchet (at the launch height) and the launch point explodes it there.
+/// `0x2c27a8`: the bomb released at the launch point (plus Ratchet's displacement 0x13f450 while grinding or standing
+/// on a carrier, `FUN_00275290(0x13f64c)`: the Metropolis train; else the lead on its target, [`bomb_lead`]); a wall
+/// between Ratchet (at the launch height) and the launch point explodes it there. Last, the gold glove (0x13e52a) thrown in the look state 1 (first person) reaches
+/// further: the velocity ×1.5 in x / y, its z ÷1.5.
 fn release_bomb(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, _hits: &mut dyn HitSink, _rng: &mut Rng, b: MobyId, t: Throw) {
-    let grind = if hero.group == 0xf { Some(to_f32x3(hero.disp)) } else { None };
-    bomb::release(&mut table.mobys[b], t.launch, grind);
+    let disp = throw_disp(hero, table);
+    if disp.is_none() { bomb_lead(hero, table, env, b, t.launch); }
+    bomb::release(&mut table.mobys[b], t.launch, disp);
     let r = &table.mobys[env.hero_moby];
     let from = [r.position[0], r.position[1], t.launch[2]];
     if let Some(o) = env.coll.and_then(|c| line_world(c, from_f32x3(from), from_f32x3(t.launch), 0)) {
         bomb::release_hit(&mut table.mobys[b], o.point);
+    }
+    if hero.weapons.gold.get(10).is_some_and(|&g| g != 0) && hero.state == 1 {
+        let pv = &mut table.mobys[b].pvars;
+        let v = crate::moby_update::services::pvar::v4f(pv, bomb::pv::VEL);
+        crate::moby_update::services::pvar::set_v4f(pv, bomb::pv::VEL, [v[0] * 1.5, v[1] * 1.5, v[2] / 1.5, v[3]]);
     }
 }
 
@@ -442,9 +531,11 @@ fn create_mine(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut
     Some(m)
 }
 
-/// `0x2bf7d8`: the mine leaves from the launch point (the mines' list 0x1b0c30 is the table's).
-fn release_mine(_hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, rng: &mut Rng, m: MobyId, t: Throw) {
-    mine::release(table, m, rng, t.launch);
+/// `0x2bf7d8`: the mine leaves from the launch point, its velocity plus Ratchet's displacement on a carrier
+/// (`FUN_00275290(0x13f64c)`: the Metropolis train; 0x2bf8e0); the mines' list 0x1b0c30 is the table's.
+fn release_mine(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, rng: &mut Rng, m: MobyId, t: Throw) {
+    let disp = carrier_disp(hero, table);
+    mine::release(table, m, rng, t.launch, disp);
     let r = table.mobys[env.hero_moby].position;
     let from = [r[0], r[1], t.launch[2]];
     if let Some(h) = wall_probe(table, env, hits, from, t.launch) { mine::release_hit(&mut table.mobys[m], h.0, h.1); }
@@ -489,13 +580,15 @@ fn create_decoy(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mu
     Some(d)
 }
 
-/// `0x2d94f0`: the decoy leaves from the hand point.
+/// `0x2d94f0`: the decoy leaves from the hand point, its velocity plus Ratchet's displacement on a carrier
+/// (`FUN_00275290(0x13f64c)`: the Metropolis train).
 fn release_decoy(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, _rng: &mut Rng, d: MobyId, t: Throw) {
     let r = table.mobys[env.hero_moby].position;
     let from = [r[0], r[1], t.hand[2]];
     let end = decoy::release_line(from, t.hand);
     let hit = wall_probe(table, env, hits, from, end);
-    decoy::release(&mut table.mobys[d], t.hand, hit);
+    let disp = carrier_disp(hero, table);
+    decoy::release(&mut table.mobys[d], t.hand, disp, hit);
     hero.weapons.glove.hand = end;
 }
 
@@ -518,11 +611,44 @@ fn create_canister(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: 
     Some(c)
 }
 
-/// `0x2ddf58`: the canister leaves from the hand point; the line from Ratchet at its height (the world and the mobys,
+/// `0x2ddf58`: the canister leaves from the hand point, its velocity plus Ratchet's displacement on a carrier
+/// (`FUN_00275290(0x13f64c)`: the Metropolis train); the line from Ratchet at its height (the world and the mobys,
 /// Ratchet ignored) puts it on a wall in between.
-fn release_canister(_hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, _rng: &mut Rng, c: MobyId, t: Throw) {
+fn release_canister(hero: &mut Hero, table: &mut MobyTable, env: &ItemEnv, hits: &mut dyn HitSink, _rng: &mut Rng, c: MobyId, t: Throw) {
     let r = table.mobys[env.hero_moby].position;
     let from = [r[0], r[1], t.hand[2]];
     let hit = wall_probe(table, env, hits, from, t.hand);
-    doom_canister::release(&mut table.mobys[c], t.hand, hit);
+    let disp = carrier_disp(hero, table);
+    doom_canister::release(&mut table.mobys[c], t.hand, disp, hit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::moby_runtime::Moby;
+    use crate::ps2v::Pf;
+
+    /// `FUN_00275290(0x13f64c)`: only a ground moby that is a carrier (mode 0x20 with a platform block at pvar +0x08)
+    /// lends Ratchet's displacement 0x13f450 to a throw — the Metropolis train and the lifts; ordinary mobys and an
+    /// empty ground do not. Grinding lends it to the Bomb Glove only.
+    #[test]
+    fn only_a_carrier_lends_his_displacement() {
+        let mut hero = Hero::spawn([10.0, 10.0, 20.0], 0.0);
+        hero.disp = [0.1f32, -0.2, 0.3, 0.0].map(Pf::f);
+        let mut carrier = Moby { mode: 0x20, ..Moby::default() };
+        carrier.pvars = vec![0; 0x80];
+        carrier.pvars[8..12].copy_from_slice(&0x40i32.to_le_bytes());
+        let table = MobyTable::new(vec![Moby::default(), carrier], 0);
+        hero.ground_moby = Some(1);
+        assert_eq!(carrier_disp(&hero, &table), Some([0.1, -0.2, 0.3]));
+        assert_eq!(throw_disp(&hero, &table), Some([0.1, -0.2, 0.3]));
+        hero.ground_moby = Some(0);
+        assert_eq!(carrier_disp(&hero, &table), None, "a moby without a platform block is no carrier");
+        assert_eq!(throw_disp(&hero, &table), None);
+        hero.ground_moby = None;
+        assert_eq!(carrier_disp(&hero, &table), None);
+        hero.group = 0xf;
+        assert_eq!(carrier_disp(&hero, &table), None, "grinding is not a carrier");
+        assert_eq!(throw_disp(&hero, &table), Some([0.1, -0.2, 0.3]), "the Bomb Glove adds it while grinding");
+    }
 }

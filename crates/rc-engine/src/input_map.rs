@@ -15,7 +15,7 @@
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseButtonInput};
 use bevy::input::keyboard::KeyboardInput;
 use bevy::input::gamepad::GamepadButtonStateChangedEvent;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use bevy::prelude::*;
 use rc_game::pad::{button, PadInput};
 
@@ -88,7 +88,7 @@ pub struct TickButtons {
     keys: ButtonInput<KeyCode>,
     pad: u16,
     middle: bool,
-    selected: Option<Entity>,
+    pads: HashMap<Entity, u16>,
     observed: u16,
     delivered: u16,
     pending: [VecDeque<bool>; 16],
@@ -100,6 +100,13 @@ impl TickButtons {
     fn combined(&self) -> u16 {
         KEY_BUTTONS.iter().filter(|(key, _)| self.keys.pressed(*key))
             .fold(self.pad | if self.middle { button::R3 as u16 } else { 0 }, |mask, (_, bit)| mask | *bit as u16)
+    }
+
+    fn record_pad(&mut self, entity: Entity, bit: u16, pressed: bool) {
+        let Some(mask) = self.pads.get_mut(&entity) else { return };
+        if pressed { *mask |= bit; } else { *mask &= !bit; }
+        self.pad = self.pads.values().fold(0, |mask, value| mask | value);
+        self.record(self.combined());
     }
 
     fn record(&mut self, held: u16) {
@@ -146,6 +153,19 @@ impl TickButtons {
         }
         PadInput { buttons: 0, pressure: [0; 12], ..raw }.press(self.delivered as u32)
     }
+}
+
+/// SDL mappings for pads missing from gilrs' bundled SDL_GameControllerDB. Without one, gilrs maps evdev codes by
+/// name, and `xpad` reports the Xbox X button as `BTN_X` (= `BTN_NORTH`): X and Y swap.
+const EXTRA_SDL_MAPPINGS: &str = "\
+03000000c82d00000f20000000020000,8BitDo Ultimate 3-mode Controller for Xbox,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,misc1:b11,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b2,y:b3,platform:Linux,";
+
+/// Hands [`EXTRA_SDL_MAPPINGS`] to gilrs through `SDL_GAMECONTROLLERCONFIG` (Bevy builds gilrs itself, with no
+/// mapping hook), before any mappings already there (the user's or Steam's): gilrs keeps the last line per UUID, so
+/// theirs win. Call before any thread starts.
+pub fn install_sdl_mappings() {
+    let existing = std::env::var("SDL_GAMECONTROLLERCONFIG").unwrap_or_default();
+    std::env::set_var("SDL_GAMECONTROLLERCONFIG", format!("{EXTRA_SDL_MAPPINGS}\n{existing}"));
 }
 
 /// This frame's pad read (sampled in `PreUpdate`, used by every tick of the frame).
@@ -201,8 +221,15 @@ fn handheld_exit_chord(
 /// A Bevy stick value in [−1, 1] (y up) → the raw libpad2 byte (y down).
 fn raw_axis(v: f32) -> u8 { (127.5 + 127.5 * v.clamp(-1.0, 1.0)).round().clamp(0.0, 255.0) as u8 }
 
-/// Keyboard + mouse + the first gamepad → one pad read.
-pub fn sample(keys: &ButtonInput<KeyCode>, mouse: &ButtonInput<MouseButton>, motion: &AccumulatedMouseMotion, gamepad: Option<&Gamepad>) -> PadInput {
+/// Keyboard + mouse + every gamepad → one pad read. Gamepads are merged (buttons ORed, a deflected stick wins)
+/// rather than taking the first: on Linux, gilrs also lists non-pads with axes (e.g. a wireless keyboard
+/// receiver), which can come first and would leave the real pad unread.
+pub fn sample<'a>(
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+    motion: &AccumulatedMouseMotion,
+    gamepads: impl IntoIterator<Item = &'a Gamepad>,
+) -> PadInput {
     let mut p = PadInput::neutral();
     let mut buttons = 0u32;
 
@@ -228,7 +255,7 @@ pub fn sample(keys: &ButtonInput<KeyCode>, mouse: &ButtonInput<MouseButton>, mot
     }
     if mouse.pressed(MouseButton::Middle) { buttons |= button::R3; }
 
-    if let Some(g) = gamepad {
+    for g in gamepads {
         let (l, r) = (g.left_stick(), g.right_stick());
         if l != Vec2::ZERO {
             p.lx = raw_axis(l.x * STICK_SCALE);
@@ -257,14 +284,14 @@ pub fn sample_system(
         MessageReader<KeyboardInput>, MessageReader<MouseButtonInput>, MessageReader<GamepadButtonStateChangedEvent>,
     ),
 ) {
-    let selected = gamepads.iter().next();
-    frame.0 = sample(&keys, &mouse, &motion, selected.map(|(_, pad)| pad));
+    frame.0 = sample(&keys, &mouse, &motion, gamepads.iter().map(|(_, pad)| pad));
     let pad_mask = |pad: &Gamepad| PAD_BUTTONS.iter().filter(|(key, _)| pad.pressed(*key))
         .fold(0u16, |mask, (_, bit)| mask | *bit as u16);
-    let id = selected.map(|(entity, _)| entity);
-    if edges.selected != id {
-        edges.selected = id;
-        edges.pad = selected.map_or(0, |(_, pad)| pad_mask(pad));
+    let topology_changed = edges.pads.len() != gamepads.iter().count()
+        || gamepads.iter().any(|(id, _)| !edges.pads.contains_key(&id));
+    if topology_changed {
+        edges.pads = gamepads.iter().map(|(id, pad)| (id, pad_mask(pad))).collect();
+        edges.pad = edges.pads.values().fold(0, |mask, value| mask | value);
         edges.reset(frame.0.buttons);
     }
     if std::mem::take(&mut edges.suppressed) {
@@ -284,16 +311,14 @@ pub fn sample_system(
             edges.record(held);
         }
         for event in pad_events.read() {
-            if Some(event.entity) != id { continue; }
             let Some((_, bit)) = PAD_BUTTONS.iter().find(|(key, _)| *key == event.button) else { continue };
-            if event.state.is_pressed() { edges.pad |= *bit as u16; } else { edges.pad &= !(*bit as u16); }
-            let held = edges.combined();
-            edges.record(held);
+            edges.record_pad(event.entity, *bit as u16, event.state.is_pressed());
         }
     }
     edges.keys = keys.clone();
     edges.middle = mouse.pressed(MouseButton::Middle);
-    edges.pad = selected.map_or(0, |(_, pad)| pad_mask(pad));
+    edges.pads = gamepads.iter().map(|(id, pad)| (id, pad_mask(pad))).collect();
+    edges.pad = edges.pads.values().fold(0, |mask, value| mask | value);
     // Reconcile focus/disconnect/synthetic state changes that have no message.
     edges.record(frame.0.buttons);
     if !edges.enabled { edges.reset(frame.0.buttons); }
@@ -323,7 +348,7 @@ fn trace_system(
             println!("platform pad edge: us={} gamepad={:?} button={:?} state={:?}",
                 input_trace_micros(), event.entity, event.button, event.state);
         }
-        let state = (gamepads.iter().count(), sample(&keys, &mouse, &motion, gamepads.iter().next()).bytes());
+        let state = (gamepads.iter().count(), sample(&keys, &mouse, &motion, &gamepads).bytes());
         if *previous != Some(state) {
             println!("platform pad: gamepads {}, libpad2 bytes {:?}", state.0, state.1);
             *previous = Some(state);
@@ -459,6 +484,27 @@ impl Script {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multiple_pads_preserve_edges_without_releasing_another_pads_button() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        let mut edges = TickButtons::default();
+        edges.pads.insert(a, 0);
+        edges.pads.insert(b, 0);
+        edges.set_enabled(true, PadInput::neutral());
+        let cross = button::CROSS as u16;
+        edges.record_pad(b, cross, true);
+        edges.record_pad(a, cross, true);
+        edges.record_pad(b, cross, false);
+        assert_eq!(edges.next_tick(PadInput::neutral()).buttons, cross);
+        assert_eq!(edges.next_tick(PadInput::neutral()).buttons, cross);
+        edges.record_pad(a, cross, false);
+        edges.record_pad(b, cross, true);
+        assert_eq!(edges.next_tick(PadInput::neutral()).buttons, 0);
+        assert_eq!(edges.next_tick(PadInput::neutral()).buttons, cross);
+    }
+
     use super::*;
     use rc_game::pad::{axis, PadState};
 
@@ -604,14 +650,14 @@ mod tests {
         let mut keys = ButtonInput::<KeyCode>::default();
         keys.press(KeyCode::KeyW);
         keys.press(KeyCode::Space);
-        let p = sample(&keys, &ButtonInput::default(), &AccumulatedMouseMotion::default(), None);
+        let p = sample(&keys, &ButtonInput::default(), &AccumulatedMouseMotion::default(), []);
         let mut pad = PadState::default();
         pad.update(Some(&p.bytes()), false);
         assert_eq!((pad.lx.to_f32(), pad.ly.to_f32()), (0.0, -1.0));
         assert!(pad.pressed & button::CROSS != 0);
         // Shift: half stick.
         keys.press(KeyCode::ShiftLeft);
-        let p = sample(&keys, &ButtonInput::default(), &AccumulatedMouseMotion::default(), None);
+        let p = sample(&keys, &ButtonInput::default(), &AccumulatedMouseMotion::default(), []);
         pad.update(Some(&p.bytes()), false);
         assert!((pad.ly.to_f32() + 0.5).abs() < 0.01);
     }

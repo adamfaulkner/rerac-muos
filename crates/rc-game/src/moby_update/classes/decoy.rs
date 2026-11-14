@@ -11,7 +11,8 @@
 //!
 //! **States** (+0x20):
 //! * **0 / 1 held** (the glove places it every tick; hidden while the first-person camera is up): deleted when the
-//!   hand no longer holds the Decoy Glove (or Ratchet is not on foot). The landing preview runs while held.
+//!   hand no longer holds the Decoy Glove (or Ratchet is not on foot). The landing preview runs while held from the
+//!   state-1 update (the create leaves the velocity 0: the state-0 update has nothing to preview).
 //! * **2 flying**: grows to the class scale (0.02 a tick), gravity 9·dt², pushed apart from the other decoys within
 //!   1.8, moved by `walker::move_collide` (`0x26d610`: up 0.2, radius 0.2; Ratchet's collision off while he aims in
 //!   first person). On a wall or floor (move bit 0) a sphere test (0.23, 0.2 up) gives the face: the velocity
@@ -38,8 +39,7 @@
 //!
 //! Native `f32`; the rand draws are the game's. **Inferred [L]**: the list 0x1b0cb0 is the table's decoys not in
 //! states 5 / 6 (the port has no writer of the game's list; the order of equally old decoys could differ); the owner
-//! is "the hand holds the Decoy Glove" (the glove is not a table moby); a decoy on a moving platform does not ride
-//! it (`FUN_002752c0`, 0x13f64c: never set in the port); the burst's debris (`0x2c4c20`) and the pop's type-5 puffs
+//! is "the hand holds the Decoy Glove" (the glove is not a table moby); the burst's debris (`0x2c4c20`) and the pop's type-5 puffs
 //! are records only (particle type 5: G-PRT-001); the gold decoy (0x13e539: its burst's colour shift and area hit) reads the mirrored gold table.
 
 use crate::moby_runtime::{MobyId, MobyTable};
@@ -102,10 +102,11 @@ pub fn set_velocity(m: &mut crate::moby_runtime::Moby, v: [f32; 3]) {
 }
 
 /// `0x2d9228(glove, point, vel)`: the new decoy (the caller's `CreateMoby`): update / draw distances 0xff, visible,
-/// state 0 at the hand point, the velocity word = the point (the glove's aim writes it before the decoy's next update),
-/// the owner, half the class scale, health 4 (8 gold), no collision (+0x94 = 0, +0x98 = −1), a random yaw
-/// `randf(−π, π)`, Ratchet's lighting, the red flash record (0x80, 4 in, 15 out); hidden in first person or with the
-/// hand hidden.
+/// state 0 at the hand point, the velocity 0 (the caller's `loc` is zeroed; the glove's aim fills it, and a value here
+/// would let the create tick's preview take its flying branch, whose "a new object in the glove" flag ends every later
+/// held reticle), the owner, half the class scale, health 4 (8 gold), no collision (+0x94 = 0, +0x98 = −1), a random
+/// yaw `randf(−π, π)`, Ratchet's lighting, the red flash record (0x80, 4 in, 15 out); hidden in first person or with
+/// the hand hidden.
 pub fn init_held(table: &mut MobyTable, id: MobyId, rng: &mut crate::rng::Rng, point: [f32; 3], gold: bool, hidden: bool) {
     let hero_light = table.hero().map(|h| (table.mobys[h].light, table.mobys[h].ambient));
     let m = &mut table.mobys[id];
@@ -116,7 +117,7 @@ pub fn init_held(table: &mut MobyTable, id: MobyId, rng: &mut crate::rng::Rng, p
     m.position = [point[0], point[1], point[2], m.position[3]];
     if m.pvars.len() < pv::SIZE { m.pvars.resize(pv::SIZE, 0); }
     let pvs = &mut m.pvars;
-    p::set_v4f(pvs, pv::VEL, [point[0], point[1], point[2], 0.0]);
+    p::set_v4f(pvs, pv::VEL, [0.0; 4]);
     p::set_i32(pvs, pv::OWNER, 1);
     p::set_i16(pvs, pv::TIMER, 0);
     p::set_i32(pvs, pv::AGE, 0);
@@ -166,11 +167,16 @@ pub fn release_line(from: [f32; 3], point: [f32; 3]) -> [f32; 3] {
     if l == 0.0 { from } else { std::array::from_fn(|k| from[k] + d[k] * (l + 0.2) / l) }
 }
 
-/// `0x2d94f0(point, decoy, vel)`: the release from the hand point (the velocity kept); the line of [`release_line`]
-/// (the world and the mobys, Ratchet ignored: `hit`) — none → state 2 (flying); a hit → it stands there, velocity 0,
-/// state 4 with a 30-tick timer, tilted 10 % toward the face.
-pub fn release(m: &mut crate::moby_runtime::Moby, point: [f32; 3], hit: Option<([f32; 3], [f32; 3])>) {
+/// `0x2d94f0(point, decoy, vel)`: the release from the hand point (the velocity kept, plus Ratchet's displacement
+/// `carried` on a carrier: 0x13f450, the Metropolis train); the line of [`release_line`] (the world and the mobys,
+/// Ratchet ignored: `hit`) — none → state 2 (flying); a hit → it stands there, velocity 0, state 4 with a 30-tick
+/// timer, tilted 10 % toward the face.
+pub fn release(m: &mut crate::moby_runtime::Moby, point: [f32; 3], carried: Option<[f32; 3]>, hit: Option<([f32; 3], [f32; 3])>) {
     m.position = [point[0], point[1], point[2], m.position[3]];
+    if let Some(d) = carried {
+        let v = p::v4f(&m.pvars, pv::VEL);
+        p::set_v4f(&mut m.pvars, pv::VEL, c::add(v, [d[0], d[1], d[2], 0.0]));
+    }
     match hit {
         None => m.state = FLYING,
         Some((hp, n)) => {
@@ -244,12 +250,17 @@ pub fn update(w: &mut World, id: MobyId) {
         FLYING => fly(w, id),
         STANDING | BURST_WALL => stand(w, id),
         DEFLATE => {
+            // `GroundHeight(0.5, pos, 0)`; a hit on a moby: ridden (`FUN_002752c0`).
+            let on = ground_moby(w, id);
+            ride(w, id, on);
             let r = c::dec_timer_pvar_s16(w, id, pv::TIMER);
             let wrapped = w.m(id).anim.flags & 2 != 0;
             if wrapped { w.mm(id).anim.speed = 0.0; }
             if r != 0 || wrapped { w.mm(id).state = SHRINK; }
         }
         SHRINK => {
+            let on = ground_moby(w, id);
+            ride(w, id, on);
             let m = w.mm(id);
             m.scale -= m.scale * 0.02;
             let class_scale = w.class_scale(w.m(id).o_class).to_f32();
@@ -447,7 +458,10 @@ fn stand(w: &mut World, id: MobyId) {
     let pos = c::pos(w, id);
     let g = w.ground_height(Pf::f(0.5), pv(pos), 0).to_f32();
     if g == 0.0 { return; }
-    let surface = w.coll_line(pv([pos[0], pos[1], pos[2] + 0.5, 0.0]), pv([pos[0], pos[1], 0.01, 0.0]), 2, None).map_or(-1, |o| o.surface_id());
+    let ground = w.coll_line(pv([pos[0], pos[1], pos[2] + 0.5, 0.0]), pv([pos[0], pos[1], 0.01, 0.0]), 2, None);
+    let surface = ground.map_or(-1, |o| o.surface_id());
+    // The moby the last ground line hit (0x1742d8): the decoy rides it at the end.
+    let mut on = ground.and_then(|o| o.moby);
     if pop_surface(w, id, surface) { return; }
     if g + 0.02 < pos[2] {
         let mut vel = c::pv4(w, id, pv::VEL);
@@ -458,6 +472,7 @@ fn stand(w: &mut World, id: MobyId) {
         let a = [q[0], q[1], q[2] + 0.5, 0.0];
         let b = [q[0], q[1], 0.01, 0.0];
         if let Some(o) = w.coll_line(pv(a), pv(b), 2, None) {
+            on = o.moby;
             if q[2] < o.point[2] {
                 w.mm(id).position[2] = o.point[2];
                 c::set_pv4(w, id, pv::VEL, [0.0; 4]);
@@ -469,6 +484,23 @@ fn stand(w: &mut World, id: MobyId) {
     } else {
         c::set_pv4(w, id, pv::VEL, [0.0; 4]);
     }
+    ride(w, id, on);
+}
+
+/// `GroundHeight(0.5, pos, 0)`'s hit moby (0x1742d8) when it hits (the deflate and shrink states).
+fn ground_moby(w: &World, id: MobyId) -> Option<MobyId> {
+    let pos = c::pos(w, id);
+    w.coll_line(pv([pos[0], pos[1], pos[2] + 0.5, 0.0]), pv([pos[0], pos[1], 0.01, 0.0]), 2, None).and_then(|o| o.moby)
+}
+
+/// `if (0x1742d8) FUN_002752c0(decoy, 0x1742d8, pos, rot, pos, rot)`: a decoy on a carrier (Pokitaru's boats, lifts)
+/// moves and turns with it this tick (`triggers::carried`).
+fn ride(w: &mut World, id: MobyId, on: Option<MobyId>) {
+    let Some(k) = on.and_then(|k| w.table.mobys.get(k)).and_then(crate::moby_update::triggers::carrier) else { return };
+    let m = w.mm(id);
+    let (q, r) = crate::moby_update::triggers::carried(&k, [m.position[0], m.position[1], m.position[2]], [m.rotation[0], m.rotation[1], m.rotation[2]]);
+    m.position[..3].copy_from_slice(&q);
+    m.rotation[..3].copy_from_slice(&r);
 }
 
 /// The burst (health below 0): a jitter of ±0.5 on (0.5, 0.5, 0.7) for the debris' drift, `SpawnBeamExplosion(0, 0,
@@ -533,11 +565,11 @@ fn push(w: &mut World, id: MobyId) {
     }
 }
 
-/// `0x2d9760(pvars, decoy, 1)`: the landing preview ([`tg::arc_landing`] with gravity 9, primitives snapped without
+/// `0x2d9760(pvars, decoy, mode)`: the landing preview ([`tg::arc_landing`] with gravity 9, primitives snapped without
 /// the height limit): held, from the launch point 0.39082 up with the aimed velocity (z − 0.5·dt, plus Ratchet's
 /// displacement while grinding) for 300 ticks; flying, from the decoy for the +0x44 ticks (0 after a release: no
 /// reticle); the point pulled toward the camera and the glove reticle registered (`0x2d8e28`, the bomb's `0x2c23c0`
-/// copy: [`tg::BOMB_RETICLE`]).
+/// copy: [`tg::BOMB_RETICLE`]); on a carrier the modes of [`short_glove_preview_on`].
 fn preview(w: &mut World, id: MobyId) -> bool {
     if w.hero.state == 0x72 || w.svc.game_mode != 0 { return false; }
     let v4 = |a: [f32; 4]| [a[0], a[1], a[2]];
@@ -549,30 +581,44 @@ fn preview(w: &mut World, id: MobyId) -> bool {
         if w.hero.weapons.glove.held.is_some() { c::set_pi16(w, id, pv::NEW_HELD, 1); }
         c::pi16(w, id, pv::TIMER) as i32
     };
-    let Some((point, normal)) = short_glove_preview(w, id, held, vel, budget) else { return false };
+    let Some((point, normal)) = short_glove_preview_on(w, id, held, vel, budget) else { return false };
     c::set_pv4(w, id, pv::POINT, [point[0], point[1], point[2], 0.0]);
     c::set_pv4(w, id, pv::NORMAL, [normal[0], normal[1], normal[2], 0.0]);
     true
 }
 
+/// Whether moby `m` is a carrier (`FUN_00275290`: a platform block).
+fn is_carrier(w: &World, m: Option<MobyId>) -> bool {
+    m.and_then(|m| w.table.mobys.get(m)).is_some_and(|m| crate::moby_update::triggers::platform_block(m).is_some())
+}
+
+/// The previews' caller (the decoy's update `0x2d9f90`, the canister's `0x2de650`): off a carrier the plain search
+/// (mode 1); on one (Ratchet's ground moby 0x13f64c has a platform block), first the search that must land on a carrier
+/// (mode 0, the throw in the carrier's frame), else the one with Ratchet's displacement that draws no reticle on a
+/// carrier (mode 2).
+pub(crate) fn short_glove_preview_on(w: &mut World, id: MobyId, held: bool, vel: [f32; 3], budget: i32) -> Option<([f32; 3], [f32; 3])> {
+    if !is_carrier(w, w.hero.ground_moby) { return short_glove_preview(w, id, held, vel, budget, 1); }
+    short_glove_preview(w, id, held, vel, budget, 0).or_else(|| short_glove_preview(w, id, held, vel, budget, 2))
+}
+
 /// The landing preview of the Decoy Glove's decoy (`0x2d9760`) and the Glove of Doom's canister (`0x2de0a8`, the
 /// same code over its own pvars): [`tg::arc_landing`] with gravity 9, primitives snapped without the height limit,
-/// from the launch point 0.39082 up with the aimed velocity (z − 0.5·dt, plus Ratchet's displacement while grinding)
-/// when `held`, else from the object; for `budget` ticks. The point is pulled toward the camera (0.95 of the way from
-/// it) and the glove reticle registered (`0x2d8e28` / `0x2dda60`, the bomb's `0x2c23c0` copies:
-/// [`tg::BOMB_RETICLE`]). Returns the point and the normal the caller keeps in its pvars; None: no landing (or
+/// from the launch point 0.39082 up with the aimed velocity (z − 0.5·dt, plus Ratchet's displacement while grinding,
+/// and on a carrier in modes 1 / 2) when `held`, else from the object; for `budget` ticks. Mode 0 needs the landing's
+/// moby (the collision output's) to be a carrier; mode 2 registers no reticle there. The point is pulled toward the
+/// camera (0.95 of the way from it) and the glove reticle registered (`0x2d8e28` / `0x2dda60`, the bomb's `0x2c23c0`
+/// copies: [`tg::BOMB_RETICLE`]). Returns the point and the normal the caller keeps in its pvars; None: no landing (or
 /// Ratchet in 0x72, a game mode).
-pub(crate) fn short_glove_preview(w: &mut World, id: MobyId, held: bool, vel: [f32; 3], budget: i32) -> Option<([f32; 3], [f32; 3])> {
+fn short_glove_preview(w: &mut World, id: MobyId, held: bool, vel: [f32; 3], budget: i32, mode: u8) -> Option<([f32; 3], [f32; 3])> {
     use crate::targeting::{ArcStart, LineHit, Prims};
     if w.hero.state == 0x72 || w.svc.game_mode != 0 { return None; }
     let v4 = |a: [f32; 4]| [a[0], a[1], a[2]];
     let mut vel = vel;
     let from = if held {
         let from = crate::hero::gloves::launch_at(w.hero, 0.390_82);
-        if w.hero.group == 0xf {
-            let d = crate::hero::physics::to_f32x3(w.hero.disp);
-            vel = [vel[0] + d[0], vel[1] + d[1], vel[2] + d[2]];
-        }
+        let d = crate::hero::physics::to_f32x3(w.hero.disp);
+        if w.hero.group == 0xf { vel = [vel[0] + d[0], vel[1] + d[1], vel[2] + d[2]]; }
+        if mode != 0 && is_carrier(w, w.hero.ground_moby) { vel = [vel[0] + d[0], vel[1] + d[1], vel[2] + d[2]]; }
         from
     } else {
         v4(c::pos(w, id))
@@ -601,13 +647,14 @@ pub(crate) fn short_glove_preview(w: &mut World, id: MobyId, held: bool, vel: [f
                 Some(LineHit { point: h.point, normal: h.normal, moby: h.moby, kind: h.kind, surface: h.surface_id() })
             },
             |m| { let q = ww.m(m).position; [q[0], q[1], q[2]] },
-            |a, b| ww.coll_line(pv([a[0], a[1], a[2], 0.0]), pv([b[0], b[1], b[2], 0.0]), 2, None).map(|h| h.normal),
+            |a, b| ww.coll_line(pv([a[0], a[1], a[2], 0.0]), pv([b[0], b[1], b[2], 0.0]), 2, None).map(|h| (h.normal, h.moby)),
         )
     };
     let l = landing?;
+    if mode == 0 && !is_carrier(w, l.hit) { return None; }
     let cam = [w.camera[0].to_f32(), w.camera[1].to_f32(), w.camera[2].to_f32()];
     let point = tg::pull_toward(cam, l.point);
-    w.svc.reticles.register(w.counter, tg::Reticle { point, normal: l.normal, style: &tg::BOMB_RETICLE });
+    if mode != 2 || !is_carrier(w, l.hit) { w.svc.reticles.register(w.counter, tg::Reticle { point, normal: l.normal, style: &tg::BOMB_RETICLE }); }
     Some((point, l.normal))
 }
 
@@ -615,6 +662,7 @@ pub(crate) fn short_glove_preview(w: &mut World, id: MobyId, held: bool, vel: [f
 pub(crate) mod tests {
     use super::*;
     use crate::hero::testkit::{cell, mesh};
+    use crate::moby_runtime::Moby;
     use crate::moby_update::classes::bomb_water::tests::{pool, Bench};
 
     /// A floor of surface `kind & 0x1f` at `z` over x, y in 0..48.
@@ -635,7 +683,7 @@ pub(crate) mod tests {
         let mut rng = crate::rng::Rng::new();
         init_held(&mut b.table, d, &mut rng, at, false, false);
         set_velocity(&mut b.table.mobys[d], vel);
-        release(&mut b.table.mobys[d], at, None);
+        release(&mut b.table.mobys[d], at, None, None);
         d
     }
 
@@ -683,5 +731,25 @@ pub(crate) mod tests {
         b.hero.f532 = 0;
         for _ in 0..90 { b.tick(None); }
         assert_eq!(p::i32(&b.table.mobys[d].pvars, pv::PUSHED), 0, "the push ends");
+    }
+
+    /// `0x2d94f0` adds Ratchet's displacement 0x13f450 to the throw velocity when he stands on a carrier (the
+    /// Metropolis train): the decoy keeps his momentum. A wall hit still clears the velocity, taking it with it.
+    #[test]
+    fn a_carrier_lends_the_throw_his_displacement() {
+        let at = [20.0, 20.0, 8.0];
+        let thrown = |carried: Option<[f32; 3]>, hit: Option<([f32; 3], [f32; 3])>| {
+            let m = Moby { o_class: CLASS, pvars: vec![0; pv::SIZE], ..Moby::default() };
+            let mut table = MobyTable::new(vec![m], 0);
+            let mut rng = crate::rng::Rng::new();
+            init_held(&mut table, 0, &mut rng, at, false, false);
+            set_velocity(&mut table.mobys[0], [0.02, 0.03, 0.04]);
+            release(&mut table.mobys[0], at, carried, hit);
+            p::v4f(&table.mobys[0].pvars, pv::VEL)
+        };
+        assert_eq!(thrown(None, None), [0.02, 0.03, 0.04, 0.0], "off a carrier: the aim's velocity alone");
+        let carried = thrown(Some([0.1, 0.2, 0.3]), None);
+        assert!((carried[0] - 0.12).abs() < 1e-6 && (carried[1] - 0.23).abs() < 1e-6 && (carried[2] - 0.34).abs() < 1e-6, "{carried:?}");
+        assert_eq!(thrown(Some([0.1, 0.2, 0.3]), Some((at, [0.0, 0.0, 1.0]))), [0.0; 4], "a wall hit clears it");
     }
 }

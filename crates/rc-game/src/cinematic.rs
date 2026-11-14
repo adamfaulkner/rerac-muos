@@ -180,6 +180,9 @@ pub struct Cinematic {
     /// 0x15f400 as the gameplay classes write it (the white quad over the world, 0..1, drawn like [`Cinematic::fade`];
     /// Blarg's escape 1108 whites out the exploding station).
     pub white: f32,
+    /// 0x1ba25c: the level moby an In-Level Movies replay hides while its scene runs (`MenuSetPostAction` case 6 from the
+    /// hook table 0x179638; `DialogStreamStart` sets its mode bit 1, `FUN_002ac608` clears it and the word).
+    pub replay_hide: Option<crate::moby_runtime::MobyId>,
 }
 
 /// `ShowBanner(msg, ticks)` 0x2789e0 as the HUD takes it (`HudState::show_banner_msg`).
@@ -274,7 +277,10 @@ pub fn hero_teleport(w: &mut World, pos: [f32; 3], euler: [f32; 3], state: i32, 
     f.call(HeroCall::Teleport { state });
     // `0x167494 = (0x1413dc == 0x11)` after the SetState (the group of the state it sets: applied with the camera).
     w.svc.water.underwater_store = Some((w.counter, crate::water::world::UnderwaterStore::HeroGroup));
-    if reset_cam { w.svc.cinematic.calls.push(CinematicCall::CameraResetBehindHero); }
+    if reset_cam {
+        w.svc.cinematic.calls.push(CinematicCall::CameraResetBehindHero);
+        if let Some(s) = w.sound.as_deref_mut() { s.camera_reset_at(pos); }
+    }
     // `EnvNearestSamplePoint(hero)`: the env sample point near the destination (reverb, music track; crate::audio).
     if let Some(s) = w.sound.as_deref_mut() { s.hero_teleported(pos); }
 }
@@ -346,6 +352,17 @@ pub fn start_scene(w: &mut World, scene: usize, arrival: bool) {
     // DialogStreamStart stores game mode 2 (0x15f5c4) at once: the rest of this moby loop reads it (Umbris' director
     // 436 falls from state 10 into 0xb in the same tick and waits there on it).
     w.svc.game_mode = 2;
+    scene_hero(w);
+}
+
+/// `DialogStreamStart`'s `hero_set_state(100, 2)` inside the asking tick: queued on the hero-call channel, which runs
+/// after the moby loop and before the hero update, so the hero update of this tick is already the scene body's and
+/// reads no pad (the port used to freeze him on the next frame only: one tick of play under the scene's start, a jump or
+/// a swing that carried into the scene). His hiding (0x1413f5, the held objects) waits for the start fade's black: the
+/// game's asking frame is not drawn and its fade runs over the last image shown, with him in it (`rc-engine`
+/// scene_render).
+pub fn scene_hero(w: &mut World) {
+    w.hero_fields_mut().call(HeroCall::SetState { id: crate::scene_player::HERO_SCENE_STATE, play: true });
 }
 
 /// `DialogStreamUpdate(n)`.

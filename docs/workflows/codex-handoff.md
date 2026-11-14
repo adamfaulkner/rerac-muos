@@ -1,3 +1,19 @@
+## Upstream merge complete — 2026-11-14
+
+Merged upstream `origin/main` at `ae1e343` (191 commits, through v0.3.9-alpha).
+Rollback checkpoint `72a4ab9`, annotated tag `pre-upstream-merge-2026-11-14`.
+[Integration decisions, evidence and limitations](../plan/upstream-merge-2026-11-14.md).
+Local units:1,296 passed/14 ignored. Affected integrations:433 passed/6 failed/
+38 ignored; all six failures reproduce identically at the pre-merge tag.
+Final equipment-animation filter:11/11 passed. Six GLES captures across four
+planets and three prop paths passed; full Novalis→Metropolis transition passed.
+Root reviewed all seven captures. No expectations or baselines were rewritten.
+
+**No console access was performed.** Installed124a0 and saves remain untouched.
+No hardware build/install is requested. Upstream world-alpha/tint rendering
+changes mean previous handheld FPS measurements do not qualify this merge.
+Fixed baked props retain frozen decorative wind; other prop paths support sway.
+
 ## Installed transition and menu-return fixes — 2026-11-14 21:46 UTC
 
 Ports selects SD2 release124a0 (executable SHA668c23c5…), with corrected real

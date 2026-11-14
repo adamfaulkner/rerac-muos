@@ -177,9 +177,15 @@ pub fn load_mobys_with_gs(root: &Path, core: &LevelCore, core_data: &[u8], gamep
     let t0 = Instant::now();
     let classes = moby::parse_level_mobys(core, core_data).context("parsing moby classes")?;
     let anim = moby_anim::load_anim_classes(core, core_data, &classes);
-    let mut instances = gameplay::parse_moby_instances(gameplay_file).context("parsing moby instances")?;
+    let rac2 = core.game == rc_formats::Game::Rac2;
+    let mut instances = match core.game {
+        rc_formats::Game::Rac1 => gameplay::parse_moby_instances(gameplay_file),
+        rc_formats::Game::Rac2 => rc_formats::rac2::gameplay::moby_instances(gameplay_file).map(|v| v.into_iter().map(|m| m.base).collect()),
+    }
+    .context("parsing moby instances")?;
     // The loader's ground snap of the rooted records (`InitLevelRenderGlobals`), before anything reads a position.
-    if let Some(mesh) = mesh {
+    // Not for Going Commando until its loader's snap is read (docs/plan/rac2_bringup.md §6.3 C).
+    if let Some(mesh) = mesh.filter(|_| !rac2) {
         let n = rc_game::moby_update::scheduler::root_instances(&mut instances, mesh);
         if n != 0 { println!("mobys: {n} rooted instances put on the ground"); }
     }
@@ -187,7 +193,8 @@ pub fn load_mobys_with_gs(root: &Path, core: &LevelCore, core_data: &[u8], gamep
     let parse_time = t0.elapsed();
 
     let t0 = Instant::now();
-    let lighting: Option<MobyLighting> = moby_light::load(root, gameplay_file)?;
+    // Going Commando's moby lighting is milestone D (docs/plan/rac2_bringup.md §6.3): none yet.
+    let lighting: Option<MobyLighting> = if rac2 { None } else { moby_light::load(root, gameplay_file)? };
     let cpu_light = env_on("RC_MOBY_CPU_LIGHT");
     let check = env_on("RC_MOBY_LIGHT_CHECK");
     let by_class: HashMap<i32, usize> = classes.iter().enumerate().map(|(i, c)| (c.o_class, i)).collect();
@@ -1483,7 +1490,7 @@ fn spawn_mobys(
         record_dirty_ranges: Vec::new(),
         #[cfg(feature = "vertex-data-textures")]
         last_record_snapshot: None,
-        look: m.placed.iter().map(|p| p.map_or(MobyLook { alpha: 0x80, mode: 0, glow: 0, shine_distance: 0, draw_dist: None, late: None }, |p| MobyLook::of_class(&m.classes[p.class]))).collect(),
+        look: m.placed.iter().map(|p| p.map_or(MobyLook { alpha: 0x80, mode: 0, glow: 0, shine_distance: 0, draw_dist: None, late: None, scroll: (0, 0) }, |p| MobyLook::of_class(&m.classes[p.class]))).collect(),
         moved: vec![false; n_inst],
         lit_by_point: vec![false; n_inst],
         class_parts: parts.into_iter().map(|(ci, (high, low, _))| (ci, [high.0, low])).collect(),
@@ -1601,6 +1608,9 @@ pub struct MobyLook {
     /// Deferred by `MobyProc` (mode 0x400 with a live shadow, or 0x800): a caster's draws after the shadow pass
     /// ([`CasterTwin`]). None: as its class (deferred when it has a shadow block; an undriven static).
     pub late: Option<bool>,
+    /// The class's texture scroll (`rc_game::moby_update::Services::class_scroll`: s, t in 1/4096), written into the
+    /// instance's record ([`set_uv_scroll`]).
+    pub scroll: (i16, i16),
 }
 
 impl MobyLook {
@@ -1617,6 +1627,7 @@ impl MobyLook {
             shine_distance: if h.metal_count > 0 { moby_lod::SHINE_DISTANCE } else { 0 },
             draw_dist: None,
             late: None,
+            scroll: (0, 0),
         }
     }
 }
@@ -1849,6 +1860,18 @@ pub fn update_moby_occlusion(
                         s.record_dirty_ranges.push(at..at + RECORD_SIZE);
                     }
                 }
+            }
+        }
+        // The class's texture scroll (`FUN_00263d90`).
+        let at = ii * RECORD_SIZE;
+        if let Some(r) = s.records.get_mut(at..at + RECORD_SIZE) {
+            let w = (look.scroll.0 as u16 as u32 | (look.scroll.1 as u16 as u32) << 16).to_le_bytes();
+            if r[RECORD_SIZE - 4..] != w {
+                set_uv_scroll(r, look.scroll.0, look.scroll.1);
+                s.records_dirty = true;
+
+                #[cfg(feature = "vertex-data-textures")]
+                s.record_dirty_ranges.push(at..at + RECORD_SIZE);
             }
         }
         // The point lights in range of the sphere centre become the third light (none: cleared).
@@ -2438,9 +2461,10 @@ pub struct ExtraMobys {
     gold: HashMap<(u32, i32), GoldParts>,
 }
 
-/// The metal entities of one (slot, class) a gold weapon's patch reaches, their own map and the gold map.
+/// The metal entities of one (slot, class) a gold weapon's patch reaches (with the pass each was spawned with), their own
+/// map and the gold map.
 struct GoldParts {
-    ents: Vec<Entity>,
+    ents: Vec<(Entity, GsPass)>,
     own: Handle<Image>,
     gold: Handle<Image>,
     on: bool,
@@ -2647,15 +2671,22 @@ impl ExtraMobys {
     /// from `LevelCore::gold_map` by `LoadLevelCoreData`) into the class's first metal packet's ad-gif: the metal it
     /// textures ([`gold_chain`]) shines with the gold map instead of its own. A class without such metal is unchanged.
     /// The callers decide the flag (`rc_game::hero::items::gold_class`).
+    ///
+    /// The gold metal blends on display bytes ([`ordered_pass`], crate::display_blend) as the GS does, where the other
+    /// metal keeps the world's linear-light blend: the gold map's texel alpha is 60..0x80 (chrome and glass mostly
+    /// 13..30), so mixing in linear light pulls the result towards the brighter gold layer and washes out the body
+    /// texture under it (the gold Blaster's orange barrel stripe, the Pyrocitor's tank label).
     pub fn set_gold(&mut self, commands: &mut Commands, slot: u32, o_class: i32, on: bool) {
         let Some(g) = self.gold.get_mut(&(slot, o_class)).filter(|g| g.on != on) else { return };
         g.on = on;
         let (ents, image) = (g.ents.clone(), if on { g.gold.clone() } else { g.own.clone() });
         commands.queue(move |world: &mut World| {
-            let hs: Vec<_> = ents.iter().filter_map(|&e| world.get::<MeshMaterial3d<MobyMetalMaterial>>(e).map(|m| m.0.clone())).collect();
-            let mut mats = world.resource_mut::<Assets<MobyMetalMaterial>>();
-            for h in hs {
-                if let Some(mut m) = mats.get_mut(&h) { m.texture = image.clone(); }
+            let hs: Vec<_> = ents.iter().filter_map(|&(e, base)| world.get::<MeshMaterial3d<MobyMetalMaterial>>(e).map(|m| (e, base, m.0.clone()))).collect();
+            for (e, base, h) in hs {
+                let pass = if on { ordered_pass(base) } else { base };
+                if let Some(mut m) = world.resource_mut::<Assets<MobyMetalMaterial>>().get_mut(&h) { (m.texture, m.pass) = (image.clone(), pass); }
+                let Ok(mut ent) = world.get_entity_mut(e) else { continue };
+                if pass.state().display { ent.insert(crate::display_blend::DisplayEffect); } else { ent.remove::<crate::display_blend::DisplayEffect>(); }
             }
         });
     }
@@ -2711,7 +2742,7 @@ impl ExtraMobys {
                 if let Some(t) = &tracked { ec.insert(t.clone()); }
                 if pass.state().display { ec.insert(crate::display_blend::DisplayEffect); }
                 let e = ec.id();
-                if part.gold { if let Some(g) = self.gold.get_mut(&(slot, class.o_class)) { g.ents.push(e); } }
+                if part.gold { if let Some(g) = self.gold.get_mut(&(slot, class.o_class)) { g.ents.push((e, pass)); } }
                 commands.queue(move |world: &mut World| {
                     let h = world.resource_mut::<Assets<MobyMetalMaterial>>().add(mat);
                     if let Ok(mut ent) = world.get_entity_mut(e) { ent.insert(MeshMaterial3d(h)); }
@@ -2866,6 +2897,10 @@ fn update_extra_metal(
 }
 
 impl MobyOcclusion {
+    pub fn set_scroll(&mut self, instance: usize, scroll: (i16, i16)) {
+        self.look[instance].scroll = scroll;
+    }
+
     /// Derive the possible fade passes from already-built class parts, without
     /// loading or rescanning textures. Missing alpha metadata is conservative.
     pub(crate) fn built_fade_passes(&self) -> Vec<GsPass> {

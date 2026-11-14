@@ -36,8 +36,8 @@ fn novalis_ports_are_the_class_number_registry() {
             continue;
         }
         if oc == 530 {
-            // Veldin's ship also has this update in Novalis's class table,
-            // without a placed instance. The code-based unit registry finds it.
+            // Ratchet's Veldin ship (not placed on Novalis): level01 0x2ecde0 is the same code as level00's, the unit
+            // port `units::veldin_ship` (U24), found by its code.
             assert!(!placed.contains(&oc));
             let row = rc_game::moby_update::classes::units::PORTS.iter().position(|u| u.unit == "U24 530").unwrap() as u16;
             assert_eq!(p.get(oc), Some(ClassUpdate::Unit(row)));

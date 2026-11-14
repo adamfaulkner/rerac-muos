@@ -281,13 +281,13 @@ pub struct LevelHud {
     pub lang: u32,
 }
 
-/// 0x15ed88, the game's language: `RC_LANG` (default English) until the front end's Language list changes it
-/// ([`set_language`]); every later load (the level's text, the help voice bank, the movies' and scenes' language, the
-/// space plates) reads it.
+/// 0x15ed88, the game's language: `RC_LANG`, else the one last chosen ([`saved_language`]), else the computer's
+/// ([`system_language`]), else English, until the front end's Language list changes it ([`set_language`]); every
+/// later load (the level's text, the help voice bank, the movies' and scenes' language, the space plates) reads it.
 pub fn language() -> u32 {
     let v = LANGUAGE.load(std::sync::atomic::Ordering::Relaxed);
     if v != u32::MAX { return v; }
-    std::env::var("RC_LANG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(rc_formats::strings::lang::ENGLISH)
+    std::env::var("RC_LANG").ok().and_then(|v| v.trim().parse().ok()).or_else(saved_language).or_else(system_language).unwrap_or(rc_formats::strings::lang::ENGLISH)
 }
 
 /// The runtime language (u32::MAX: not set, `RC_LANG` applies).
@@ -295,6 +295,97 @@ static LANGUAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 
 /// 0x15ed88 = `lang` (`MenuSetPostAction` action 9).
 pub fn set_language(lang: u32) { LANGUAGE.store(lang, std::sync::atomic::Ordering::Relaxed); }
+
+/// Port-only: the PS2 keeps the Language choice for the session only; the port keeps it in the port settings file
+/// (`language = <slot>`, crate::render_settings::load_key) so the next start is in that language. A slot the disc has
+/// no text for (1, 6, 7) is ignored.
+const LANGUAGE_KEY: &str = "language";
+
+/// The saved language (read once).
+fn saved_language() -> Option<u32> {
+    static SAVED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SAVED.get_or_init(|| {
+        let v = crate::render_settings::load_key(LANGUAGE_KEY)?;
+        let l = v.trim().parse().ok().filter(|l| known_language(*l));
+        if l.is_none() { eprintln!("hud: settings file: language = {v} is not one of the disc's languages; English"); }
+        l
+    })
+}
+
+/// The slots `rc_formats::strings::lang` names (the disc's English, French, German, Spanish and Italian text).
+fn known_language(l: u32) -> bool {
+    use rc_formats::strings::lang::*;
+    [ENGLISH, FRENCH, GERMAN, SPANISH, ITALIAN].contains(&l)
+}
+
+/// Saves the player's Language choice for the next start ([`LANGUAGE_KEY`]).
+pub fn save_language(lang: u32) {
+    if known_language(lang) { crate::render_settings::save_key(LANGUAGE_KEY, &lang.to_string()); }
+}
+
+/// With nothing chosen yet, the computer's display language, as `InitOnce` takes the PS2's system language (EN→0,
+/// FR→2, DE→3, ES→4, IT→5, anything else English: [`language_from_code`]); read once. None (English) when it
+/// cannot be read, and in frame-exact runs (their output must not depend on the host).
+fn system_language() -> Option<u32> {
+    static SYSTEM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| {
+        if crate::determinism::deterministic() { return None; }
+        let code = system_language_code();
+        let l = code.as_deref().and_then(language_from_code);
+        println!("hud: system language {}: {}", code.as_deref().unwrap_or("unknown"), l.map_or("English (no text in it)".into(), |l| format!("language {l}")));
+        l
+    })
+}
+
+/// The language slot of a language code (`fr`, `de-DE`, `es_ES.UTF-8`, …: its first two letters), None for one the
+/// disc has no text in.
+fn language_from_code(code: &str) -> Option<u32> {
+    use rc_formats::strings::lang::*;
+    let two: String = code.trim().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase();
+    match two.as_str() {
+        "en" => Some(ENGLISH),
+        "fr" => Some(FRENCH),
+        "de" => Some(GERMAN),
+        "es" => Some(SPANISH),
+        "it" => Some(ITALIAN),
+        _ => None,
+    }
+}
+
+/// The display language (`GetUserDefaultUILanguage`, kernel32): the primary language of its LANGID as a code.
+#[cfg(windows)]
+fn system_language_code() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetUserDefaultUILanguage() -> u16; }
+    // SAFETY: GetUserDefaultUILanguage takes nothing and returns a value.
+    let id = unsafe { GetUserDefaultUILanguage() };
+    // PRIMARYLANGID: the low 10 bits (LANG_ENGLISH 0x09, LANG_FRENCH 0x0c, LANG_GERMAN 0x07, LANG_SPANISH 0x0a,
+    // LANG_ITALIAN 0x10).
+    Some(match id & 0x3ff {
+        0x09 => "en".into(),
+        0x0c => "fr".into(),
+        0x07 => "de".into(),
+        0x0a => "es".into(),
+        0x10 => "it".into(),
+        p => format!("langid {id:#06x} (primary {p:#x})"),
+    })
+}
+
+/// The messages locale: `LANGUAGE`'s first entry, `LC_ALL`, `LC_MESSAGES`, `LANG` (the first set; `C` / `POSIX`
+/// count as English); on macOS, where an app started from Finder has none of these, then the first of
+/// `defaults read -g AppleLanguages`.
+#[cfg(not(windows))]
+fn system_language_code() -> Option<String> {
+    let env = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| {
+        let v = std::env::var(k).ok()?;
+        let first = v.split(':').next()?.trim().to_string();
+        (!first.is_empty()).then_some(first)
+    });
+    if env.is_some() || !cfg!(target_os = "macos") { return env; }
+    let out = std::process::Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output().ok()?;
+    // `(\n    "fr-FR",\n    "en-US"\n)`
+    String::from_utf8_lossy(&out.stdout).split('"').nth(1).map(str::to_string)
+}
 
 /// Reads `hud_header`, the banks, the overlay's glyph tables, the FX textures and the level text.
 pub fn load(root: &Path, index: u32, core: &rc_formats::level::LevelCore, core_index: &[u8], core_data: &[u8], gameplay: &[u8]) -> Result<LevelHud> {
@@ -455,6 +546,61 @@ impl UiMaterial for HudComposite {
         if let Some(f) = descriptor.fragment.as_mut() {
             f.entry_point = Some("composite".into());
             f.shader_defs.push(ShaderDefVal::Bool("HUD_COMPOSITE".into(), true));
+            // Premultiplied: the additive draws (coverage 0) add (hud.wgsl `composite`).
+            for t in f.targets.iter_mut().flatten() { t.blend = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING); }
+        }
+        descriptor.vertex.shader_defs.push(ShaderDefVal::Bool("HUD_COMPOSITE".into(), true));
+    }
+}
+
+/// The GS blend `(Cs − Cd)·As + Cd` with As above 1 (a fragment alpha over 0x80: the guns' markers `0xff0fff0f`, the
+/// look stance's `0xff917267`, `0x20fb60`): `P − Cd·k` with P = `Cs·As` (up to 2) and k = `As − 1`, clamped once at the
+/// end. The layer keeps such alphas (a float target); the frame's 8-bit target clamps a fragment to 1 before its
+/// blend, so [`HudComposite`] takes the layer's pixels up to 1 and two more nodes over the same image the ones above
+/// (hud.wgsl `composite_over_sub` / `composite_over_out`): X = clamp(Cd·k − max(P − 1, 0)) ([`OVER_SUB_BLEND`]), then
+/// clamp(min(P, 1) − X) ([`OVER_OUT_BLEND`]). [`HudComposite`] alone drew them opaque (`Cs`: the wrench's glassy reticle
+/// a flat grey one); one node with P clamped first gave `1 − Cd·k` (the green markers a dark negative of the frame).
+const OVER_SUB_BLEND: BlendState = BlendState {
+    color: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::SrcAlpha, operation: BlendOperation::ReverseSubtract },
+    alpha: BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+};
+
+/// The second node's blend: `src − dst` ([`OVER_SUB_BLEND`]).
+const OVER_OUT_BLEND: BlendState = BlendState {
+    color: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Subtract },
+    alpha: BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HudCompositeOverKey {
+    out: bool,
+}
+
+impl From<&HudCompositeOver> for HudCompositeOverKey {
+    fn from(m: &HudCompositeOver) -> Self { HudCompositeOverKey { out: m.out } }
+}
+
+/// The HUD layer's pixels whose alpha is above 1 ([`OVER_SUB_BLEND`]); two children of each [`HudComposite`] node over
+/// the same image, `out` false then true.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[bind_group_data(HudCompositeOverKey)]
+pub struct HudCompositeOver {
+    #[texture(0)]
+    pub image: Handle<Image>,
+    #[uniform(1)]
+    pub scaling: Vec4,
+    pub out: bool,
+}
+
+impl UiMaterial for HudCompositeOver {
+    fn fragment_shader() -> ShaderRef { SHADER_PATH.into() }
+
+    fn specialize(descriptor: &mut RenderPipelineDescriptor, key: UiMaterialKey<Self>) {
+        let (entry, blend) = if key.bind_group_data.out { ("composite_over_out", OVER_OUT_BLEND) } else { ("composite_over_sub", OVER_SUB_BLEND) };
+        if let Some(f) = descriptor.fragment.as_mut() {
+            f.entry_point = Some(entry.into());
+            f.shader_defs.push(ShaderDefVal::Bool("HUD_COMPOSITE".into(), true));
+            for t in f.targets.iter_mut().flatten() { t.blend = Some(blend); }
         }
         descriptor.vertex.shader_defs.push(ShaderDefVal::Bool("HUD_COMPOSITE".into(), true));
     }
@@ -477,11 +623,12 @@ pub struct HudStaticComposite {
 pub fn scaling(h: crate::graphics::Hud) -> Vec4 { Vec4::new(if h == crate::graphics::Hud::Original { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0) }
 
 /// Applies a changed HUD option to both composites.
-fn apply_scaling(gfx: Res<crate::graphics::GraphicsSettings>, mut a: ResMut<Assets<HudComposite>>, mut b: ResMut<Assets<HudStaticComposite>>) {
+fn apply_scaling(gfx: Res<crate::graphics::GraphicsSettings>, mut a: ResMut<Assets<HudComposite>>, mut b: ResMut<Assets<HudStaticComposite>>, mut c: ResMut<Assets<HudCompositeOver>>) {
     let _system_time = crate::performance::system_scope("hud_render.apply_scaling");
     if !gfx.is_changed() { return; }
     let v = scaling(gfx.hud);
     for (_, m) in a.iter_mut() { if m.scaling != v { m.scaling = v; } }
+    for (_, m) in c.iter_mut() { if m.scaling != v { m.scaling = v; } }
     for (_, m) in b.iter_mut() { if m.scaling != v { m.scaling = v; } }
 }
 
@@ -645,6 +792,90 @@ pub struct SceneLayer {
     pub prims: Vec<Prim>,
 }
 
+/// A 2D layer for a caller with its own textures and primitive list (Going Commando's front end, crate::rac2): this
+/// pass's atlas, material, mesh and composite without the Ratchet & Clank HUD. Its textures are [`Tex::Frame`] n; the
+/// composite sits on the frame's 4:3 box (crate::display::UiBoxed), drawn by `ui_camera`.
+pub struct Layer {
+    pub atlas: Handle<Image>,
+    pub mesh: Handle<Mesh>,
+    /// Atlas rectangle of each texture.
+    pub frames: Vec<[u32; 4]>,
+    /// The layer's camera, primitives and composite, for [`Layer::despawn`].
+    pub entities: [Entity; 3],
+}
+
+impl Layer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        commands: &mut Commands,
+        images: &mut Assets<Image>,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<HudMaterial>,
+        composites: &mut Assets<HudComposite>,
+        textures: &[Texture],
+        scaling: Vec4,
+        ui_camera: Entity,
+    ) -> Layer {
+        let atlas = build_atlas(textures, &[]);
+        let mut img = Image::new(
+            Extent3d { width: ATLAS_W, height: atlas.height, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            atlas.rgba,
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::all(),
+        );
+        img.sampler = bevy::image::ImageSampler::nearest();
+        let atlas_handle = images.add(img);
+        let target = images.add(Image::new_target_texture(W as u32, H as u32, TextureFormat::Rgba16Float, None));
+        let camera = commands.spawn((
+            Camera2d,
+            Camera { order: -10, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
+            RenderTarget::Image(target.clone().into()),
+            Hdr,
+            Msaa::Off,
+            Tonemapping::None,
+            DebandDither::Disabled,
+            RenderLayers::layer(HUD_LAYER),
+            Name::new("2d layer camera (512x416 offscreen)"),
+        )).id();
+        let mesh = meshes.add(empty_mesh());
+        let prims = commands.spawn((
+            Mesh2d(mesh.clone()),
+            MeshMaterial2d(materials.add(HudMaterial { atlas: atlas_handle.clone(), additive: false })),
+            Transform::IDENTITY,
+            NoFrustumCulling,
+            RenderLayers::layer(HUD_LAYER),
+            Name::new("2d layer primitives"),
+        )).id();
+        let composite = commands.spawn((
+            Node { position_type: PositionType::Absolute, ..default() },
+            crate::display::UiBoxed,
+            MaterialNode(composites.add(HudComposite { image: target, scaling })),
+            UiTargetCamera(ui_camera),
+            Name::new("2d layer composite"),
+        )).id();
+        Layer { atlas: atlas_handle, mesh, frames: atlas.frames, entities: [camera, prims, composite] }
+    }
+
+    /// Removes the layer's entities (its images and mesh go with their last handles).
+    pub fn despawn(&self, commands: &mut Commands) { for e in self.entities { commands.entity(e).despawn(); } }
+
+    /// The mesh of a primitive list.
+    pub fn build(&self, d: &Hud2d) -> Mesh { build_mesh(&d.prims, &d.fine, &d.add, &self.frames, &[], &[], 0) }
+
+    /// Rewrites texture `i`'s texels (its own size, raw GS bytes): a movie's picture.
+    pub fn write(&self, images: &mut Assets<Image>, i: usize, rgba: &[u8]) {
+        let Some(&[x, y, w, h]) = self.frames.get(i) else { return };
+        let Some(mut img) = images.get_mut(&self.atlas) else { return };
+        let Some(data) = img.data.as_mut() else { return };
+        for row in 0..h.min(rgba.len() as u32 / (w * 4).max(1)) {
+            let src = &rgba[(row * w * 4) as usize..((row + 1) * w * 4) as usize];
+            let dst = (((y + row) * ATLAS_W + x) * 4) as usize;
+            data[dst..dst + src.len()].copy_from_slice(src);
+        }
+    }
+}
+
 /// The system set that ticks the HUD and builds the primitive mesh.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HudBuild;
@@ -661,7 +892,7 @@ impl Plugin for HudPlugin {
             app.add_systems(PreUpdate, retained::prepare_visibility);
             app.add_systems(Last, retained::synchronize.after(bevy::asset::AssetEventSystems));
         }
-        app.add_plugins((Material2dPlugin::<HudMaterial>::default(), UiMaterialPlugin::<HudComposite>::default(), UiMaterialPlugin::<HudStaticComposite>::default()))
+        app.add_plugins((Material2dPlugin::<HudMaterial>::default(), UiMaterialPlugin::<HudComposite>::default(), UiMaterialPlugin::<HudCompositeOver>::default(), UiMaterialPlugin::<HudStaticComposite>::default()))
             .add_systems(crate::level_switch::LevelStartup, setup)
             .add_systems(Update, (target_main_camera, tick_and_build, apply_fx_cuts).chain().in_set(HudBuild))
             .add_systems(PostUpdate, apply_scaling);
@@ -674,7 +905,7 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<HudMaterial>>,
-    (mut composites, mut static_composites): (ResMut<Assets<HudComposite>>, ResMut<Assets<HudStaticComposite>>),
+    (mut composites, mut static_composites, mut over_composites): (ResMut<Assets<HudComposite>>, ResMut<Assets<HudStaticComposite>>, ResMut<Assets<HudCompositeOver>>),
     gfx: Res<crate::graphics::GraphicsSettings>,
 ) {
     let sc = scaling(gfx.hud);
@@ -731,6 +962,10 @@ fn setup(
     // On the frame's 4:3 box (crate::display: in 16:9 the 512×416 screen is centred, the world widens around it).
     // The whole frame (crate::display): the 512×416 screen in its middle, wider in 16:9 ([`HudRuntime::extra`]).
     let hud_node = commands.spawn((full(), MaterialNode(composites.add(HudComposite { image: target.clone(), scaling: sc })), GlobalZIndex(i32::MAX), HudCompositeNode, Name::new("hud composite"))).id();
+    // Its pixels with an alpha above 1, right after it, in two nodes in this order ([`HudCompositeOver`]).
+    for (out, z) in [(false, -2), (true, -1)] {
+        commands.spawn((full(), MaterialNode(over_composites.add(HudCompositeOver { image: target.clone(), scaling: sc, out })), ZIndex(z), ChildOf(hud_node), Name::new("hud composite (alpha above 1)")));
+    }
     // The 512×416 screen's box inside it: the parent of the canvases composed with the HUD (crate::screen_canvas).
     commands.spawn((full(), crate::display::UiBoxed, HudBoxNode, ChildOf(hud_node), Name::new("hud box")));
     // The static layer: its own 512×416 target, three meshes in pass order (Transparent2d sorts by z), a node over
@@ -818,21 +1053,22 @@ type GameInputs<'w> = (Option<Res<'w, crate::gameplay::Persistent>>, Option<Res<
 #[allow(clippy::too_many_arguments)]
 fn tick_and_build(
     rt: Option<ResMut<HudRuntime>>,
-    ticks: Res<crate::determinism::GameTicks>,
-    hook: Res<Hud2dHook>,
+    (ticks, frame_no): (Res<crate::determinism::GameTicks>, Res<crate::determinism::FrameNumber>),
+    (hook, dbg): (Res<Hud2dHook>, Option<Res<crate::debug_hud::DebugHud>>),
     scene: Res<SceneLayer>,
     mut meshes: ResMut<Assets<Mesh>>,
     (state, session, held): GameInputs,
     mut feed: ResMut<HudFeed>,
     (mut play, mut audio): (Option<ResMut<crate::gameplay::Play>>, Option<ResMut<crate::audio_out::AudioOut>>),
     dyn_images: Option<Res<crate::hud_images::HudImages>>,
-    (display, mut images): (Option<Res<crate::display::DisplaySettings>>, ResMut<Assets<Image>>),
-    (mut composites, mut static_composites, mut targets): (ResMut<Assets<HudComposite>>, ResMut<Assets<HudStaticComposite>>, Query<&mut RenderTarget>),
+    frame: Res<crate::display::GameFrame>,
+    mut images: ResMut<Assets<Image>>,
+    (mut composites, mut static_composites, mut over_composites, mut targets): (ResMut<Assets<HudComposite>>, ResMut<Assets<HudStaticComposite>>, ResMut<Assets<HudCompositeOver>>, Query<&mut RenderTarget>),
 ) {
     let Some(mut rt) = rt else { return };
     let rt = &mut *rt;
     // The side margin of the frame's aspect (crate::display): the layer's targets and the HUD's left / right slots.
-    let extra = display.map_or(0, |d| crate::display::side_extra(d.aspect));
+    let extra = crate::display::side_extra(frame.ratio());
     if extra != rt.extra {
         rt.extra = extra;
         rt.state.side_extra = extra;
@@ -844,6 +1080,9 @@ fn tick_and_build(
                 if matches!(&*t, RenderTarget::Image(i) if i.handle.id() == old.id()) { *t = RenderTarget::Image(new.clone().into()); }
             }
             for (_, m) in composites.iter_mut() { if m.image.id() == old.id() { m.image = new.clone(); } }
+            // The alpha-above-1 nodes too: left on the old image they drew nothing in 16:9 (the markers' solid middles
+            // see-through, as the main node leaves those pixels to them).
+            for (_, m) in over_composites.iter_mut() { if m.image.id() == old.id() { m.image = new.clone(); } }
             for (_, m) in static_composites.iter_mut() { if m.image.id() == old.id() { m.image = new.clone(); } }
             if old.id() == rt.target.id() { rt.target = new; } else { rt.static_target = new; }
         }
@@ -928,9 +1167,10 @@ fn tick_and_build(
     // The guns' screen markers (`DrawWorld`'s 2D overlay before the HUD: crate::marker_render).
     if let Some(p) = play.as_deref().filter(|_| !hook.replace_hud && !scene.hide_hud) { rt.hud2d.prims.extend(crate::marker_render::prims(p)); }
     let mut st = crate::text_render::TextState::default();
-    // The moby draw callbacks' 2-D layer (the vehicles' HUDs: rc_game draw_callbacks::screen / screen_texts), drawn by
-    // `DrawWorld` with the mobys' callbacks, before the HUD.
-    if let Some(p) = play.as_deref().filter(|_| !hook.replace_hud && !scene.hide_hud) {
+    // The moby draw callbacks' 2-D layer (the vehicles' HUDs, Quartu's scene captions: rc_game draw_callbacks::screen /
+    // screen_texts), drawn by `DrawWorld` with the mobys' callbacks, before the HUD; in scenes too (the callbacks run
+    // in every mode the world draws).
+    if let Some(p) = play.as_deref().filter(|_| !hook.replace_hud) {
         use rc_game::moby_update::classes::draw_callbacks::ScreenTex;
         let cb = &p.svc.draw_callbacks;
         for q in &cb.screen {
@@ -942,7 +1182,7 @@ fn tick_and_build(
         }
         for t in &cb.screen_texts {
             let g = rt.glyphs[t.font as usize];
-            let width = rc_formats::font::measure_text_width(&t.text, t.len, &g);
+            let width = if t.left { 0 } else { rc_formats::font::measure_text_width(&t.text, t.len, &g) };
             crate::text_render::font_print(&mut rt.hud2d, &mut st, &g, t.font, t.x - (width >> 1), t.y, t.rgba, &t.text, t.len);
         }
     }
@@ -951,6 +1191,49 @@ fn tick_and_build(
     if !hook.replace_hud && !scene.hide_hud && !hud_off { crate::text_render::execute(&mut rt.hud2d, &mut st, &rt.glyphs, &rt.draws); }
     rt.hud2d.prims.extend(hook.prims.iter().copied());
     rt.hud2d.prims.extend(scene.prims.iter().copied());
+    // The inspect overlay (crate::debug_hud, `RC_DEBUG_HUD=1`; F3 on / off, F4 the page, F8 the repro line): small font
+    // with a shadow, a column from the top left, the mobys page's labels at their screen points.
+    if let (Some(p), Some(d)) = (play.as_deref(), dbg.as_deref().filter(|d| d.on)) {
+        use crate::debug_hud::{self as dh, Page};
+        let font = rc_formats::font::Font::Small;
+        let g = rt.glyphs[font as usize];
+        let text = |hud: &mut Hud2d, st: &mut crate::text_render::TextState, x: i32, y: i32, l: &str, rgba: u32| {
+            crate::text_render::font_print(hud, st, &g, font, x + 1, y + 1, 0x8000_0000, l.as_bytes(), l.len() as i32);
+            crate::text_render::font_print(hud, st, &g, font, x, y, rgba, l.as_bytes(), l.len() as i32);
+        };
+        let mut col = vec![format!("DEBUG {}  (F3 hide  F4 page  F8 repro)", d.page.name())];
+        match d.page {
+            Page::Player => col.extend(dh::lines(p)),
+            Page::Mobys => {
+                let labels = dh::moby_labels(p);
+                for (x, y, l) in &labels { text(&mut rt.hud2d, &mut st, *x as i32 - 12, *y as i32, l, 0x8060_ffff); }
+                col.extend(dh::moby_lines(p, labels.len()));
+            }
+            Page::Sound => match audio.as_deref_mut() {
+                Some(a) => col.extend(dh::sound_lines(a.system(), p)),
+                None => col.push("no audio (RC_AUDIO=0)".into()),
+            },
+        }
+        for (i, l) in col.iter().enumerate() { text(&mut rt.hud2d, &mut st, 12, 24 + 12 * i as i32, l, if i == 0 { 0x8080_ffff } else { 0x80ff_ffff }); }
+        if let Some((n, _)) = d.note.as_ref().filter(|(_, u)| frame_no.0 < *u) {
+            text(&mut rt.hud2d, &mut st, 12, H - 24, n, 0x8060_ff60);
+        }
+    }
+    // The main loop's card icon (`entry` 0x259c40) while the card is in use (an autosave, any save or load), drawn
+    // last in every mode [L: also on the frame the page menu opens, which the game skips (0x1ba2ac)].
+    if crate::saves::with_card(|c| c.in_use()).unwrap_or(false) {
+        let a = &rt.state.assets;
+        let (icon, spin) = (a.icon_frame(rc_game::menus::freeze::CARD_ICON, 0), a.icon_frame(rc_game::menus::freeze::CARD_ICON, 1));
+        for d in rc_game::menus::freeze::busy_icon(icon, spin, frame_no.0 as u32) {
+            match d {
+                rc_game::menus::MenuDraw::Hud(Draw::Sprite { frame, x, y, w, h, alpha, rot }) => rt.hud2d.sprite(frame, x, y, w, h, alpha, rot),
+                rc_game::menus::MenuDraw::Quad { tex: rc_game::menus::QuadTex::Frame(f), pos, uv, rgba, repeat, uv16 } => {
+                    rt.hud2d.prims.push(Prim { tex: Tex::Frame(f), pos, uv, rgba, scissor: [0, W - 1, 0, H - 1], repeat, nearest: false, boxed: false, uv16 });
+                }
+                _ => {}
+            }
+        }
+    }
     let dyns = dyn_images.as_deref().map_or([None; crate::hud_images::SLOTS], |d| d.rects());
     let e = rt.extra;
     // Only the meshes whose inputs changed ([`Built`]).
@@ -1126,6 +1409,17 @@ fn apply_fx_cuts(rt: Option<ResMut<HudRuntime>>, level: Res<crate::Level>, play:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_language_codes() {
+        use rc_formats::strings::lang::*;
+        for (code, want) in [("fr", Some(FRENCH)), ("de-DE", Some(GERMAN)), ("es_ES.UTF-8", Some(SPANISH)), ("it_IT", Some(ITALIAN)),
+            ("en-GB", Some(ENGLISH)), ("FR-ca", Some(FRENCH)), ("ja-JP", None), ("pt_BR", None), ("C", None), ("POSIX", None), ("", None),
+            ("langid 0x0411 (primary 0x11)", None)] {
+            assert_eq!(language_from_code(code), want, "{code}");
+        }
+        assert!(known_language(GERMAN) && !known_language(1) && !known_language(6));
+    }
 
     #[test]
     fn sprite_variants_map_uv_like_the_gs_packets() {

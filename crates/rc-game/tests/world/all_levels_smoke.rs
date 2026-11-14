@@ -151,12 +151,9 @@ pub fn run_level(level: u32, ticks: u32) -> Option<Outcome> {
             spheres.insert(oc, c.header.bsphere);
             if ports.get(oc).is_some_and(|u| u.needs_joint_lists()) {
                 joints.insert(oc, (0..16).map_while(|l| gadget::joint_list(blob, &c.header, l).ok().map(|(a, _)| a)).collect());
-                // The engine loads the gait records alongside these joint lists.
-                // Without them a leg walker's record speed is zero, and its next
-                // animation speed becomes infinite during a chase.
-                for (seq, record) in rc_formats::moby_anim::gait_records(blob, &c) {
-                    gaits.insert((oc, seq), record);
-                }
+                // The leg walker's gait records (the engine's `class_gaits`): without them every record's speed is 0
+                // and the walker's anim speed becomes +inf, which `MobyAnimAdvance` never steps past.
+                for (seq, rec) in rc_formats::moby_anim::gait_records(blob, &c) { gaits.insert((oc, seq), rec); }
             }
             classes.classes.insert(oc, (info, Some(anim)));
         } else {

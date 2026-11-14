@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 # Product crates (ship) under crates/; dev-only tools under tools/ (never shipped; product never depends on them).
-members = ["crates/rc-formats", "crates/rc-engine", "crates/rc-game", "crates/rc-extract", "crates/rc-data", "crates/rc-video", "tools/trace", "tools/repo-checks", "tools/xtask", "tools/handheld/surface"]
+members = ["crates/rc-formats", "crates/rc-engine", "crates/rc-game", "crates/rc-game2", "crates/rc-extract", "crates/rc-data", "crates/rc-video", "tools/trace", "tools/repo-checks", "tools/xtask", "tools/handheld/surface"]
 exclude = ["vendor/naga", "vendor/wgpu-hal", "vendor/bevy-render"]
 
 # Exact locked releases with focused GLES fixes; see vendor/README.md.
@@ -13,7 +13,7 @@ bevy_render = { path = "vendor/bevy-render" }
 [workspace.package]
 # The one ReRAC version (every crate: `version.workspace = true`). Release tags are `v<version>[-pre]`
 # (docs/workflows/release.md); the manifest and `rerac --version-json` carry this version.
-version = "0.3.4"
+version = "0.3.9"
 edition = "2021"
 license = "ISC"
 publish = false

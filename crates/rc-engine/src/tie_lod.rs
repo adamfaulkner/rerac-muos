@@ -3,13 +3,15 @@
 //! factor and the colour weights of programs 13507 / 224979). Spec: docs/formats/tie_rac1.md §3.5; the
 //! shader side is in `assets/shaders/tie.wgsl`, the meshes and material in `tie_render.rs`.
 //!
-//! Per instance and frame (`update_tie_lods`) one `vec4<u32>` goes into a storage buffer every tie
+//! Per instance and frame (`update_tie_lods`) two `vec4<u32>` go into a storage buffer every tie
 //! material binds (index = instance index = `MeshTag`). The occlusion test (tie +0x18/+0x19 against the
 //! frame mask, crate::occlusion) comes first; an occluded instance gets the culled record:
 //! x = LOD (0..2, [`LOD_CULLED`] = not drawn) | F << 8 (the GS fog value `TieProc` puts in qw 5.w),
-//! y = k (f32 bits), z = qw4.w = 256·k, w = qw4.z = 256 − 256·k (the VU colour weights, f32 bits).
-//! The vertex shader drops the vertices of the other LODs, draws fat vertices at `position + k·delta`
-//! and blends their colour with the VU's float arithmetic (`vu_fat_color`).
+//! y = k (f32 bits), z = qw4.w = 256·k, w = qw4.z = 256 − 256·k (the VU colour weights, f32 bits); the
+//! second word is the wind shear (x, y = sx, sy, f32 bits; 0 without sway). The vertex shader drops the
+//! vertices of the other LODs, draws fat vertices at `position + k·delta` and blends their colour with the
+//! VU's float arithmetic (`vu_fat_color`); a swaying instance also shears the morphed position by its
+//! `(sx, sy)` exactly like `ShrubProc` does for shrubs (`rc_formats::tie::wind_sway`).
 //!
 //! **CPU culling.** An instance `TieProc` does not draw (occluded or culled) also gets `Visibility::Hidden` on
 //! its part entities, written only when its state changes, so Bevy does not queue it and the GPU does not
@@ -163,6 +165,9 @@ pub struct TieLodInput {
     pub dist: f32,
     /// Class `near/mid/far_dist`.
     pub dists: [f32; 3],
+    /// Wind sway: `(mode, origin)` with `mode = (flags_24 & 6) >> 1` and the origin in game coordinates, for
+    /// instances of a class `TieProc` sways (`flags_24 & 9 == 0`, mode ≠ 0).
+    pub sway: Option<(u16, [f32; 3])>,
 }
 
 /// The buffer `update_tie_lods` writes and what it needs.
@@ -200,6 +205,8 @@ pub struct TieLodState {
     batches: Vec<(Vec<usize>, Vec<Entity>, bool)>,
     /// `RC_TIE_CPU_CULL` (default on).
     cpu_cull: bool,
+    /// Wind sway on (`RC_SWAY`, the shrub switch; default on).
+    sway: bool,
     /// What follows the per-instance words in the buffer: one `vec4<u32>` per instance whose x is its point-light
     /// nibble list, then the point-light bank (16 `vec4`; crate::world_lights; tie.wgsl reads both).
     tail: Vec<u8>,
@@ -224,7 +231,7 @@ impl TieLodState {
             && std::env::var("RC_CACHE_WORLD_LODS").as_deref() == Ok("1")
             && inputs.iter().all(|i| i.sphere.iter().all(|v| v.is_finite() && v.abs() <= 1_000_000.0)
                 && i.sphere[3] >= 0.0 && i.dist.is_finite() && i.dist >= 0.0);
-        let init: Vec<u32> = inputs.iter().flat_map(|_| [LOD_CULLED, 0, 0, 0]).collect();
+        let init: Vec<u32> = inputs.iter().flat_map(|_| [LOD_CULLED, 0, 0, 0, 0, 0, 0, 0]).collect();
         // After the instance words: every nibble list empty (0xffff), an empty bank (crate::world_lights).
         let mut tail = vec![0u8; inputs.len() * 16 + crate::world_lights::BANK_BYTES];
         for i in 0..inputs.len() { tail[i * 16..i * 16 + 4].copy_from_slice(&0xffffu32.to_le_bytes()); }
@@ -259,7 +266,7 @@ impl TieLodState {
             guarded_last_mode: None,
             #[cfg(feature = "vertex-data-textures")]
             fixed_lod_bytes,
-            inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], min_lods: vec![0; n], drawn_lods: vec![LOD_CULLED; n], draw_revision: 0, batches: Vec::new(), cpu_cull, tail }
+            inputs, occl, fog, force_lod0, last_hist: [usize::MAX; 6], entities: vec![Vec::new(); n], shown: vec![true; n], min_lods: vec![0; n], drawn_lods: vec![LOD_CULLED; n], draw_revision: 0, batches: Vec::new(), cpu_cull, sway: sway_enabled(), tail }
     }
 
     /// crate::world_lights: the ties' nibble lists and the bank bytes, into the buffer after the instance words.
@@ -305,6 +312,9 @@ impl TieLodState {
     pub fn enable_fixed_lod_bank(&mut self) {
         assert!(self.inputs.len() <= FIXED_LOD_BANK_CAPACITY);
         self.fixed_lod_bank_enabled = true;
+        // Fixed baked props deliberately freeze decorative wind with their
+        // pretransformed geometry. Keep the compact no-texture-fetch path.
+        self.sway = false;
         self.decision_cache.invalidate();
     }
 
@@ -407,12 +417,19 @@ fn record(inp: &TieLodInput, eye: Vec3, rows: [Vec3; 3], fog: &LevelFog, force_l
     ([pick.lod | fog_value(depth, fog) << 8, pick.k.to_bits(), pick.w.to_bits(), pick.z.to_bits()], bin)
 }
 
+/// `RC_SWAY` (default on; the shrub renderer reads the same switch).
+fn sway_enabled() -> bool { !std::env::var("RC_SWAY").is_ok_and(|v| v.trim() == "0") }
+
+/// Low bits of the EE address of a tie's 0x40-byte matrix block (`TieProc`: `(block >> 9) & 0x1ff`). Only
+/// bits 9..17 reach the sway phase; the heap base is run-time state, taken as 0 (as in `shrub_render`).
+const SWAY_BLOCK_BASE: u32 = 0;
+
 pub fn update_tie_lods(
     state: Option<ResMut<TieLodState>>,
     occl: Option<ResMut<crate::occlusion::OcclusionFrame>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     cams: Query<(&Transform, Option<&Projection>), With<Camera3d>>,
-    (time, gfx): (Res<Time>, Res<crate::graphics::GraphicsSettings>),
+    (time, fixed, gfx): (Res<Time>, Res<Time<Fixed>>, Res<crate::graphics::GraphicsSettings>),
     mut last_print: Local<f32>,
     mut vis: Query<&mut Visibility>,
 ) {
@@ -422,6 +439,7 @@ pub fn update_tie_lods(
     let tans = game_camera::projection_tans(proj);
     let (eye, [fwd, left, up]) = (game_camera::game_eye(cam), game_camera::game_rows(cam));
     let rows = [-left, -up, fwd];
+    let tick = (fixed.elapsed().as_nanos() / fixed.timestep().as_nanos().max(1)) as u32;
     let mask = occl.as_ref().map(|o| o.mask);
     #[cfg(feature = "vertex-data-textures")]
     let cache_inputs = crate::world_lod_cache::Inputs::new(state.buffer.id(), eye, rows,
@@ -440,7 +458,8 @@ pub fn update_tie_lods(
         state.guarded_last_mode = Some(guarded);
     }
     #[cfg(feature = "vertex-data-textures")]
-    if let Some(counts) = state.decision_cache.lookup_with_guarded_tie(cache_inputs, guarded) {
+    if let Some(counts) = if state.sway && state.inputs.iter().any(|input| input.sway.is_some()) { None }
+        else { state.decision_cache.lookup_with_guarded_tie(cache_inputs, guarded) } {
         if let Some(mut o) = occl { o.ties = counts; }
         let hist = state.cached_hist;
         report_histogram(&mut state, hist, time.elapsed_secs(), &mut last_print);
@@ -448,12 +467,12 @@ pub fn update_tie_lods(
     }
     // hist: occluded, culled, LOD0, LOD0 morphing, LOD1, LOD2.
     let mut hist = [0usize; 6];
-    let mut words = Vec::with_capacity(state.inputs.len() * 4);
+    let mut words = Vec::with_capacity(state.inputs.len() * 8);
     for (ii, (inp, bits)) in state.inputs.iter().zip(&state.occl).enumerate() {
         // TieProc: `mask[+0x19] & +0x18 == 0 → next`, before the draw-distance and sphere tests.
         if mask.as_ref().is_some_and(|m| !bits.visible(m)) {
             hist[0] += 1;
-            words.extend_from_slice(&[LOD_CULLED, 0, 0, 0]);
+            words.extend_from_slice(&[LOD_CULLED, 0, 0, 0, 0, 0, 0, 0]);
             continue;
         }
         #[cfg(not(feature = "vertex-data-textures"))]
@@ -466,9 +485,22 @@ pub fn update_tie_lods(
         }
         hist[bin + 1] += 1;
         words.extend_from_slice(&rec);
+        // `TieProc`'s sway block: the same shear as `ShrubProc`'s, phased by the matrix block's 512-byte page.
+        let sway = match inp.sway {
+            Some((mode, origin)) if state.sway => {
+                let block = SWAY_BLOCK_BASE.wrapping_add((ii as u32).wrapping_mul(0x40));
+                let rel = [origin[0] - eye.x, origin[1] - eye.y, origin[2] - eye.z];
+                match rc_formats::tie::wind_sway(mode, block, tick, rel) {
+                    Some([sx, sy]) => [sx.to_bits(), sy.to_bits(), 0, 0],
+                    None => [0; 4],
+                }
+            }
+            _ => [0; 4],
+        };
+        words.extend_from_slice(&sway);
     }
     let mut draw_changed = false;
-    for (lod, record) in state.drawn_lods.iter_mut().zip(words.as_chunks::<4>().0) {
+    for (lod, record) in state.drawn_lods.iter_mut().zip(words.as_chunks::<8>().0) {
         let next = record[0] & 0xff;
         draw_changed |= *lod != next;
         *lod = next;
@@ -477,7 +509,7 @@ pub fn update_tie_lods(
     // Show / hide the instances whose drawn state changed (x & 0xff is the LOD, LOD_CULLED = not drawn).
     if state.cpu_cull {
         let st = &mut *state;
-        for (ii, rec) in words.as_chunks::<4>().0.iter().enumerate() {
+        for (ii, rec) in words.as_chunks::<8>().0.iter().enumerate() {
             let drawn = rec[0] & 0xff != LOD_CULLED;
             if drawn == st.shown[ii] || st.entities[ii].is_empty() { continue; }
             st.shown[ii] = drawn;
@@ -487,7 +519,7 @@ pub fn update_tie_lods(
             }
         }
         for (instances, entities, shown) in &mut st.batches {
-            let drawn = instances.iter().any(|&instance| words[instance * 4] & 0xff != LOD_CULLED);
+            let drawn = instances.iter().any(|&instance| words[instance * 8] & 0xff != LOD_CULLED);
             if drawn == *shown { continue; }
             *shown = drawn;
             let want = if drawn { Visibility::Inherited } else { Visibility::Hidden };
@@ -528,9 +560,9 @@ fn u32_bytes(v: &[u32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).coll
 #[cfg(feature = "vertex-data-textures")]
 fn pack_fixed_lods(bank: &mut [u8], words: &[u32]) {
     assert_eq!(bank.len(), FIXED_LOD_BANK_CAPACITY * 2);
-    assert_eq!(words.len() % 4, 0);
-    assert!(words.len() / 4 <= FIXED_LOD_BANK_CAPACITY);
-    for (slot, record) in bank.chunks_exact_mut(2).zip(words.chunks_exact(4)) {
+    assert_eq!(words.len() % 8, 0);
+    assert!(words.len() / 8 <= FIXED_LOD_BANK_CAPACITY);
+    for (slot, record) in bank.chunks_exact_mut(2).zip(words.chunks_exact(8)) {
         debug_assert!(record[0] <= u16::MAX as u32, "fixed tie LOD/fog exceeds 16 bits");
         slot.copy_from_slice(&(record[0] as u16).to_le_bytes());
     }
@@ -590,7 +622,7 @@ mod tests {
         assert!(!selective_prop_cap_enabled(5, 200.0, true));
         assert!(!selective_prop_cap_enabled(16, 120.0, true));
         assert!(!selective_prop_cap_enabled(16, 200.0, false));
-        let input = |r| TieLodInput { sphere: [0.0, 0.0, 0.0, r], dist: 720.0, dists: [0.0; 3] };
+        let input = |r| TieLodInput { sphere: [0.0, 0.0, 0.0, r], dist: 720.0, dists: [0.0; 3], sway: None };
         let mut small = input(1.0);
         cap_tie_distance(&mut small, 200.0);
         assert!(cap_small_tie_distance(&mut small, 200.0));
@@ -610,18 +642,18 @@ mod tests {
 
     #[test]
     fn distant_quality_cap_preserves_near_extents_and_exceptional_bounds() {
-        let mut input = TieLodInput { sphere: [0.0, 0.0, 0.0, 10.0], dist: 720.0, dists: [0.0; 3] };
+        let mut input = TieLodInput { sphere: [0.0, 0.0, 0.0, 10.0], dist: 720.0, dists: [0.0; 3], sway: None };
         cap_tie_distance(&mut input, 200.0);
         let visible = |depth| tie_cull(Vec3::new(0.0, 0.0, depth), 10.0, input.dist, (1.0, 1.0)).is_some();
         assert!(visible(205.0));
         assert!(visible(210.0));
         assert!(!visible(211.0));
         for radius in [f32::NAN, f32::INFINITY, -1.0] {
-            let mut invalid = TieLodInput { sphere: [0.0, 0.0, 0.0, radius], dist: 720.0, dists: [0.0; 3] };
+            let mut invalid = TieLodInput { sphere: [0.0, 0.0, 0.0, radius], dist: 720.0, dists: [0.0; 3], sway: None };
             cap_tie_distance(&mut invalid, 200.0);
             assert_eq!(invalid.dist, 720.0);
         }
-        let mut short = TieLodInput { sphere: [0.0, 0.0, 0.0, 10.0], dist: 100.0, dists: [0.0; 3] };
+        let mut short = TieLodInput { sphere: [0.0, 0.0, 0.0, 10.0], dist: 100.0, dists: [0.0; 3], sway: None };
         cap_tie_distance(&mut short, 200.0);
         assert_eq!(short.dist, 100.0, "never extend original draw distance");
     }
@@ -635,7 +667,7 @@ mod tests {
             let mut buffers = Assets::<ShaderBuffer>::default();
             let fwd = game_camera::game_rows(&Transform::default())[0];
             let inputs = [10.0, 30.0, 700.0].map(|d| TieLodInput {
-                sphere: [fwd.x*d, fwd.y*d, fwd.z*d, 1.0], dist: 720.0, dists: [10.0, 20.0, 30.0] });
+                sphere: [fwd.x*d, fwd.y*d, fwd.z*d, 1.0], dist: 720.0, dists: [10.0, 20.0, 30.0], sway: None });
             let fog = LevelFog { color: [0; 3], near_dist: 0.0, far_dist: 500_000.0, near_intensity: 255.0, far_intensity: 0.0 };
             let mut state = TieLodState::new(inputs.to_vec(), vec![OcclBits::ALWAYS; 3], fog, &mut buffers, 0);
             state.enable_fixed_lod_bank();
@@ -686,7 +718,7 @@ mod tests {
             assert_eq!(Some(bank), yb.get(&y.fixed_lod_bank).unwrap().data.as_ref(), "frame{frame}: fixed LOD/fog bank");
             let records = xb.get(&x.buffer).unwrap().data.as_ref().unwrap();
             for ii in 0..3 {
-                assert_eq!(&bank[ii * 2..ii * 2 + 2], &records[ii * 16..ii * 16 + 2], "frame{frame}: instance {ii}");
+                assert_eq!(&bank[ii * 2..ii * 2 + 2], &records[ii * 32..ii * 32 + 2], "frame{frame}: instance {ii}");
             }
             for (&a, &b) in a.iter().zip(&b) {
                 assert_eq!(cached.world().get::<Visibility>(a), fresh.world().get::<Visibility>(b));
@@ -701,12 +733,12 @@ mod tests {
     fn fixed_lod_bank_packs_kerwan_and_capacity_boundaries() {
         let mut bank = vec![0u8; FIXED_LOD_BANK_CAPACITY * 2];
         let records: Vec<u32> = (0..FIXED_LOD_BANK_CAPACITY)
-            .flat_map(|i| [((i as u32 & 255) << 8) | (i as u32 & 3), 0, 0, 0]).collect();
+            .flat_map(|i| [((i as u32 & 255) << 8) | (i as u32 & 3), 0, 0, 0, 0, 0, 0, 0]).collect();
         pack_fixed_lods(&mut bank, &records);
         for i in [0, 1, 7, 8, 4095, 4096, 5104, 8191] {
             let packed = u32::from_le_bytes(bank[(i / 2) * 4..(i / 2) * 4 + 4].try_into().unwrap());
             let decoded = (packed >> ((i & 1) * 16)) & 0xffff;
-            assert_eq!(decoded, records[i * 4], "instance {i}");
+            assert_eq!(decoded, records[i * 8], "instance {i}");
         }
         assert_eq!(bank.len(), 16 * 1024);
     }

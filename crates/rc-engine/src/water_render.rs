@@ -317,11 +317,14 @@ fn strip_mesh(d: &StripDescriptor) -> Mesh {
     let z1: Vec<f32> = d.vertices.iter().map(|v| v[3]).collect();
     let uv: Vec<[f32; 4]> = d.uvs.iter().map(|u| [u[0], u[1], u[0], u[1]]).collect();
     let tag: Vec<[u32; 2]> = d.vertices.iter().map(|v| [d.rgba, ww::wobble_hash(v[0], v[1]) & 7]).collect();
-    Mesh::new(PrimitiveTopology::TriangleStrip, RenderAssetUsages::RENDER_WORLD)
+    // Kept in the main world so its origin AABB survives extraction (crate::fx_draw::sort_at_origin).
+    let mut m = Mesh::new(PrimitiveTopology::TriangleStrip, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(ATTRIBUTE_WATER_Z1, z1)
         .with_inserted_attribute(ATTRIBUTE_WATER_UV, uv)
-        .with_inserted_attribute(ATTRIBUTE_WATER_TAG, VertexAttributeValues::Uint32x2(tag))
+        .with_inserted_attribute(ATTRIBUTE_WATER_TAG, VertexAttributeValues::Uint32x2(tag));
+    crate::fx_draw::sort_at_origin(&mut m);
+    m
 }
 
 fn params(fix: u8, kind: u32, slot: u32, patch: usize) -> WaterParams {
@@ -574,7 +577,7 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     mut vis: Query<&mut Visibility>,
-    display: Option<Res<crate::display::DisplaySettings>>,
+    frame: Res<crate::display::GameFrame>,
 ) {
     let Some(mut st) = state else { return };
     let st = &mut *st;
@@ -593,7 +596,7 @@ fn draw(
     // The view's tangent as the game's camera writes it (0x16cf70: Gemlik's ship widens it), as the main camera's.
     let tan = play.as_deref().map_or(crate::game_camera::TAN_HALF_FOV_X, |p| p.svc.view_tan_x);
     // Through crate::display's Hor+ (16:9 widens x, as the main camera's projection).
-    let (tan_x, tan_y) = crate::display::view_tans(tan, display.map_or(crate::display::Aspect::Original, |d| d.aspect));
+    let (tan_x, tan_y) = crate::display::view_tans(tan, frame.ratio());
     let proj = GameProjection { tan_x, tan_y, ..GameProjection::default() };
     let clip_from_world = proj.get_clip_from_view() * cam_t.to_matrix().inverse();
     // The ripple module and whether its callback was registered this tick (the moby system's; else the fallback).

@@ -1358,7 +1358,7 @@ The tables below are the audit as taken, minus these four rows.
 | `water::overlay_walk_and_read` | port logic: overlay walk and read | fast | lib:formats | keep |
 | `water::novalis_water_tables` | data/format: The Novalis tables match docs/plan/world_animation.md and every FX texture they name exists. [`0x1cad1c`] (L01) | fast | lib:formats | keep |
 
-### rc-engine: unit tests (67)
+### rc-engine: unit tests (68)
 
 | test | pins | runtime | group | verdict |
 |---|---|---|---|---|
@@ -1382,6 +1382,7 @@ The tables below are the audit as taken, minus these four rows.
 | `input_map::device_encoding_decodes_like_a_pad` | game-checked: device encoding decodes like a pad | fast | lib:engine | keep |
 | `moby_attach::one_hand_item_per_equipped_item` | game-checked: The 21 gadget classes of every level (docs/formats/moby_rac1.md §0.4) [`0x1413ff`] (all levels) | fast | lib:engine | keep |
 | `moby_attach::absent_items_stay_hidden_after_a_show_again` | port logic: A swap (Bomb Glove 192 → Hologuise / Drone 483 → Pyrocitor 176 → wrench 71), then the vendor's or a scene's… | fast | lib:engine | keep |
+| `moby_attach::the_hologuise_squash_scales_the_attached_items` | game-checked: `0x229158`'s item loop scales and pulls Clank once and the slot's first moby twice, the attach matrices taken before the squash; the hand item, the hook and the antenna glow are left alone [`0x229158`] | fast | lib:engine | keep |
 | `moby_lod::glow_word_of_mode_and_colour` | port logic: The glow word | fast | lib:engine | keep |
 | `moby_lod::test_1_fade_word` | game-checked: test 1 fade word | fast | lib:engine | keep |
 | `moby_lod::draw_distance_fade_and_lod` | game-checked: draw distance fade and lod | fast | lib:engine | keep |
@@ -1426,6 +1427,7 @@ The tables below are the audit as taken, minus these four rows.
 | `tie_lod::fog_matches_the_tfrag_line` | port logic: fog matches the tfrag line | fast | lib:engine | keep |
 | `tie_lod::integer_vu_ops_match_the_float_model` | port logic: integer vu ops match the float model | fast | lib:engine | keep |
 | `tie_lod::fat_colour_blend` | port logic: fat colour blend | fast | lib:engine | keep |
+| `travel_render::only_a_gold_demo_actor_takes_the_heros_light` | port logic: `update_item_tint_from_hero` in the gold upgrade's demo (`FUN_002aea70`): the gold actor takes light set 12 from the hero moby; every other actor keeps its own light word | fast | lib:engine | keep |
 | `vendor_render::the_static_tiles_its_textures` | game-checked: the static tiles its textures | fast | lib:engine | keep |
 | `visibomb_view::fog_swap_and_restore_in_order` | game-checked: fog swap and restore in order | fast | lib:engine | keep |
 | `visibomb_view::band_records_by_level` | port logic: band records by level | fast | lib:engine | keep |

@@ -7,6 +7,111 @@
 - A host-side play-container helper passes connected controller devices through without replacing an existing development container.
 - The normal play launcher uses a separate persistent memory card in `work/play/memcard`; development and rendering checks keep their no-card defaults.
 
+## v0.3.9-alpha
+
+Fixes from the bug reports on Discord.
+
+- Batalia's and Pokitaru's waterfalls keep their white foam from every camera angle.
+- Cutscenes start and end cleanly: no flicker, no stray frame of play, and the fades ease in and out.
+- Cutscene cuts no longer click.
+- Music no longer keeps playing in slow motion while the game has it paused.
+- Sounds pause properly while a vendor is open.
+- Clank's footsteps stop when you switch back to Ratchet.
+- The Magneboots' struggling jump alternates between its two sounds again.
+- Helmets, the O2 mask, boots and gloves follow Ratchet's head and arm movements.
+- The wrench appears at the right moment when Ratchet climbs ledges.
+- The Glove of Doom's glow stays inside the glove.
+- The Bomb Glove aims where Ratchet is facing, prefers enemies over crates it cannot see, leads moving targets and throws further with gold upgrades while L1 or L2 is held.
+- The Decoy Glove and the Glove of Doom show the right landing spot on boats and the Metropolis train.
+- The Gold Bomb Glove throws further in first person.
+- Creatures fired from the Suck Cannon leave Ratchet's hand properly.
+- The Pokitaru jet no longer leaves the view zoomed after a crash.
+- Batalia's turret can be used again once the battle is won.
+- The mirrored-levels cheat no longer flashes black.
+- Gaspar's turret sounds no longer stack up after a death.
+- Oltanis no longer crashes after dying.
+- In the Hologuise, Clank and his pack squash along with Ratchet.
+- Fly-by cameras zoom smoothly.
+
+## v0.3.8-alpha
+
+Fixes and features from the community's pull requests.
+
+- Coming back to Gemlik after the escape, your ship is waiting for you again.
+- Gold weapons look gold all over, as on the PS2.
+- The Decoy Glove and the Glove of Doom show where they will land, like the Bomb Glove and the Mine Glove.
+- Mines, decoys and Doom bots thrown from the Metropolis train keep the train's speed, land where the reticle shows and ride along with it.
+- Kalebo III's breakroom chickens peck, cluck, run from Ratchet and can be hit again.
+- Wrench throws in first person follow Ratchet's tilt on the Magneboots.
+- The game remembers the language you pick, and the first start follows your computer's language when the game has it.
+- A new Fill aspect ratio uses the whole window, for ultrawide and other uncommon screens.
+- Every connected controller is read, not just the first, and the 8BitDo Ultimate's buttons are right on Linux.
+- The memory card folder can be set in the settings file, and a memcard folder next to the game is used when there is one.
+
+## v0.3.7-alpha
+
+Fixes from the v0.3.6 bug reports on Discord.
+
+- Holding Circle with the Swingshot no longer leaves Ratchet stuck at the end of the pull.
+- The auto-aim and weapon reticles are solid again in 16:9.
+- Level textures are drawn at the PS2's scale, so cave roofs and walls no longer look twice as dense.
+- The Bomb Glove aims from Ratchet's hand, its bombs sink in water and follow the moving platform they're thrown from, and mines and decoys ride platforms too.
+- Oltanis: the lightning strikes Clank on arrival, and the course lift returns to the start once you've bought the PDA.
+- Buying from the PDA shows the level behind the vendor.
+- Quartu: Clank's mother types her words on the monitor.
+- Gemlik's lasers move again, and the Hologuise's lights turn red when the guards spot you.
+- Novalis' water flowers move aside as Ratchet walks through them.
+- Teleporters play their arrival sound.
+- Hoverboard races show the boost meter even with a weapon held.
+- The Visibomb's view has its scanlines, and In-Level Movies and the Epilogue look right on every planet.
+- Picking up a gold bolt hides the Pyrocitor's glow and pilot flame.
+
+## v0.3.6-alpha
+
+Fixes from the v0.3.5 bug reports on Discord and from the community's pull requests.
+
+- The game no longer speeds up on screens where vsync doesn't hold it to 60 frames a second, so music, speech and movement keep their pace.
+- The pause menu no longer leaves stray panels behind when it opens on a slow frame.
+- The Skill Points page ticks the skill points you've earned, and the wrench reticle is see-through again.
+- In-Level Movies no longer show a character twice.
+- The Mine Glove, Glove of Doom and Decoy Glove hold their mine, canister and decoy inside the glove.
+- The wrench combo lunges toward the enemy or crate you're aiming at.
+- On ice, weapons are held level, jumps keep the slide, and throwing and catching the wrench pushes Ratchet along.
+- The Persuader, Map-o-Matic and Bolt Grabber show on Ratchet in cutscenes and at the ship's take-offs and landings, and they glow and spin as they should; Clank's scenes no longer show a second antenna light.
+- Music plays during the ending credits, and Clank on Orxon has his own track.
+- The map fills in as you explore Umbris, Gemlik's base and Quartu.
+- Gemlik: the force-field towers no longer take over the Heli-Pack's sound.
+- Giant Clank no longer turns red during his beam attack: only the world flashes red.
+- The hover troopers' and dropships' shots are bright again, and so are a few effects on Hoven and Gemlik.
+- The mouse cursor hides while the game window is in focus.
+- Port Options changed from the main menu now take effect, as they do from the pause menu.
+
+## v0.3.5-alpha
+
+Fixes from playing v0.3.4, from the bug reports on Discord and from the community's pull requests.
+
+- The first start no longer shows a purple or black screen.
+- Save slots show the time played and the date in your own time zone, and saving over a slot highlights it.
+- The autosave icon shows while the game saves.
+- Cheats no longer switch on by themselves, and the Goodies descriptions show on every level.
+- The pause menu looks right after a movie or scene, and the escape and air timers and the underwater tint stay off the pause menu and map.
+- Port Options open from the main menu too.
+- The wrench aims at nearby crates and enemies again, knocks Orxon's bombs away and sets off placed mines.
+- Weapons fire along a grind rail and sweep with the stick, and the Morph-o-Ray fires while walking and running.
+- The Mine Glove shows the mine in Ratchet's hand and leaves its smoke cloud when a mine goes off.
+- The Persuader, Map-o-Matic and Bolt Grabber show on Ratchet once he has them.
+- A jump off ice keeps Ratchet's slide, and the thrown wrench no longer flies through closed doors.
+- Picking up a gold bolt hides the bomb and the Swingshot's hook, and the ammo counter comes back after dying.
+- Warp pads turn the camera behind Ratchet, and the view goes back to normal after the Pokitaru dogfight.
+- At the ship's take-offs and landings Clank's antenna glows and Ratchet wears his helmet; the planet title cards fade in without blue bars.
+- Clank's hover hum plays, and Veldin Orbit keeps its music after the fleet mission.
+- Trees sway in the wind, Ratchet leaves footprints in Hoven's snow, and the map's ship marker sits on the ship.
+- The Glove of Doom's canisters and the gold bolts lose the big yellow halo on some planets.
+- Quartu: the Codebot door no longer gets stuck.
+- Kalebo III: the race water sits at the right height, and the Magician skill point can be earned.
+- Gaspar: the cannons aim up and down the right way.
+- Giant Clank carries Ratchet along.
+
 ## v0.3.4-alpha
 
 Fixes from playing v0.3.3.
