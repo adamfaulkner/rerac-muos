@@ -603,6 +603,7 @@ fn step(sim: &mut ParticleSim, cam_t: Option<&Transform>) {
 /// read is [`Particles::camera`]: the caller may set it from the tick's camera, else it is the camera as last
 /// drawn (written by `build_sprites`).
 pub(crate) fn update_parts(sim: &mut ParticleSim, rng: Option<&mut Rng>) {
+    let _system_time = crate::performance::system_scope("particle_render.update_parts");
     let state = match rng {
         Some(r) => {
             sim.sys.update_parts(r);

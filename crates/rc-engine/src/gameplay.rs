@@ -2678,6 +2678,22 @@ fn tick(
     // live moby collision is still evaluated on every query.
     let _line_cache = rc_game::collision_query::immutable_line_cache_scope(coll);
     let p = &mut *play;
+    // Save-isolated launch-tube handoff; normal controller runs the escape.
+    static BLARG_ESCAPE_PROBE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let enabled = std::env::var("RERAC_TEST_BLARG_ESCAPE").as_deref() == Ok("1");
+        if enabled { assert_eq!(std::env::var("RC_SAVE_DIR").as_deref(), Ok("0"), "escape probe requires disabled saves"); }
+        enabled
+    });
+    if *BLARG_ESCAPE_PROBE && p.game.counter == 120 {
+        assert_eq!(p.svc.level, 6, "escape probe requires Blarg");
+        let id = p.game.mobys.mobys.iter().position(|m| m.o_class == 1108 && m.state < 0x7f).expect("Blarg escape controller");
+        let tube = i32::from_le_bytes(p.game.mobys.mobys[id].pvars[0x2c..0x30].try_into().unwrap());
+        let tube = usize::try_from(tube).expect("escape tube index");
+        assert_eq!(p.game.mobys.mobys[tube].o_class, 1118);
+        p.game.mobys.mobys[tube].state = 7;
+        p.game.mobys.mobys[id].state = 2;
+        println!("Blarg escape probe: tick120 controller {id}, tube {tube}; normal handoff");
+    }
     let class = &lv.mobys.anim[p.class];
     if std::mem::take(&mut p.respawn) {
         let counter = p.game.counter;

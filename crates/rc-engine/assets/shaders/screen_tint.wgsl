@@ -5,7 +5,8 @@
 // would hold, blended in integers and written back. The game draws the tints inside the world pass, so only the part
 // of the pixel drawn before the mobys takes them: the frame's alpha is the part drawn after the shrubs
 // (gs_state.rs `specialize_world`), the tinted bytes are mixed back by 1 − alpha, and alpha 1 is written (this pass
-// runs every frame on the main camera, with no tint too).
+// runs every frame only in coverage/copy modes). In default legacy mode, count.y is zero and the
+// complete image is tinted; the pass is absent when no actual tint is active.
 
 #import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
 
@@ -53,7 +54,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         let dv = pick((sel >> 6u) & 3u, cs, cd);
         cd = clamp((((av - bv) * a) >> vec3<u32>(7u)) + dv, vec3(0), vec3(255));
     }
-    let world = 1.0 - clamp(d.a, 0.0, 1.0);
+    let world = select(1.0, 1.0 - clamp(d.a, 0.0, 1.0), tint.count.y != 0u);
     let c = mix(vec3<f32>(c0), vec3<f32>(cd), world);
     return vec4(to_linear(c / 255.0), 1.0);
 }

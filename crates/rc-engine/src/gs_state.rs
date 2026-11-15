@@ -269,13 +269,18 @@ impl GsPass {
         if s.display { crate::display_blend::specialize(descriptor); }
     }
 
-    /// [`Self::specialize`] for the world's draws (the sky, tfrags, ties, shrubs): the colour as there, the frame's
+    /// By default this retains [`Self::specialize`]. Opt-in coverage mode applies the world's draws (the sky, tfrags, ties, shrubs): the colour as there, the frame's
     /// alpha cleared to 0 where they cover (opaque: 0; blended: dst·(1 − As)). Every later draw (mobys, effects,
     /// water) raises it again by its own coverage (`OVER`, opaque As = 1), so after the 3-D passes the alpha is how
     /// much of the pixel was drawn after the shrubs: crate::screen_tint tints only the rest, as the game's world-pass
     /// tints, and writes alpha 1 back.
     pub fn specialize_world(self, descriptor: &mut RenderPipelineDescriptor) {
+        self.specialize_world_coverage(descriptor, crate::screen_tint::mode() == crate::screen_tint::TintMode::Coverage);
+    }
+
+    fn specialize_world_coverage(self, descriptor: &mut RenderPipelineDescriptor, coverage: bool) {
         self.specialize(descriptor);
+        if !coverage { return; }
         if let Some(f) = descriptor.fragment.as_mut() {
             for t in f.targets.iter_mut().flatten() {
                 let color = t.blend.map_or(BlendComponent::REPLACE, |b| b.color);
@@ -335,6 +340,26 @@ pub fn draws(aref: u8, texel: AlphaRange, vertex: AlphaRange) -> Vec<GsPass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_coverage_is_the_only_added_blend_state() {
+        use bevy::render::render_resource::{ColorTargetState, ColorWrites, FragmentState, TextureFormat};
+        for pass in [GsPass::Opaque, GsPass::OpaqueTested { aref: 0x60 }, GsPass::BlendNoZ] {
+            let mut legacy = RenderPipelineDescriptor {
+                fragment: Some(FragmentState { targets: vec![Some(ColorTargetState {
+                    format: TextureFormat::Rgba8UnormSrgb, blend: None, write_mask: ColorWrites::ALL,
+                })], ..Default::default() }), ..Default::default()
+            };
+            let mut coverage = legacy.clone();
+            pass.specialize_world_coverage(&mut legacy, false);
+            pass.specialize_world_coverage(&mut coverage, true);
+            let old = legacy.fragment.unwrap().targets[0].as_ref().unwrap().blend;
+            let new = coverage.fragment.unwrap().targets[0].as_ref().unwrap().blend.unwrap();
+            assert_eq!(new.color, old.map_or(BlendComponent::REPLACE, |b| b.color));
+            assert_eq!(new.alpha, WORLD_ALPHA);
+            if pass == GsPass::Opaque { assert_eq!(old, None); }
+        }
+    }
 
     #[test]
     fn test_1_words() {

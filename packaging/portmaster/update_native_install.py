@@ -2,7 +2,8 @@
 
 Read a small JSON payload from stdin; print a before/after receipt for host
 retention. The game/runtime releases must already be deployed. No data scan,
-runtime-image transfer, save migration or brightness change is performed.
+runtime-image transfer or save migration is performed. Optional brightness sets
+the supported display curve without changing the player's other settings.
 Set preserve_settings=true for a bug-fix update that keeps all existing game
 preferences and performance configuration; unchanged files are not rewritten.
 """
@@ -36,11 +37,13 @@ def native_settings(text):
 def main():
     payload = json.load(sys.stdin)
     required = {'expected_executable', 'executable', 'sha256', 'launcher', 'readme'}
-    if set(payload) not in (required, required | {'preserve_settings'}):
+    if not required <= set(payload) or set(payload) - required - {'preserve_settings', 'brightness'}:
         raise ValueError('Unexpected update payload')
     preserve_settings = payload.get('preserve_settings', False)
     if not isinstance(preserve_settings, bool):
         raise ValueError('preserve_settings must be a boolean')
+    if 'brightness' in payload and payload['brightness'] not in ('0', '1', '2'):
+        raise ValueError('Brightness must be 0, 1 or 2')
     for key in ('expected_executable', 'executable'):
         if not re.fullmatch(r'/mnt/sdcard/rerac/lab/releases/sha256-[a-f0-9]{64}/rerac\.aarch64', payload[key]):
             raise ValueError('Expected published SD2 game release')
@@ -58,7 +61,7 @@ def main():
             raise RuntimeError('Do not update an active application')
         if any(Path(path).exists() for path in ('/tmp/app_go', '/tmp/rom_go', '/tmp/safe_quit')):
             raise RuntimeError('A native launch is pending')
-        names = ('installation.json', 'settings.toml', 'rerac_port.py', 'README.md')
+        names = ('installation.json', 'settings.toml', 'rerac_port.py', 'README.md', 'brightness.txt')
         before = {}
         for name in names:
             path = PORT / name
@@ -74,6 +77,8 @@ def main():
             performance.update(height=480, aa='off', minimal_detail=False, audio=True)
         after = {'installation.json': json.dumps(config, indent=2) + '\n',
                  'rerac_port.py': payload['launcher'], 'README.md': payload['readme']}
+        if 'brightness' in payload:
+            after['brightness.txt'] = payload['brightness'] + '\n'
         if not preserve_settings:
             after['settings.toml'] = native_settings(before['settings.toml'] or '')
         compile(after['rerac_port.py'], str(PORT / 'rerac_port.py'), 'exec')
@@ -88,7 +93,7 @@ def main():
                     output.flush()
                     os.fsync(output.fileno())
                 staged.append(target)
-            for name in ('settings.toml', 'rerac_port.py', 'README.md', 'installation.json'):
+            for name in ('settings.toml', 'rerac_port.py', 'README.md', 'brightness.txt', 'installation.json'):
                 if name in after and after[name] != before[name]:
                     os.replace(PORT / (name + '.native-update.tmp'), PORT / name)
         finally:

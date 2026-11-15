@@ -122,19 +122,42 @@ fn ordinary_prewarm_enabled(level: u32, translucent: bool, preset: bool, value: 
 
 pub(crate) fn fade_prewarm_enabled(level: u32) -> bool { policy().fade(level) }
 
+fn explosion_prewarm_from_values(preset: bool, value: Option<&str>) -> bool {
+    match value { Some("1") => true, Some(_) => false, None => preset }
+}
+
+fn explosion_prewarm_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        explosion_prewarm_from_values(
+            std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"),
+            std::env::var("RC_MOBY_EXPLOSION_PREWARM").ok().as_deref()));
+    *ENABLED
+}
+
+fn append_explosion_passes(passes: &mut Vec<crate::gs_state::GsPass>) {
+    use crate::gs_state::GsPass;
+    // Blarg's first flash previously compiled both variants on the render
+    // thread (~1.9s on Mali). These common passes use the existing zero-area
+    // proxies and exact main-view key; no actors or RNG draws are introduced.
+    for pass in [GsPass::EffectTested { aref: 0x60 }, GsPass::EffectLowAlpha { aref: 0x60 }] {
+        if !passes.contains(&pass) { passes.push(pass); }
+    }
+}
+
+
 pub struct MobyPrewarmPlugin;
 
 impl Plugin for MobyPrewarmPlugin {
     fn build(&self, app: &mut App) {
         let config = policy();
-        if config.additive == PrewarmMode::Off { return; }
+        if config.additive == PrewarmMode::Off && !explosion_prewarm_enabled() { return; }
         app.init_resource::<PrewarmRequest>()
             .add_plugins(ExtractResourcePlugin::<PrewarmRequest>::default())
             .add_systems(crate::level_switch::LevelPostStartup, spawn_proxy)
             .add_systems(crate::level_switch::LevelUnload, unload_proxy)
             .add_systems(Update, finish_proxy);
         app.sub_app_mut(RenderApp).add_systems(Render, observe_proxy_pipeline.in_set(RenderSystems::Cleanup));
-        if config.fade != PrewarmMode::Off {
+        if config.fade != PrewarmMode::Off || explosion_prewarm_enabled() {
             app.init_resource::<FadeRequest>()
                 .add_plugins(ExtractResourcePlugin::<FadeRequest>::default())
                 .add_systems(crate::level_switch::LevelPostStartup, spawn_fade_proxies)
@@ -220,25 +243,35 @@ fn spawn_fade_proxies(
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
     use crate::gs_state::AlphaDiscard;
-    if !policy().fade(level.0.particles.level) { return; }
+    let fade = policy().fade(level.0.particles.level);
+    let explosions = explosion_prewarm_enabled();
+    if !fade && !explosions { return; }
     let static_actor_level = static_actor_prewarm_level(level.0.particles.level);
-    let translucent = static_actor_level && policy().translucent(level.0.particles.level);
-    let mut passes = if static_actor_level {
-        let Some(occlusion) = occlusion else { return };
-        let mut passes = occlusion.built_fade_passes();
-        if translucent {
-            let extra = occlusion.built_translucent_prewarm_passes();
-            for pass in extra { if !passes.contains(&pass) { passes.push(pass); } }
+    let translucent = (static_actor_level && policy().translucent(level.0.particles.level)) || explosions;
+    let mut selected_passes = Vec::new();
+    if fade {
+        if static_actor_level {
+            if let Some(occlusion) = occlusion {
+                selected_passes = occlusion.built_fade_passes();
+                if policy().translucent(level.0.particles.level) {
+                    for pass in occlusion.built_translucent_prewarm_passes() {
+                        if !selected_passes.contains(&pass) { selected_passes.push(pass); }
+                    }
+                }
+            }
+        } else if let Some(passes) = passes {
+            selected_passes = passes.0.clone();
         }
-        passes
-    } else {
-        let Some(passes) = passes else { return };
-        passes.0.clone()
-    };
+    }
+    let mut passes = selected_passes;
+    if explosions {
+        append_explosion_passes(&mut passes);
+        println!("moby explosion prewarm: common AREF96 flash pair queued");
+    }
     // Quartu's measured camera reveal needs the ordinary alpha-test variants
     // before the first frame. Use existing materials without creating actors.
     let ordinary = std::env::var("RC_MOBY_ORDINARY_PREWARM").ok();
-    if ordinary_prewarm_enabled(level.0.particles.level, translucent,
+    if ordinary_prewarm_enabled(level.0.particles.level, static_actor_level && policy().translucent(level.0.particles.level),
         std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"), ordinary.as_deref()) {
         for (_, material) in materials.iter() {
             append_ordinary_tested_pass(&mut passes, material.pass);
@@ -386,6 +419,19 @@ fn observe_proxy_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explosion_prewarm_is_preset_scoped_and_deduplicates_only_flash_pair() {
+        use crate::gs_state::GsPass;
+        assert!(explosion_prewarm_from_values(true, None));
+        assert!(!explosion_prewarm_from_values(false, None));
+        assert!(!explosion_prewarm_from_values(true, Some("0")));
+        assert!(explosion_prewarm_from_values(false, Some("1")));
+        let mut passes = vec![GsPass::EffectTested { aref: 0x60 }, GsPass::AdditiveNoZ];
+        append_explosion_passes(&mut passes);
+        append_explosion_passes(&mut passes);
+        assert_eq!(passes, [GsPass::EffectTested { aref: 0x60 }, GsPass::AdditiveNoZ, GsPass::EffectLowAlpha { aref: 0x60 }]);
+    }
 
     #[test]
     fn ordinary_prewarm_only_collects_distinct_built_world_alpha_passes() {

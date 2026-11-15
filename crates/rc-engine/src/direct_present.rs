@@ -105,7 +105,9 @@ fn draw(
                     Ok("2") => vec!["RERAC_HANDHELD_BRIGHTER".into()],
                     _ => vec![],
                 },
-                targets: vec![Some(ColorTargetState { format, blend: Some(BlendState::ALPHA_BLENDING), write_mask: ColorWrites::ALL })],
+                // GameFrame is already fully composited. GS framebuffer alpha is
+                // game data, not display opacity; blending it over black darkens the scene.
+                targets: vec![Some(ColorTargetState { format, blend: Some(BlendState::REPLACE), write_mask: ColorWrites::ALL })],
                 ..default()
             }),
             ..default()
