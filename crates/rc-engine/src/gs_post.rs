@@ -100,9 +100,10 @@ fn prepare_pipelines<T: FullscreenMaterial>(
     views: Query<(Entity, &ExtractedView, Option<&T>), With<ExtractedCamera>>,
 ) {
     for (e, view, material) in &views {
+        let warming = std::env::var("RC_SHADER_CACHE_SWEEP").as_deref() == Ok("1");
         if material.is_none() {
             commands.entity(e).remove::<PassPipeline<T>>();
-            continue;
+            if !warming { continue; }
         }
         let format = view.target_format;
         let p = &mut *pipelines;
@@ -111,7 +112,7 @@ fn prepare_pipelines<T: FullscreenMaterial>(
             if let Some(Some(t)) = d.fragment.as_mut().and_then(|f| f.targets.get_mut(0)) { t.format = format; }
             cache.queue_render_pipeline(d)
         });
-        commands.entity(e).insert(PassPipeline::<T>(id, PhantomData));
+        if material.is_some() { commands.entity(e).insert(PassPipeline::<T>(id, PhantomData)); }
     }
 }
 

@@ -1,3 +1,215 @@
+## Persistent shader cache installed — 2026-11-15
+
+Ports now selects cache-capable release
+`1bd16b2aeb82f103029926e229b5804805b325d48828b67a1a76be4e3e1db6f0`,
+executable `4535939662a48506041f0b6aa1aab995657ddbab06be797650870013a2e442a0`.
+Settings (including brightness), saves and shared runtime are preserved.
+Install receipt: `work/shader-cache-20261115/install-receipt.json`.
+[Implementation, evidence and limits](../plan/persistent-shader-cache-2026-11-15.md).
+
+All 19 levels populated, plus actual pause UI, frontend intro and lazy Swingshot
+rope pipeline coverage. Local four-level image comparisons and corrupt-entry
+fallback passed; actual Mali cold/warm runs passed with unchanged cache files
+on warm reuse. Cache-only first-use Blarg max stall fell from about 1.9s to
+108.67ms with explosion prewarm OFF. Normal play retains that prewarm too.
+This does not guarantee exhaustive future variants or eliminate all stutters.
+
+Persistent SD2 output `/mnt/sdcard/rerac/cache/gl-programs-v1`: **60 programs**,
+1,352,474 file bytes; **2,686,976 allocated bytes (2.5625 MiB)** including directory.
+128 MiB cap, no eviction; do not delete this as lab scratch. Warm hits do not
+rewrite files. Whole SD2 approximately10.15 GiB used /19.57 GiB available.
+Keep selected1bd16 + backupsbd74/37e7 (three game releases). Dataset unchanged;
+never reverify it. Installed baseline fixes committed as b903b70. Reusable
+population tools are tracked under `tools/handheld/shader_cache/` (see README);
+cache implementation and tools committed together in the following commit.
+Historical source-uncommitted statements below describe earlier snapshots.
+Host task evidence under
+`work/shader-cache-20261115/`; all 19 completed runs are journaled, do not repeat
+population. Device cleanup receipts and final return state are in the report.
+
+## Blarg explosion freeze fix validated — 2026-11-15
+
+User reported extreme explosion slowdowns. Reproduced a1.88–1.89s frame stall
+during Blarg escape: synchronous first-use compilation of two moby flash
+pipelines (EffectTested/EffectLowAlpha, AREF96). New handheld-preset prewarm
+moves these exact variants into loading. Nine focused tests pass;10local
+GLES3.2 captures across4levels are pixel-identical on/off, both passes ready
+before the fixture. Native max1879→53ms, actual game49.09→59.98Hz, average
+29.29→35.39FPS. This fixes the cold stall, not all sustained explosion costs.
+[Full strategy, evidence and reproduction](../plan/blarg-explosion-performance-2026-11-15.md).
+
+Source changes uncommitted. Experimental defb378e is deployed for testing only;
+Ports still selects productionbd74 below. Keep bd74+backup37e7+experimentaldefb
+(three games); prior experimentalcb74 retired. Saves/settings/shared data and
+runtime unchanged. No production installation requested in this task. New
+`RC_MOBY_EXPLOSION_PREWARM=0` opt-out /1force; default enabled with existing
+planet-performance preset. Save-disabled `RERAC_TEST_BLARG_ESCAPE=1` fixture
+starts the level6 normal escape handoff at tick120, omitting tube ride/dialogue.
+Local shader discard experiment rejected; no particle approximation shipped.
+Temporary test run and both task deploy metadata directories cleaned; receipts
+and host evidence are listed in the report. Native controller exited cleanly.
+Audio enabled with5underruns/0droppedframes; no new audible-quality claim.
+
+## Blackwater visibility update installed — 2026-11-15
+
+Ports now selects production bd74a27654bacca9c94e15377c3021a8ccd649ce2b04cf01891c4d8f16e80968
+(executable2546285a1d8004d82080d8ac15a1c166a810dd144502f78bd67035ad3b2294c6).
+Brightness mode2 is selected for this installation; previous mode1 was too dark
+for the user's Blackwater playtest. Qualified empty-static/early-black HUD
+optimizations are now enabled in the handheld profile. Final display emits
+opaque alpha/REPLACE; alpha isolation was pixel-identical in the sampled race
+view, so do not claim it caused that darkness.
+
+Local profile/HUD tests8/8 and GLES race/pause captures pass; actual Mali-G31
+GLES3.2 paused-race capture reviewed, clean return. First unattended native run's
+camera became occluded; its30.54FPS is NOT a race benchmark. **Race completion
+is not verified and no mechanics fix was diagnosed.** Await user clarification
+whether visibility or controls/laps/finish prevents completion; do not invent a
+race bug from the report. [Changes, evidence and workflow lessons](../plan/blackwater-playability-2026-11-15.md).
+
+ARM build072912 passed336.2s, deploy073747 used3.82MB delta fromb574. Installreceipt:
+`work/blackwater-playability-20261115/install-receipt.json`. Saves/settings/runtime
+preserved, only supported brightness value changed. Oldbackup124a0 removed under
+standing userretention authorization; SD2retains newbd74 +37e7 +b574 (three games).
+Both temporary Blackwater runs and deployment metadata cleaned. Idle muOS, no
+ownedworkers/loops, no gameauto-launch. Source changes remain uncommitted.
+
+## Native HUD optimization research complete — 2026-11-15
+
+Combined HUD switches are recommended for future handheld enablement, but remain
+OFF by default; Ports still selects37e7. Same-binary control→combined FPS:
+Veldin32.206→35.451(+10.08%), Novalis29.212→30.817(+5.50%),
+Gaspar26.194→26.416(+0.85%,inconclusive), Pokitaru29.311→30.468(+3.94%).
+Pokitaru p95 worsened43.354→44.879ms; other p95s improved. Simulation preserved.
+Current-session installed37e7 Novalis29.550FPS: combined is4.29%faster. No locked
+30FPS/full-game claim; Gaspar remains below target. All11native captures intact,
+controllers/owned-run cleanups passed; local4tests and22pixel-identical captures
+passed earlier. Actor experiment removed; speculative GLcache pruned.
+[Full results, caveats and reproducible evidence](../plan/novalis-optimization-candidates-2026-11-15.md).
+
+Console returned to muOS; no active workloads or pending experiments. Finalcleanup
+20261115T063350Z-guarded-retention-b2822a574259 confirmed idle muxfrontend/noowned
+processes orloops and removed deploymentmetadata. SD2retains installed37e7,
+backup124a0 and experimentalb5741 (3games), saves/settings/runtime unchanged.
+Experimentalreleaseb5741dbc5a10f2bb9ae3c9179b623069b480a0e973239af8c12ca0ef8d14d412;
+ARMartifactwork/handheld/20261115T051443Z-build-cd17b70d08e0/candidate,
+exe513e6f434a17863c250236862fd0a3daf56fc8ed8378cf91acf28c2b174a231a.
+Delta8.8MB from37e7, no fulltransfer/datareverification. Successful build command,
+native-results.json and helpers inwork/novalis-optimizations-20261115. Do not
+repeat completedlocal/native matrices or rebuild this evidence artifact. Future
+playable enablement needs renderer-policy wiring for the two tested switches;
+never mutate frozenreleaseassets. No install/default changes made in this phase.
+Source/docs are uncommitted; follow next user instruction.
+
+## Playable Ports update installed — 2026-11-15
+
+User returned to muOS; prepared guarded promotion succeeded. Ports now selects
+already-tested37e7e2241c67de11d436ef28fee7f8f06082dd318b5550b557795a6b1ceb0d23
+(executable520d19ebfb24839ac98c2d978dcd61694f8060188ed949fe30bd389e814de45a).
+Includes upstream fixes and measured tint/HUD regression corrections. New local
+HUD/actor experiments are NOT enabled/included. No rebuild or large transfer was
+needed. Installer receipt confirms unchanged launcher/README/game configuration,
+preserved settings and untouched SD2 memcard. Runtime and three release retention
+unchanged; user may launch ReRAC from Ports. No automated game launch requested.
+Receipt: work/novalis-optimizations-20261115/playable-install/install-receipt.json.
+
+Local candidate72fdb0d4 built, HUDtests4/4passed, all16captures across4planets passed
+and each candidate pixel-identical tocontrol. Root reviewed4views. Perf/menu phases
+NOT run yet; batch stopped per userpriority. No local workloads active. Speculative
+GLbindingcache pruned bylocalprofile; HUDstatic/black and actorhidden flags remain
+optinpendingfurthermeasurements. Earlier attemptedfreshARMbuild failed before
+compilation because rerac-dev lackedruntime_rootfs; no retry was needed for this
+installation. [Candidate status and remaining work](../plan/novalis-optimization-candidates-2026-11-15.md).
+
+## Rendered Novalis movement profiled — 2026-11-15
+
+Completed full-world adaptation of the ready-made MOVES test at640×480/audio-on,
+reusing deployed37e7. Clean31.050FPS,p9540.770ms,actual60.002Hz; five-second
+segments28.42–35.08FPS, so not locked30. Full diagnostic trace confirms jumps,
+double jumps,crouch/flip,run/fall/landing/look within measurement ticks262–2060.
+Movement profile points to driver submission13.815wall/12.934CPU ms/frame,
+encoding4.920/4.707,actor publication+visibility~3.1CPUms. Overlapping scopes;
+not additive GPU/frame timings. [Protocol, profile, ranked ideas and receipts](../plan/novalis-rendered-movement-profile-2026-11-15.md).
+
+Next candidates: command-level driver attribution, skip empty HUD static composite,
+black-before-color-conversion HUD rejection, targeted actor publication/visibility
+reuse. No engine changes/build/deploy this task. All3ownedSD2runpaths cleaned,
+installed124a0/saves/settings/3release-retention preserved. Profile-r0 log clipped
+at512KiB; only diagnostic repeated asr1 with temporary8MiBcap, full log retained.
+No further run pending; prior regression-fix source remains uncommitted.
+
+## Upstream rendering regression disabled and tested — 2026-11-15
+
+Task complete. Default screen tints now use premerge on-demand whole-image
+coverage, avoiding world-alpha blending and idle tint copies. Exact high-alpha
+HUD composition (two extra full-screen nodes) is also off by default; its special
+reticles use the premerge opaque approximation. Actual tint effects and ordinary/
+additive HUD are preserved, as are upstream gameplay/audio fixes. Opt-ins:
+`RC_WORLD_TINT_MODE=coverage`, `RC_HUD_EXACT_ALPHA=1`; `copy` is tint diagnosis only.
+[Full causal experiments, results, compromises and receipts](../plan/handheld-tint-regression-2026-11-15.md).
+
+Final640×480/audio-on FPS (premerge→merged→fixed): Veldin32.154→23.314→30.993;
+Novalis28.415→22.474→28.545; Gaspar26.830→22.589→25.993;
+Pokitaru30.445→23.769→29.714. Most loss recovered; finalmeans−3.6..+0.5%vs
+premerge, Veldinp95still9.5%worse. ActualgameHzessentially restored. Four sampled
+routes, no exact parity/full-game30FPSguarantee. Gaspar samebinary experiments
+isolate worldcoverage+7.4%FPS, idlecopyonly+0.47%(inconclusive), HUD+1.75%;
+HUD benefit varies byplanet. No precise additive causal shares claimed.
+
+NinefocusedRusttests passed. Thirteenacceptednative runs/captures reviewed,
+including forcedredtint and visibleL1/R2reticle; one2ssetupattempt rejected by
+engine min10s, exact-cleaned and retriedonlythatcorrectnessslot. Nofullsuite,
+datareverification, or failedbuildrestart: hostsession143leftcompileralive and
+samebuildfinishedsuccessfully. FinalcodefrozeninHUDbuild
+20261115T012347Z-build-28c1d625fbad, release37e7e2241c67de11d436ef28fee7f8f06082dd318b5550b557795a6b1ceb0d23,
+executable520d19ebfb24839ac98c2d978dcd61694f8060188ed949fe30bd389e814de45a.
+
+**Ports still selects installed124a0**, saves/settings unchanged. SD2retains
+124a0+tint889+fixed37e7 (3games) and existingruntimes. All14exactrunpaths absent;
+finalstatus20261115T014533Z-device-status-0c94ab9a5060 passed idle menu;
+stagecleanup20261115T014633Z-guarded-retention-fb26440d6f15 passed. Small final
+record`work/handheld/upstream-gpu-regression-20261115/final-device-presence.json`.
+No further experiment is running. Source/docs uncommitted; no commit or Ports
+promotion requested. Retain frozen evidence and same PGO path/cache. Next work
+should follow user instructions rather than automatically repeat these matrices.
+
+## Handheld upstream impact measured — 2026-11-15 UTC
+
+All eight native samples complete at640×480 with audio enabled; matched ARM
+PGO/ThinLTO72a4ab9→3a1f22b. FPS: Veldin32.154→23.314(−27.49%),
+Novalis28.415→22.474(−20.91%), Gaspar26.830→22.589(−15.81%),
+Pokitaru30.445→23.769(−21.93%). p95 worsened17–33%; actual game counter
+rates also fell0.4–2.0Hz. Completed-present logs support the rendering loss.
+Root reviewed all8captures, intact; all8controllers/cleanups passed. These are
+sampled routes, not all-area minima. No test was repeated. Upstream tint/world
+blending are hypotheses, not isolated causes; no optimization was implemented.
+[Full protocol, results and provenance](../plan/handheld-upstream-performance-2026-11-14.md).
+
+Installed124a0/saves/settings preserved. Unselected1c519/51eb/8b0 game releases
+were exact-cleaned before deployment; existing runtimes untouched. Two frozen
+test candidates plus installed124a0 satisfy the3game limit. Both deltas reused
+runtime/data; no data re-verification/full suite. Baseline source worktree and
+copied PGO profile remain under`work/handheld/upstream-performance-20261114/`
+to retain the exact recorded build path. No need rebuild or rerun this matrix.
+Do not promote merged build as performance-neutral. Final status20261115T003515Z-device-status-c4e62edc4945 passed: idle menu,
+SD2rw, no owned processes/loops; installed124a0 unchanged. Exact deployment
+metadata cleanup20261115T003659Z-guarded-retention-11287197a094 passed.
+All eight device run paths absent; task complete, no further tests running.
+
+## Local upstream performance comparison complete — 2026-11-14
+
+Compared release72a4ab9 vs3a1f22b at640×480 on AMD760M/GLES3.2: two accepted
+30-second runs per arm on four planets, identical quality/pacing/audio-mixing
+settings. Merged FPS regressed Veldin5.42%, Novalis4.87%, Gaspar6.96%, Pokitaru5.85%;
+p95 worsened4.8–8.0%. Actual simulation rate is essentially unchanged. This
+establishes sampled desktop regression, not handheld FPS or tint causation.
+[Protocol, raw repeats, benefits and workflow notes](../plan/upstream-performance-2026-11-14.md).
+16 accepted runs; one interrupted attempt excluded, only its missing slot replayed.
+No engine changes, correctness suite reruns, data re-verification or console access.
+Frozen binaries, captures and reports: `work/upstream-performance-20261114/`.
+Next proposed investigation is CPU/GPU profiling to isolate changed cost; no
+further experiment or deployment is currently running. Documentation is uncommitted.
+
 ## Upstream merge complete — 2026-11-14
 
 Merged upstream `origin/main` at `ae1e343` (191 commits, through v0.3.9-alpha).

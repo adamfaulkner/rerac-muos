@@ -93,6 +93,8 @@ mod adapter;
 mod command;
 mod conv;
 mod device;
+#[cfg(native)]
+mod program_binary;
 mod fence;
 mod queue;
 

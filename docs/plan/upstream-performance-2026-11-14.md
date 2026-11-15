@@ -142,4 +142,3 @@ took3m56s and3m57s (7m53s total); worktree source/vendored identities limited ca
 reuse despite shared target storage. Do not change layouts mid-run chasing that
 cache cost. Root image/source review overlapped Luna's serial benchmarks. No
 preparation gap is presented as measured thinking or idle time.
-

@@ -156,3 +156,12 @@ ReRAC nominates only its native 640×480 GameFrame when
 `RC_NATIVE_FRAME_ALIAS=1`; this experiment is off by default. The focused
 `direct_present::tests::native_frame_alias_preserves_load_flip_and_capture`
 test covers retained pixels, A/fallback transitions, postprocess B and capture.
+
+The native GLES program cache is opt-in through
+`WGPU_GLES_PROGRAM_CACHE_DIR`. It stores driver-linked program binaries with
+exact generated-source/stage/link-binding/driver identity, bounded to128MiB.
+Restores rebuild Naga reflection and run ordinary post-link resource mapping;
+rejected or corrupt entries fall back to compilation. Writes are atomic and
+cache hits do not rewrite files. `gles.patch` includes the implementation.
+Handheld interactive play selects the managed SD2 directory; automated runs
+require an explicit cache path. See the shader-cache population report.

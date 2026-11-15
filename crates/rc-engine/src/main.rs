@@ -75,6 +75,7 @@ mod moby_attach;
 mod moby_light;
 mod moby_lod;
 mod moby_prewarm;
+mod shader_cache;
 mod moby_render;
 mod moby_spawn;
 mod movie_render;
@@ -156,6 +157,7 @@ struct ScreenshotRequest {
 }
 
 fn main() -> anyhow::Result<AppExit> {
+    shader_cache::configure();
     input_map::install_sdl_mappings();
     crash_log::install();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -268,6 +270,7 @@ fn main() -> anyhow::Result<AppExit> {
     .add_plugins(tfrag_lod::TfragLodPlugin)
     .add_plugins(moby_render::MobyRenderPlugin)
     .add_plugins(moby_prewarm::MobyPrewarmPlugin)
+    .add_plugins(shader_cache::ShaderCachePlugin)
     .add_plugins(moby_spawn::MobySpawnPlugin)
     .add_plugins(moby_attach::MobyAttachPlugin)
     // The moby shadows: the game's shadow rules and a native shadow-volume pass (crate::shadow_render).
