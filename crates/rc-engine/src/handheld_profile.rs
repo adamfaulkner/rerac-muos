@@ -37,7 +37,7 @@ pub(crate) fn planet_policy() -> Option<PlanetPolicy> {
     PLANET_POLICY.get().copied().flatten()
 }
 
-const OPTIONS: [(&str, &str); 36] = [
+const OPTIONS: [(&str, &str); 37] = [
     ("framebuffer_cache", "WGPU_GLES_FRAMEBUFFER_CACHE"),
     ("skip_empty_command_buffers", "WGPU_GLES_SKIP_EMPTY"),
     ("split_world_alpha", "RC_WORLD_ALPHA_SPLIT"),
@@ -74,6 +74,7 @@ const OPTIONS: [(&str, &str); 36] = [
     ("opaque_prop_split", "RC_TIE_OPAQUE_SPLIT"),
     ("skip_empty_hud_static", "RC_HUD_SKIP_EMPTY_STATIC"),
     ("early_black_hud", "RC_HUD_EARLY_BLACK"),
+    ("reduce_child_sparks", "RC_REDUCE_CHILD_SPARKS"),
 ];
 
 #[cfg(feature = "vertex-data-textures")]
@@ -92,7 +93,7 @@ fn parse(text: &str) -> Result<[bool; OPTIONS.len()]> {
         let (key, value) = line.split_once('=').context("Renderer profile expects key = value")?;
         let (key, value) = (key.trim(), value.trim());
         if key == "schema" {
-            ensure!(!schema && value == "26", "Expected one renderer profile schema = 26");
+            ensure!(!schema && value == "27", "Expected one renderer profile schema = 27");
             schema = true;
             continue;
         }
@@ -183,7 +184,7 @@ pub(crate) fn continuous_window_updates(app: &mut bevy::prelude::App) {
 mod tests {
     use super::*;
     const PROFILE: &str = include_str!("../assets/handheld-render.cfg");
-    const VALID: &str = "schema = 26\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\nsparse_actor_uploads = false\nmatrix_rotation_cache = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nfixed_baked_props = false\nreduced_world_detail = false\nminimal_world_detail = false\nfixed_baked_terrain_lod1 = false\nhalf_emitter_density = false\nhalf_rate_sea_animation = false\nnative_frame_alias = true\nopaque_terrain_split = true\nopaque_prop_split = true\nskip_empty_hud_static = true\nearly_black_hud = true\n";
+    const VALID: &str = "schema = 27\nframebuffer_cache = false\nskip_empty_command_buffers = true\nsplit_world_alpha = false\nspatial_batches = false\nfresh_world_indices = false\nshared_mesh_slabs = false\ncpu_staging = true\nskip_transfer_resets = false\nreuse_framebuffer_state = true\nsplit_actor_alpha = false\ndetailed_gl_timings = true\ncpu_billboard_cull = true\nsingle_thread_gl = true\nsingle_thread_main = true\nactor_texture_arrays = false\nparallel_poses = false\nsparse_palette_uploads = false\nsparse_actor_uploads = false\nmatrix_rotation_cache = false\ncache_world_lods = false\ncontinuous_updates = false\nwhole_system_timings = false\ncpu_diagnostics = false\ncoarse_actor_fades = false\ncoarse_world_props = false\nfixed_baked_props = false\nreduced_world_detail = false\nminimal_world_detail = false\nfixed_baked_terrain_lod1 = false\nhalf_emitter_density = false\nhalf_rate_sea_animation = false\nnative_frame_alias = true\nopaque_terrain_split = true\nopaque_prop_split = true\nskip_empty_hud_static = true\nearly_black_hud = true\nreduce_child_sparks = false\n";
 
     #[test]
     fn planet_policy_rejects_invalid_masks_and_resolves_each_level() {
@@ -224,10 +225,10 @@ mod tests {
 
     #[test]
     fn malformed_profiles_fail_before_app_initialization() {
-        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 26"] {
+        for extra in ["unknown = true", "framebuffer_cache = true", "schema = 27"] {
             assert!(parse(&format!("{VALID}\n{extra}\n")).is_err());
         }
-        assert!(parse(&VALID.replace("schema = 26", "schema = 99")).is_err());
+        assert!(parse(&VALID.replace("schema = 27", "schema = 99")).is_err());
         assert!(parse(&VALID.replace("cpu_staging = true", "cpu_staging = perhaps")).is_err());
         assert!(parse(&VALID.replace("cpu_staging = true", "")).is_err());
     }

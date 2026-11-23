@@ -12,6 +12,15 @@ working hardware procedures and observed inventory are in the
 
 ## Current position and task queue
 
+**2026-11-16:** Restored Umbris barbed-wire fences and installed render-only
+child-spark reduction. Native TNT p99 81→66ms, worst101→71ms; recurring spikes
+improved, not eliminated. [Evidence](umbris-fences-tnt-2026-11-16.md).
+
+**2026-11-16:** Four loading optimizations built for ARM and installed in Ports,
+with precomputed portable lookup tables for all19planets on SD2. One native menu
+smoke passed; saves/settings preserved, temporary files cleaned, two game backups
+retained. [Installation record](loading-production-2026-11-16.md).
+
 **2026-11-14:** Captured transition panic and muOS Ports return-action failure
 fixed and installed as SD2 release124a0. Comprehensive render-owner audit also
 fixed deferred retirement races and a cutscene simulation-slot leak. Six focused

@@ -1,3 +1,62 @@
+## Umbris fence fix and reduced TNT spikes installed — 2026-11-16
+
+[Results, reproduction and receipts](../plan/umbris-fences-tnt-2026-11-16.md).
+Ports → ReRAC selects738b2d887991771b5434c8b2034d025943bd135deb5d420ae9ca8f517cd7d924;
+executable326338e53178f7e7a1b809416bdcfd486e14f9d6940e0c803bda206d700b5e7b.
+Umbris07 classes236(posts)/237(barbedwire) now survive foliage omission in both
+mesh paths and distant billboard generation. Exact local/native views confirm
+fences restored; adjacent walls remain visible without broader shrub restoration.
+Prior horizontal-surface audit missed vertical barriers; empty samples were not
+proof of absent collision.
+
+TNT stalls here are recurring particle drawing, not missing shader binaries.
+Native cached two-stack fixture peaks1547particles. Serialized stride4 particle
+profile has23.210ms completionwait (not normal GPUtiming). Render-only stable
+half-selection of additive type11 child sprites preserves roots/depth writers,
+other effects, FLAG_DRAWN, simulation/RNG/damage/audio. Shared schema27 profile
+now enables reduce_child_sparks; explicit RC_REDUCE_CHILD_SPARKS0 disables it.
+Matched native off/on:35.02/35.26FPS, p9981.32/66.07ms,max100.68/71.46ms,
+59.66/60.00actualticks/s. AverageFPSflat; spikes reduced, NOT eliminated. Remaining
+71ms frame and other explosion views remain optimization targets, no locked30FPS
+claim. No cache identity change or all-planet sweep was needed.
+
+Local protectiontest1/profiletests4/build/captures pass. ARMbuild342.96s:
+work/handheld/20261116T062531Z-build-8ac73453bbac. Host-only config-enabled
+variant shares identical executable; deployed once via6,914,475-byte delta.
+Evidence/helpers: work/umbris-tnt-20261116/; install-receipt.json and before/after
+snapshots show settings/brightness preserved, memcard untouched. Native owned
+runs and deploy stage cleaned. Retained current738b2 +backupse1e5/1bd16; oldbd74
+removed, required runtimes retained. Console idle menu, no pending test/build.
+Code/docs uncommitted alongside loading changes (no commit requested).
+
+## Loading optimizations installed in Ports — 2026-11-16
+
+User requested production build+install; completed. **Ports → ReRAC** selects
+release `e1e5fb8b42a0c8ec5b736fc0500b4214e4e66f77fdfeb07afbc56b6494103c32`,
+executable SHA `8bbefbc9cd66b1426fd7033d8ecf5deadcea05e9631465aa2bbe1af8a612ead0`.
+[Production receipt and scope](../plan/loading-production-2026-11-16.md).
+All four local loading improvements retained. Native interactive ARM startup
+now defaults the portable lookup cache to mounted SD2
+`/mnt/sdcard/rerac/cache/overlay-queries-v1`, independently of the existing GL
+cache. Explicit env overrides win; saves-disabled automation opts in explicitly.
+All19planet tables prepared locally and installed:342 files /152,348 logical
+bytes /11,304,960 allocated bytes (10.78125MiB). No dataset re-verification.
+
+ARM build414.87s,86,533,520B; delta transfer10,938,512B. One native menu smoke
+passed and its640×480 image was reviewed: clean application/controller/runtime
+return,34 GL hits/0stores,39 lookup-cache hits/no cache errors. Native CPU loader
+5.812s; no native before/after comparison or full-game guarantee is claimed.
+Existing saves/settings/brightness and installed launcher/runtime are preserved.
+Final console state is the main muOS menu. No further run pending.
+
+Retain selectede1e5 + backups1bd16/bd74; old37e7 retired. Both required runtime/
+helper releases remain. Test/staging directories cleaned; SD2free20,997,013,504B.
+Evidence `work/loading-production-20261116/`, build
+`work/handheld/20261116T023402Z-build-c5f164174315/`, deploy
+`work/handheld/20261116T024407Z-deploy-0a517338879d/`.
+Code/docs remain uncommitted (no commit requested). See report for install and
+cleanup receipts. Earlier local-only/no-install statements below are historical.
+
 ## Four local loading optimizations retained — 2026-11-15
 
 User authorized all four ideas locally. All completed; console untouched.

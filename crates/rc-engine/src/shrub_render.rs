@@ -86,13 +86,14 @@ pub const DRAW_DISTANCE_CAP: f32 = 500.0;
 pub const DRAW_DISTANCE_MIN: f32 = 16.0;
 
 /// The shrub category includes structural props. These audited classes supply
-/// walkable grates over gaps, with collision baked into the level. Keep them
+/// walkable grates and obstacle-course fences, with collision baked into the level. Keep them
 /// when omitting foliage; ordinary floor overlays still have visible terrain
 /// beneath them and remain optional. See docs/plan/structural-shrub-audit-2026-11-13.md.
-fn draw_shrub_class(level: u32, class: &LevelShrubClass, omit_decorative: bool) -> bool {
+pub(crate) fn draw_shrub_class(level: u32, class: &LevelShrubClass, omit_decorative: bool) -> bool {
     class.class.header.mode_bits & 1 == 0
         && (!omit_decorative || matches!((level, class.o_class),
             (3, 218)  // Kerwan: train-approach grates.
+            | (7, 236 | 237) // Umbris: barbed-wire fence posts and wire.
             | (10, 554))) // Orxon: circular platform grates.
 }
 
@@ -510,7 +511,7 @@ fn spawn_system(
     mut materials: ResMut<Assets<ShrubMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
-    // `RC_NO_SHRUBS=1`: omit decorative shrubs, preserving known walking surfaces.
+    // `RC_NO_SHRUBS=1`: omit decorative shrubs, preserving known structural surfaces.
     if !shrub_meshes_enabled(&level.0) { return; }
     let (s, sway) = spawn_shrubs(&mut commands, &level.0, &mut meshes, &mut images, &mut materials, &mut buffers);
     let t = &level.0.shrubs;

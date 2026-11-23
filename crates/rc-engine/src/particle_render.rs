@@ -189,6 +189,21 @@ mod angle_tests {
     }
 
     #[test]
+    fn child_spark_reduction_preserves_roots_depth_and_other_effects() {
+        let mut child = [0u8; 64];
+        child[0] = 11; child[3] = 0x48; child[0x3a] = 1;
+        let omit = |r: &rc_game::particles::Record, alpha, depth, minimum| super::omit_child_spark(1, r, alpha, depth, minimum);
+        assert!(omit(&child, 100, 10.0, 0.0));
+        assert!(!omit(&child, 100, 10.0, 60.0));
+        assert!(!omit(&child, 127, 10.0, 0.0));
+        for (field, value) in [(0, 13), (1, 1), (1, 2), (1, 3), (3, 0x44), (0x3a, 0)] {
+            let mut protected = child; protected[field] = value;
+            assert!(!omit(&protected, 100, 10.0, 0.0));
+        }
+        assert!(!super::omit_child_spark(0, &child, 100, 10.0, 0.0));
+    }
+
+    #[test]
     fn particle_sort_matches_stable_order_for_unique_pool_slots() {
         let mut items: Vec<_> = (0..1024).map(|i| {
             let index = (i * 317) % 1024;
@@ -233,17 +248,17 @@ mod angle_tests {
     fn distant_spark_reduction_keeps_critical_particles_and_stable_selection() {
         let mut rec = [0u8; rc_game::particles::RECORD_SIZE];
         rec[0] = 11; rec[3] = 0x48; rec[0x3a] = 1;
-        let omitted = (0..2048).filter(|&i| super::omit_distant_child_spark(i, &rec, 126, 60.0)).count();
+        let omitted = (0..2048).filter(|&i| super::omit_child_spark(i, &rec, 126, 60.0, 60.0)).count();
         assert!((1000..=1048).contains(&omitted));
-        let id = (0..2048).find(|&i| super::omit_distant_child_spark(i, &rec, 126, 60.0)).unwrap();
-        for _ in 0..10 { assert!(super::omit_distant_child_spark(id, &rec, 126, 60.0)); }
-        assert!(!super::omit_distant_child_spark(id, &rec, 127, 60.0));
-        assert!(!super::omit_distant_child_spark(id, &rec, 126, 59.99));
-        assert!(!super::omit_distant_child_spark(id, &rec, 126, f32::NAN));
+        let id = (0..2048).find(|&i| super::omit_child_spark(i, &rec, 126, 60.0, 60.0)).unwrap();
+        for _ in 0..10 { assert!(super::omit_child_spark(id, &rec, 126, 60.0, 60.0)); }
+        assert!(!super::omit_child_spark(id, &rec, 127, 60.0, 60.0));
+        assert!(!super::omit_child_spark(id, &rec, 126, 59.99, 60.0));
+        assert!(!super::omit_child_spark(id, &rec, 126, f32::NAN, 60.0));
         for (offset, value) in [(0, 15), (1, 1), (1, 2), (1, 3), (3, 0x44), (0x3a, 0)] {
             let mut protected = rec;
             protected[offset] = value;
-            assert!(!super::omit_distant_child_spark(id, &protected, 126, 60.0));
+            assert!(!super::omit_child_spark(id, &protected, 126, 60.0, 60.0));
         }
     }
 
@@ -335,12 +350,12 @@ fn depth_pass_rejected(kind: u32, color1: u32, color2: u32) -> bool {
     a.max(b) < 127
 }
 
-/// Optional visual reduction only: keep root sparks and all nearby, normal
-/// blend, depth-writing, non-sprite and non-type-11 particles. Pool-slot hashing
+/// Optional visual reduction only: keep root sparks, particles closer than the
+/// selected distance, normal blends, depth writers, non-sprites and other types. Pool-slot hashing
 /// keeps the decision stable for each particle's lifetime, without RNG changes.
-fn omit_distant_child_spark(index: usize, r: &rc_game::particles::Record, alpha: u32, depth: f32) -> bool {
+fn omit_child_spark(index: usize, r: &rc_game::particles::Record, alpha: u32, depth: f32, minimum_depth: f32) -> bool {
     r[0] == 11 && r[1] & 3 == 0 && r[3] == 0x48 && r[0x3a] > 0
-        && alpha < 127 && depth >= 60.0
+        && alpha < 127 && depth >= minimum_depth
         && (index as u32).wrapping_mul(0x9e37_79b9) >> 31 != 0
 }
 
@@ -363,6 +378,7 @@ struct ParticleMesh {
     occupancy_max: [u32; 2],
     depth_rejected_sum: [u64; 2],
     empty_depth_frames: [u32; 2],
+    reduced_sparks_sum: u64,
 }
 
 /// Pipeline key: only draw A writes Z.
@@ -551,7 +567,7 @@ fn setup(
         items: Vec::new(), sprites, buffers, meshes: mesh_buckets, mesh_bucket: [0; 2],
         #[cfg(feature = "vertex-data-textures")]
         last_snapshots: [None, None],
-        occupancy_frames: 0, occupancy_sum: [0; 2], occupancy_max: [0; 2], depth_rejected_sum: [0; 2], empty_depth_frames: [0; 2],
+        occupancy_frames: 0, occupancy_sum: [0; 2], occupancy_max: [0; 2], depth_rejected_sum: [0; 2], empty_depth_frames: [0; 2], reduced_sparks_sum: 0,
     });
 }
 
@@ -659,7 +675,7 @@ fn build_sprites(
         items, sprites: groups, buffers: handles, meshes: mesh_buckets, mesh_bucket,
         #[cfg(feature = "vertex-data-textures")]
         last_snapshots,
-        occupancy_frames, occupancy_sum, occupancy_max, depth_rejected_sum, empty_depth_frames,
+        occupancy_frames, occupancy_sum, occupancy_max, depth_rejected_sum, empty_depth_frames, reduced_sparks_sum,
     } = &mut *mesh;
     items.clear();
     let (mut culled, mut other) = (0usize, 0u64);
@@ -724,11 +740,20 @@ fn build_sprites(
     let track_depth = *TRACK_DEPTH;
     static REDUCE_DISTANT_SPARKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
         std::env::var("RC_REDUCE_DISTANT_SPARKS").as_deref() == Ok("1"));
+    // Experimental render-only reduction: the simulated pool and FLAG_DRAWN
+    // remain unchanged. Roots, other effects and all potential depth writers stay.
+    static REDUCE_CHILD_SPARKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_REDUCE_CHILD_SPARKS").as_deref() == Ok("1"));
+    let minimum_spark_depth = if *REDUCE_CHILD_SPARKS { Some(0.0) }
+        else if *REDUCE_DISTANT_SPARKS { Some(60.0) } else { None };
     let mut depth_rejected = [0u64; 2];
     let mut has_depth = [false; 2];
     for it in items.iter() {
         let r = &sim.sys.pool.recs[it.index];
-        if *REDUCE_DISTANT_SPARKS && omit_distant_child_spark(it.index, r, it.alpha, it.c.z) { continue; }
+        if minimum_spark_depth.is_some_and(|depth| omit_child_spark(it.index, r, it.alpha, it.c.z, depth)) {
+            *reduced_sparks_sum += 1;
+            continue;
+        }
         let kind = r[1] & 3;
         if kind > 1 {
             // Kind 2 (L3): a one-pixel Gouraud line, untextured, ALPHA 0x44, the raw colours. Kind 3 (L4): the
@@ -832,6 +857,10 @@ fn build_sprites(
                 depth_rejected_sum[0] as f64 / 60.0, depth_rejected_sum[1] as f64 / 60.0);
             println!("particle A-pass draw skipped: normal {} frames, additive {} frames over 60 frames", empty_depth_frames[0], empty_depth_frames[1]);
         }
+        if minimum_spark_depth.is_some() {
+            println!("particle child-spark reduction: omitted mean {:.1} sprites per frame over 60 frames", *reduced_sparks_sum as f64 / 60.0);
+        }
+        *reduced_sparks_sum = 0;
         *occupancy_frames = 0;
         *occupancy_sum = [0; 2];
         *occupancy_max = [0; 2];

@@ -190,7 +190,7 @@ pub(crate) fn spawn_billboards(
     buffers: &mut Assets<ShaderBuffer>,
     layer: Option<&bevy::camera::visibility::RenderLayers>,
 ) {
-    if std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1") { return; }
+    let omit = std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1");
     // `RC_NO_BILLBOARDS=1`: no billboard sprites (the meshes still fade out at F).
     if std::env::var("RC_NO_BILLBOARDS").is_ok_and(|v| v.trim() == "1") { return; }
     let t0 = Instant::now();
@@ -218,7 +218,8 @@ pub(crate) fn spawn_billboards(
     let mut no_texture = 0;
     for (ci, c) in shrubs.classes.iter().enumerate() {
         let (Some(bb), Some(f)) = (c.class.billboard, billboard_f(c)) else { continue };
-        if c.class.header.mode_bits & 1 != 0 { continue; }
+        // Structural shrubs keep both their mesh and distant billboard LOD.
+        if !crate::shrub_render::draw_shrub_class(level.particles.level, c, omit) { continue; }
         let members: Vec<usize> = (0..shrubs.instances.len()).filter(|&ii| shrubs.class_of[ii] == Some(ci)).collect();
         if members.is_empty() { continue; }
         let (Some(levels), Some(info)) = (shrubs.billboard_mips.get(&ci), c.billboard_texture()) else { no_texture += 1; continue };

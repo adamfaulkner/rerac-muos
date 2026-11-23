@@ -1,5 +1,9 @@
 # Local loading optimizations — 2026-11-15
 
+Subsequent [production installation](loading-production-2026-11-16.md) enables
+the cache automatically for interactive native play on mounted SD2. This page
+records the preceding local-only experiment scope.
+
 Scope: the four experiments accepted after the [loading investigation](loading-performance-2026-11-15.md).
 No handheld access, deployment, save changes or game-data verification. Measurements
 are local static x86 release, Mesa GLES3.2, 640×480, existing reduced profile,
