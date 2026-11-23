@@ -275,7 +275,7 @@ pub fn load(core: &rc_formats::level::LevelCore, index: &[u8], core_data: &[u8],
     let mut owners = Vec::new();
     // The emitters: the instances whose class runs the emitter update 0x2bd100 in the level's class table
     // (crate::gameplay::level_ports; class 27 on Novalis, no other level has the function).
-    let emitter = |oc: i32| crate::gameplay::level_ports().external(oc as i16) == Some(crate::gameplay::EMITTER_UPDATE);
+    let emitter = |oc: i32| crate::gameplay::level_ports_for(level).external(oc as i16) == Some(crate::gameplay::EMITTER_UPDATE);
     {
         let instances = rc_formats::gameplay::parse_moby_instances(gameplay)?;
         let pvars = rc_formats::gameplay::parse_pvars(gameplay)?;

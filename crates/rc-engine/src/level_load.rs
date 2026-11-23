@@ -137,31 +137,52 @@ pub fn load_level(root: &Path, index: u32) -> Result<LoadedLevel> {
     // The game data folder (crate::disc_source).
     let read = |name: &str| crate::disc_source::level_file(root, index, name);
     let mut t = LoadTimings::default();
+    // Opt-in wall-time attribution for the complete CPU loader, including stages
+    // omitted by the historical LoadTimings subtotal. No extra reads or work.
+    let profile = std::env::var("RC_LOAD_TIMINGS").as_deref() == Ok("1");
+    let load_start = Instant::now();
+    let mut phase_start = load_start;
+    let mut phase = |name: &str| {
+        let now = Instant::now();
+        if profile {
+            println!("load phase: level={index:02} phase={name} ms={:.3} total_ms={:.3}",
+                now.duration_since(phase_start).as_secs_f64() * 1000.0,
+                now.duration_since(load_start).as_secs_f64() * 1000.0);
+        }
+        phase_start = now;
+    };
+
 
     let t0 = Instant::now();
     let core_index = read("core_index.bin")?;
     let gs_ram = read("gs_ram.bin")?;
     t.read = t0.elapsed();
+    phase("read");
 
     let t0 = Instant::now();
     // Decompressed once per process, from the Tier 1 engine cache when it is there (rc_data).
     let core_data = rc_data::level_core_data(root, index).context("decompressing core_data")?;
     t.decompress = t0.elapsed();
+    phase("core_decompress");
 
     let t0 = Instant::now();
     let core = level::parse_level_core(&core_index, core_data.len()).context("parsing core index")?;
     t.parse_core = t0.elapsed();
+    phase("core_parse");
 
     let t0 = Instant::now();
     let mut tfrags = tfrag::parse_level_tfrags(&core, &core_data).context("parsing tfrags")?;
     // Game's LightTfrags pass overwrites the stored RGBA (docs/plan/tfrag_lighting.md); RC_NO_LIGHT=1 skips it.
     crate::tfrag_light::light_level_tfrags(root, index, &mut tfrags).context("lighting tfrags")?;
     t.parse_tfrags = t0.elapsed();
+    phase("tfrags_light");
 
     let t0 = Instant::now();
     let mut textures = texture::parse_textures(&core, &core_data, &gs_ram).context("decoding textures")?;
     t.parse_textures = t0.elapsed();
+    phase("base_textures");
     let tfrag_lod = crate::tfrag_lod::load(&core, &core_data, &gs_ram)?;
+    phase("terrain_mips");
 
     let gameplay = rc_data::level_gameplay(root, index).context("decompressing gameplay_ntsc")?.to_vec();
     let fog = crate::game_camera::LevelFog::parse(&gameplay).context("parsing level settings")?;
@@ -169,20 +190,31 @@ pub fn load_level(root: &Path, index: u32) -> Result<LoadedLevel> {
     let collision = rc_formats::collision::parse_collision(&core, &core_data)
         .map_err(|e| eprintln!("level {index:02}: collision not parsed ({e}); no game tick"))
         .ok().map(std::sync::Arc::new);
-    let mobys = crate::moby_render::load_mobys(root, &core, &core_data, &gameplay, collision.as_deref()).context("loading mobys")?;
+    phase("gameplay_collision");
+    let mobys = crate::moby_render::load_mobys_with_gs(root, &core, &core_data, &gameplay, &gs_ram, collision.as_deref()).context("loading mobys")?;
+    phase("mobys");
     let ties = crate::tie_render::load_ties(&core, &core_data, &gs_ram, &gameplay, &textures).context("loading ties")?;
+    phase("ties");
     let shrubs = crate::shrub_render::load_shrubs(&core, &core_data, &gs_ram, &gameplay, &textures).context("loading shrubs")?;
+    phase("shrubs");
     release_world_texture_bases(&mut textures);
 
     let sky = crate::sky_render::load(&core, &core_data, index).context("loading sky")?;
+    phase("sky");
     let occlusion = crate::occlusion::load(&core, &core_data, &gameplay, &tfrags, &ties.instances, &mobys.instances).context("loading occlusion")?;
+    phase("occlusion");
 
     let particles = crate::particle_render::load(&core, &core_index, &core_data, &gameplay, index).context("loading particles")?;
+    phase("particles");
     let hud = crate::hud_render::load(root, index, &core, &core_index, &core_data, &gameplay).map_err(|e| eprintln!("hud: {e:#}")).ok();
+    phase("hud");
     let water = crate::water_render::load(root, index, &gameplay).context("loading water")?;
+    phase("water");
     let sea = crate::sea_render::load(&core, &core_index, &core_data, &water);
+    phase("sea");
     let death_z = level_settings_f32(&gameplay, 0x28).context("reading the death height")?;
     let audio = crate::audio_out::load(root, index, &core_index, &core, &core_data, &gameplay, collision.clone());
+    phase("audio");
     let moby_class_order = core.moby_classes.iter().map(|e| e.o_class).collect();
     Ok(LoadedLevel {
         tfrags, textures, fog, background, mobys, ties, shrubs, sky, occlusion, tfrag_lod, particles, hud, water, sea, collision, death_z, audio,

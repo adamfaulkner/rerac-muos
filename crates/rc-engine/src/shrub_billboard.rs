@@ -146,7 +146,7 @@ pub struct ShrubBillboardPlugin;
 
 impl Plugin for ShrubBillboardPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(MaterialPlugin::<BillboardMaterial>::default()).add_systems(crate::level_switch::LevelStartup, spawn_system);
+        app.add_plugins(MaterialPlugin::<BillboardMaterial>::default()).add_systems(crate::level_switch::LevelStartup, spawn_system.run_if(crate::level_switch::build_boot_world));
         #[cfg(feature = "vertex-data-textures")]
         cpu_cull::install(app);
     }

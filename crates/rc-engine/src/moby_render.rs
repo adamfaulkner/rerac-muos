@@ -165,14 +165,9 @@ fn decode_env_maps(core: &LevelCore, gs_ram: &[u8]) -> [Option<Texture>; 3] {
     ]
 }
 
-/// Parses the classes, their sequences and the instances, and builds every instance's light block.
-/// `mesh`: the level collision, for the records' ground snap (`rc_game::moby_update::scheduler::root_instances`).
-pub fn load_mobys(root: &Path, core: &LevelCore, core_data: &[u8], gameplay_file: &[u8], mesh: Option<&rc_formats::collision::Collision>) -> Result<LevelMobys> {
-    let gs_ram = crate::disc_source::level_file(root, crate::level_load::level_index(), "gs_ram.bin").context("reading gs_ram for the moby env maps")?;
-    load_mobys_with_gs(root, core, core_data, gameplay_file, &gs_ram, mesh)
-}
-
-/// [`load_mobys`] with the GS image given (the level's gs_ram, or the title world's GS upload, crate::title_world).
+/// Parses classes, animation and instances using the supplied destination GS image.
+/// The title world supplies its own GS upload. `mesh` provides the ground snap
+/// for rooted instances; no global current-level file lookup is performed here.
 pub fn load_mobys_with_gs(root: &Path, core: &LevelCore, core_data: &[u8], gameplay_file: &[u8], gs_ram: &[u8], mesh: Option<&rc_formats::collision::Collision>) -> Result<LevelMobys> {
     let t0 = Instant::now();
     let classes = moby::parse_level_mobys(core, core_data).context("parsing moby classes")?;
@@ -960,6 +955,11 @@ fn build_parts(class: &LevelMobyClass, lod: &[MobySubmesh], identity: bool, glow
 fn build_render_parts(class: &LevelMobyClass, lod: &[MobySubmesh], identity: bool, glow_from: usize,
     level: &LoadedLevel, meshes: &mut Assets<Mesh>, images: &mut Assets<Image>) -> (Vec<Part>, u8)
 {
+    let atlas = build_class_atlas(class, level, images);
+    build_parts_with_atlas(class, lod, identity, glow_from, meshes, atlas.as_ref())
+}
+
+fn build_class_atlas(class: &LevelMobyClass, level: &LoadedLevel, images: &mut Assets<Image>) -> Option<crate::world_atlas::WorldAtlas> {
     #[cfg(feature = "vertex-data-textures")]
     let atlas = if std::env::var("RC_ACTOR_TEXTURE_ARRAYS").as_deref() == Ok("1") {
         let keys: BTreeSet<_> = class.class.high_lod.iter().chain(&class.class.low_lod)
@@ -973,7 +973,7 @@ fn build_render_parts(class: &LevelMobyClass, lod: &[MobySubmesh], identity: boo
     } else { None };
     #[cfg(not(feature = "vertex-data-textures"))]
     let atlas: Option<crate::world_atlas::WorldAtlas> = { let _ = (level, images); None };
-    build_parts_with_atlas(class, lod, identity, glow_from, meshes, atlas.as_ref())
+    atlas
 }
 
 /// Time first-use dynamic class creation only when investigating frame hitches.
@@ -1246,8 +1246,14 @@ fn spawn_mobys(
     let mut parts: HashMap<usize, ClassDraws> = HashMap::new();
     for &ci in &used {
         let c = &m.classes[ci];
-        let high = build_render_parts(c, &c.class.high_lod, false, glow_from(c, false), level, meshes, images);
-        let low = if lod_on && !c.class.low_lod.is_empty() { build_render_parts(c, &c.class.low_lod, c.class.header.low_lod_joint_count == 0, glow_from(c, true), level, meshes, images).0 } else { Vec::new() };
+        let shared = std::env::var("RC_SHARE_CLASS_ATLAS").as_deref() != Ok("0");
+        let atlas = if shared { build_class_atlas(c, level, images) } else { None };
+        let high = if shared { build_parts_with_atlas(c, &c.class.high_lod, false, glow_from(c, false), meshes, atlas.as_ref()) }
+            else { build_render_parts(c, &c.class.high_lod, false, glow_from(c, false), level, meshes, images) };
+        let low = if lod_on && !c.class.low_lod.is_empty() {
+            if shared { build_parts_with_atlas(c, &c.class.low_lod, c.class.header.low_lod_joint_count == 0, glow_from(c, true), meshes, atlas.as_ref()).0 }
+            else { build_render_parts(c, &c.class.low_lod, c.class.header.low_lod_joint_count == 0, glow_from(c, true), level, meshes, images).0 }
+        } else { Vec::new() };
         let metal = build_metal_parts(c, meshes);
         st.meshes += high.0.len() + low.len() + metal.0.len();
         parts.insert(ci, (high, low, metal));

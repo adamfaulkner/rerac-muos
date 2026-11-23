@@ -725,12 +725,17 @@ impl Play {
 /// 03's for the swing target), with the engine's external updates (emitter, ripple manager). Built once per level;
 /// without the overlays, every class by number.
 pub fn level_ports() -> &'static rc_game::moby_update::classes::LevelPorts {
+    level_ports_for(crate::level_load::level_index())
+}
+
+/// Resolve against the explicit destination, including during background loading.
+pub fn level_ports_for(index: u32) -> &'static rc_game::moby_update::classes::LevelPorts {
     use rc_formats::level_overlay::LevelOverlay;
     use rc_game::moby_update::classes::LevelPorts;
     // One table per level (crate::level_switch: the loaded level changes at run time).
     static PORTS: crate::level_load::PerLevel<LevelPorts> = [const { std::sync::OnceLock::new() }; 20];
-    crate::level_load::per_level(&PORTS).get_or_init(|| {
-        let (root, index) = (crate::level_load::extracted_root(), crate::level_load::level_index());
+    PORTS[(index as usize).min(19)].get_or_init(|| {
+        let root = crate::level_load::extracted_root();
         let overlay = |l: u32| -> Option<std::sync::Arc<LevelOverlay>> {
             let b = crate::disc_source::level_file(&root, l, "overlay.bin").ok()?;
             LevelOverlay::parse(&b).ok().map(std::sync::Arc::new)
@@ -1683,9 +1688,10 @@ fn setup(
     }
     // The level's camera records (rc_game::follow_camera::level: the slots, the class-17 regions) on its shapes.
     // RC_LEVEL_CAMERAS=0: without them (the follow camera alone, as before the level camera system).
-    let use_cams = std::env::var("RC_LEVEL_CAMERAS").map_or(true, |v| v != "0");
+    let use_cams = std::env::var("RC_LEVEL_CAMERAS").map_or(true, |v| v != "0")
+        && !crate::level_switch::light_title_boot(generation.0);
     match rc_formats::cameras::parse_level_cameras(&lv.gameplay) {
-        Ok(_) if !use_cams => println!("gameplay: RC_LEVEL_CAMERAS=0: the level's camera records not loaded"),
+        Ok(_) if !use_cams => println!("gameplay: camera records omitted (disabled or hidden title boot)"),
         Ok(mut c) => {
             // The loader's moby-link fixups on the camera blocks (class 18's moby) through this load's instance map.
             if let Err(e) = rc_formats::cameras::remap_moby_links(&mut c, &lv.gameplay, &|i| statics.instance_to_moby.get(i).copied().flatten()) {

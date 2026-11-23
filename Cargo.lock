@@ -4409,6 +4409,7 @@ name = "rc-formats"
 version = "0.3.9"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytemuck",
  "thiserror 2.0.21",
 ]

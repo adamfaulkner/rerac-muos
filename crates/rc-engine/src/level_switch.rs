@@ -62,6 +62,15 @@ pub struct KeepAcrossLevels;
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq, bevy::render::extract_resource::ExtractResource)]
 pub struct LevelGeneration(pub u64);
 
+pub(crate) fn light_title_boot(generation: u64) -> bool {
+    generation == 0 && crate::saves::front_end_requested()
+        && std::env::var("RC_TITLE_BOOT_LIGHT").as_deref() != Ok("0")
+}
+
+pub(crate) fn build_boot_world(generation: Res<LevelGeneration>) -> bool {
+    !light_title_boot(generation.0)
+}
+
 /// A level's data as the loader leaves it (crate::main at the boot, [`LevelChange`] at a change).
 pub struct LevelBundle {
     pub index: u32,

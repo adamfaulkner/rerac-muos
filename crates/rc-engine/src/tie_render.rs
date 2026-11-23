@@ -265,7 +265,7 @@ pub struct TieRenderPlugin;
 impl Plugin for TieRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<TieMaterial>::default())
-            .add_systems(crate::level_switch::LevelStartup, spawn_system)
+            .add_systems(crate::level_switch::LevelStartup, spawn_system.run_if(crate::level_switch::build_boot_world))
             .add_systems(crate::level_switch::LevelUnload, crate::level_switch::remove::<crate::tie_lod::TieLodState>)
             .add_systems(
                 PostUpdate,

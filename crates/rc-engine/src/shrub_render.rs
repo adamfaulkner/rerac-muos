@@ -273,7 +273,7 @@ impl Plugin for ShrubRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<ShrubMaterial>::default())
             .add_plugins(crate::shrub_billboard::ShrubBillboardPlugin)
-            .add_systems(crate::level_switch::LevelStartup, spawn_system)
+            .add_systems(crate::level_switch::LevelStartup, spawn_system.run_if(crate::level_switch::build_boot_world))
             .add_systems(crate::level_switch::LevelUnload, crate::level_switch::remove::<ShrubSway>)
             .add_systems(Update, cull_system)
             .add_systems(PostUpdate, update_sway);

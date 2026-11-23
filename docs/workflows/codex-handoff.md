@@ -1,3 +1,61 @@
+## Four local loading optimizations retained — 2026-11-15
+
+User authorized all four ideas locally. All completed; console untouched.
+[Implementation, results and reproduction](../plan/loading-optimizations-2026-11-15.md).
+In-memory overlay indexes/query memoization, shared high/low actor atlases and
+lighter generation0 frontend scenery now default on. Persistent compact query
+files are enabled by explicit `RC_RELOCATION_CACHE_DIR`; native launcher and SD2
+configuration remain unchanged. CPU-only generator:
+`cargo run --release -p rc-game --example prepare_overlay_cache -- DATA CACHE LEVEL...`.
+
+Local x86/GLES results: Novalis CPU loader11.423s→2.458s with index reuse;
+combined cold/warm cache2.213s→1.727s. Four planets' prepared tables total31,552
+logical bytes; all cached-versus-live checks pass and warm files are not rewritten.
+Novalis/Pokitaru shared-atlas frame pairs are pixel-identical; moby construction
+20–24% faster. Title menu appears1.139s earlier, pixel-identical; New Game and
+isolated-card Load both restore full Veldin generation1. Actual Novalis→Kerwan
+travel passes: destination CPU7.533s→2.514s, final scene replacement3.840s→0.613s,
+post-flight pause6.924s→3.097s. Authored flight/landing stays intact. Not handheld
+measurements; physical audio/ARM peak memory unmeasured. No further tests pending.
+
+Evidence `work/loading-optimizations-20261115/`; frozen combined SHAe49d78f6...
+was tested with explicit title-light1. Final source defaults that same path on,
+clarifies its log and removes the unused global-level GS-read wrapper.
+Focused format tests passed via `cargo xtask test-quick rc-formats --filter overlay`;
+missing-nextest fallback otherwise runs all workspace units. Static release
+build uses only `--features vertex-data-textures`, never dev. Use the NEW runner
+in this evidence root and `run_manifest.py` for exact frontend environments;
+do not reconstruct flags or use the old research runner. Invalid early controls
+and incomplete Load checkpoints are explicitly excluded in the report.
+
+Changes remain uncommitted; no commit was requested for this task. Production
+SD2 shader-cache build remains unchanged. For future cache deployment, choose a
+dedicated mounted-SD2 cache path and preserve saves/settings; no fallback to SD1.
+
+## Local loading-time investigation complete — 2026-11-15
+
+User requested research without console access. No console use/deploy occurred;
+production remains the persistent-cache build below. [Findings and next experiments](../plan/loading-performance-2026-11-15.md).
+Local static release timers: Novalis loader10.865s (particles/class discovery5.519s,
+water relocation4.833s); Pokitaru10.693s (5.138s/5.071s). Warm GL cache,0stores.
+Actual normal-clock Novalis→Kerwan: destination loader7.533s, water7.017s;
+post-flight pause before landing6.924s, with further class/camera analysis gaps.
+Authored flight/landing duration is separate and overlaps background loading.
+First optimization to investigate: share destination code indexes/reference xrefs
+and memoize lookup results while preserving exact ambiguity/fallback semantics.
+Make destination ownership explicit (global current-level lookup can select the
+outgoing level during background load). Then consider compact precomputed lookup
+tables; title-first boot and shared actor atlases are secondary opportunities.
+
+Only new opt-in `RC_LOAD_TIMINGS` instrumentation in level_load.rs and research
+notes are uncommitted; no optimized behavior shipped. Evidence/runner and frozen
+static timing candidate under `work/loading-research-20261115/` (SHA96b3b63a...).
+Build: `cargo build --release -p rc-engine --features vertex-data-textures` inside
+rerac-dev; do NOT add dev (dynamic Bevy) to this release lane. New-game startup
+uses default level1 before the title world. All final local captures reviewed,
+no relevant errors; stop at this completed attribution rather than expanding the
+matrix. Timings are local x86/Mesa, not measured handheld savings.
+
 ## Persistent shader cache installed — 2026-11-15
 
 Ports now selects cache-capable release

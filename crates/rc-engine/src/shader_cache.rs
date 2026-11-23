@@ -76,17 +76,24 @@ fn sweep(cache: Res<PipelineCache>, server: Res<AssetServer>, mut seen: Local<us
 }
 
 /// Called before Bevy starts worker threads. Native handheld play uses one
-/// managed SD2 cache; automated runs must explicitly opt into a cache path.
+/// managed SD2 caches; automated runs must explicitly opt into cache paths.
 pub fn configure() {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    if std::env::var_os("WGPU_GLES_PROGRAM_CACHE_DIR").is_none()
-        && std::env::var("RC_SAVE_DIR").is_ok_and(|v| !v.is_empty() && v != "0")
+    if std::env::var("RC_SAVE_DIR").is_ok_and(|v| !v.is_empty() && v != "0")
         && std::fs::read_to_string("/proc/mounts").is_ok_and(|text| text.lines().any(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
             fields.get(1) == Some(&"/mnt/sdcard") && fields.get(3).is_some_and(|v| v.split(',').any(|v| v == "rw"))
         }))
     {
-        unsafe { std::env::set_var("WGPU_GLES_PROGRAM_CACHE_DIR", "/mnt/sdcard/rerac/cache/gl-programs-v1"); }
+        for (key, path) in [
+            ("WGPU_GLES_PROGRAM_CACHE_DIR", "/mnt/sdcard/rerac/cache/gl-programs-v1"),
+            ("RC_RELOCATION_CACHE_DIR", "/mnt/sdcard/rerac/cache/overlay-queries-v1"),
+        ] {
+            if std::env::var_os(key).is_none() {
+                // Called once before worker threads. Explicit overrides win.
+                unsafe { std::env::set_var(key, path); }
+            }
+        }
     }
 }
 

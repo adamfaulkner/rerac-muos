@@ -324,7 +324,7 @@ fn main() -> anyhow::Result<AppExit> {
     .add_plugins(flight_render::FlightRenderPlugin)
     .add_plugins(title_world::TitleWorldPlugin)
     .add_systems(Startup, setup_camera)
-    .add_systems(level_switch::LevelStartup, setup)
+    .add_systems(level_switch::LevelStartup, setup.run_if(crate::level_switch::build_boot_world))
     .add_systems(Update, report_fps);
     if disable_gizmos {
         // LightPlugin independently registers its own gizmo group, whose

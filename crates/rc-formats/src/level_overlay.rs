@@ -27,6 +27,11 @@
 
 use crate::font::{parse_overlay_sections, read_overlay, OverlaySection};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+use crate::overlay_queries::Queries;
+
+type CodeIndex = HashMap<[u32; 4], Vec<u32>>;
+type AddressIndex = HashMap<u32, Vec<(u32, usize)>>;
 
 /// Index of `lvl.vtbl` in the overlay's section list (the same on all 19 levels).
 pub const VTBL_SECTION: usize = 3;
@@ -68,6 +73,12 @@ pub struct LevelOverlay {
     text_start: u32,
     text: Vec<u32>,
     starts: BTreeSet<u32>,
+    // Derived solely from immutable text/starts. Clones share analysis; dropping
+    // the loaded overlays releases the large indexes (no global planet cache).
+    code_index: Arc<OnceLock<Arc<CodeIndex>>>,
+    address_index: Arc<OnceLock<Arc<AddressIndex>>>,
+    fingerprint: Arc<OnceLock<[u8; 32]>>,
+    queries: Arc<Mutex<HashMap<[u8; 32], Arc<Mutex<Queries>>>>>,
 }
 
 const fn op(w: u32) -> u32 { w >> 26 }
@@ -193,7 +204,7 @@ impl LevelOverlay {
             .get(TEXT_SECTION)
             .map(|s| (s.dest, s.data.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()))
             .unwrap_or_default();
-        let mut ov = LevelOverlay { sections, text_start, text, starts: BTreeSet::new() };
+        let mut ov = LevelOverlay { sections, text_start, text, starts: BTreeSet::new(), code_index: Default::default(), address_index: Default::default(), fingerprint: Default::default(), queries: Default::default() };
         let end = ov.text_end();
         let mut starts: BTreeSet<u32> = ov
             .text
@@ -274,23 +285,53 @@ pub struct Relocation<'a> {
     target: &'a LevelOverlay,
     identity: bool,
     /// Target `.text` positions by the masked key of their first 4 words.
-    index: HashMap<[u32; 4], Vec<u32>>,
+    index: Arc<OnceLock<Arc<CodeIndex>>>,
+    queries: Option<Arc<Mutex<Queries>>>,
     /// Reference data address → the (function start, word offset) that form it (built on the first
     /// [`Relocation::data`]).
-    xrefs: std::cell::OnceCell<HashMap<u32, Vec<(u32, usize)>>>,
+    xrefs: Arc<OnceLock<Arc<AddressIndex>>>,
 }
 
 impl<'a> Relocation<'a> {
     /// Identity when the target is the reference itself (same bytes).
     pub fn new(reference: &'a LevelOverlay, target: &'a LevelOverlay) -> Relocation<'a> {
+        Self::with_reuse(reference, target, std::env::var("RC_RELOCATION_REUSE").as_deref() != Ok("0"))
+    }
+
+    fn with_reuse(reference: &'a LevelOverlay, target: &'a LevelOverlay, reuse: bool) -> Relocation<'a> {
         let identity = reference.text_start == target.text_start && reference.text == target.text && reference.sections == target.sections;
-        let mut r = Relocation { reference, target, identity, index: HashMap::new(), xrefs: std::cell::OnceCell::new() };
-        if identity { return r; }
-        let t = &target.text;
-        for p in 0..t.len().saturating_sub(3) {
-            r.index.entry(key(&t[p..p + 4])).or_default().push(target.text_start + 4 * p as u32);
-        }
-        r
+        let index = if reuse { target.code_index.clone() } else { Arc::default() };
+        let xrefs = if reuse { reference.address_index.clone() } else { Arc::default() };
+        let queries = if reuse && !identity {
+            let fingerprint = |o: &LevelOverlay| *o.fingerprint.get_or_init(|| {
+                let mut h = blake3::Hasher::new();
+                for section in &o.sections {
+                    h.update(&section.dest.to_le_bytes());
+                    h.update(&section.kind.to_le_bytes());
+                    h.update(&section.entry.to_le_bytes());
+                    h.update(&(section.data.len() as u64).to_le_bytes());
+                    h.update(&section.data);
+                }
+                *h.finalize().as_bytes()
+            });
+            let reference_id = fingerprint(reference);
+            let target_id = fingerprint(target);
+            Some(target.queries.lock().unwrap().entry(reference_id)
+                .or_insert_with(|| Arc::new(Mutex::new(Queries::load(&reference_id, &target_id)))).clone())
+        } else { None };
+        Relocation { reference, target, identity, index, xrefs, queries }
+    }
+
+    fn index(&self) -> &CodeIndex {
+        self.index.get_or_init(|| {
+            let mut index = HashMap::new();
+            let t = &self.target.text;
+            for p in 0..t.len().saturating_sub(3) {
+                index.entry(key(&t[p..p + 4])).or_insert_with(Vec::new)
+                    .push(self.target.text_start + 4 * p as u32);
+            }
+            Arc::new(index)
+        })
     }
 
     /// Whether the target is the reference overlay itself.
@@ -311,9 +352,24 @@ impl<'a> Relocation<'a> {
 
     /// Every copy of the reference function `ref_fn` in the target's `.text`.
     pub fn copies(&self, ref_fn: u32) -> Vec<u32> {
+        let cached = self.queries.as_ref().and_then(|q| q.lock().unwrap().copies.get(&ref_fn).cloned());
+        if let Some(value) = cached {
+            if std::env::var("RC_RELOCATION_CACHE_AUDIT").as_deref() == Ok("1") {
+                assert_eq!(value, self.copies_uncached(ref_fn), "cached copies {ref_fn:x}");
+            }
+            return value;
+        }
+        let value = self.copies_uncached(ref_fn);
+        if let Some(q) = &self.queries {
+            let mut q = q.lock().unwrap(); q.copies.insert(ref_fn, value.clone()); q.dirty = true;
+        }
+        value
+    }
+
+    fn copies_uncached(&self, ref_fn: u32) -> Vec<u32> {
         if self.identity { return self.reference.code(ref_fn, 1).map(|_| vec![ref_fn]).unwrap_or_default(); }
         let Some(m) = self.ref_masked(ref_fn).filter(|m| m.len() >= 4) else { return Vec::new() };
-        let Some(cands) = self.index.get(&[m[0], m[1], m[2], m[3]]) else { return Vec::new() };
+        let Some(cands) = self.index().get(&[m[0], m[1], m[2], m[3]]) else { return Vec::new() };
         cands.iter().copied().filter(|&c| self.target.code(c, m.len()).is_some_and(|w| mask(w) == m)).collect()
     }
 
@@ -329,6 +385,21 @@ impl<'a> Relocation<'a> {
     /// The target's address for the reference data address `ref_addr` (module doc). None when no reference
     /// function forms it with `lui`/`%lo`, or none of those functions has a copy in the target.
     pub fn data(&self, ref_addr: u32) -> Option<u32> {
+        let cached = self.queries.as_ref().and_then(|q| q.lock().unwrap().data.get(&ref_addr).copied());
+        if let Some(value) = cached {
+            if std::env::var("RC_RELOCATION_CACHE_AUDIT").as_deref() == Ok("1") {
+                assert_eq!(value, self.data_uncached(ref_addr), "cached data {ref_addr:x}");
+            }
+            return value;
+        }
+        let value = self.data_uncached(ref_addr);
+        if let Some(q) = &self.queries {
+            let mut q = q.lock().unwrap(); q.data.insert(ref_addr, value); q.dirty = true;
+        }
+        value
+    }
+
+    fn data_uncached(&self, ref_addr: u32) -> Option<u32> {
         if self.identity { return Some(ref_addr); }
         let xrefs = self.xrefs.get_or_init(|| {
             let mut x: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
@@ -336,7 +407,7 @@ impl<'a> Relocation<'a> {
                 let Some(code) = self.reference.extent(f).and_then(|n| self.reference.code(f, n)) else { continue };
                 for (off, a) in address_refs(code) { x.entry(a).or_default().push((f, off)); }
             }
-            x
+            Arc::new(x)
         });
         let sites = xrefs.get(&ref_addr)?;
         for &(f, off) in sites {
@@ -351,7 +422,7 @@ impl<'a> Relocation<'a> {
             let n = (off + 16).min(self.reference.extent(f)?);
             let m = mask(self.reference.code(f, n)?);
             if m.len() < 4 { continue; }
-            let Some(cands) = self.index.get(&[m[0], m[1], m[2], m[3]]) else { continue };
+            let Some(cands) = self.index().get(&[m[0], m[1], m[2], m[3]]) else { continue };
             let hits: Vec<u32> = cands.iter().copied().filter(|&c| self.target.code(c, n).is_some_and(|w| mask(w) == m)).collect();
             if let [g] = hits.as_slice() {
                 if let Some(&(_, a)) = address_refs(self.target.code(*g, n)?).iter().find(|(o, _)| *o == off) { return Some(a); }
@@ -364,6 +435,39 @@ impl<'a> Relocation<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overlay_at(start: u32, words: &[u32]) -> LevelOverlay {
+        let mut sections = vec![OverlaySection { dest: 0, kind: 1, entry: 0, data: Vec::new() }; TEXT_SECTION + 1];
+        sections[TEXT_SECTION] = OverlaySection { dest: start, kind: 1, entry: 0, data: words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        LevelOverlay::from_sections(sections)
+    }
+
+    #[test]
+    fn reused_indexes_preserve_identity_missing_and_ambiguous_matches() {
+        let code = [0x3c02_0017, 0x2451_42c0, 0x03e0_0008, 0];
+        let reference = overlay_at(0x100000, &code);
+        let target = overlay_at(0x200000, &code.repeat(2));
+        let old = Relocation::with_reuse(&reference, &target, false);
+        let first = Relocation::with_reuse(&reference, &target, true);
+        let second = Relocation::with_reuse(&reference, &target, true);
+        assert!(Arc::ptr_eq(&first.index, &second.index));
+        assert!(!Arc::ptr_eq(&old.index, &first.index));
+        for address in [0x100000, 0x100004, 0x100008, 0x300000] {
+            assert_eq!(old.copies(address), first.copies(address));
+            assert_eq!(old.func(address), first.func(address));
+        }
+        assert_eq!(first.copies(0x100000), [0x200000, 0x200010]);
+        assert_eq!(first.func(0x100000), None);
+        for address in [0x1742c0, 0x1742c4] {
+            assert_eq!(old.data(address), first.data(address));
+            assert_eq!(first.data(address), second.data(address));
+        }
+        assert!(Arc::ptr_eq(first.xrefs.get().unwrap(), second.xrefs.get().unwrap()));
+        let same = Relocation::with_reuse(&reference, &reference, true);
+        assert!(same.is_identity());
+        assert_eq!(same.func(0x100000), Some(0x100000));
+        assert_eq!(same.data(0x1742c0), Some(0x1742c0));
+    }
 
     #[test]
     fn masking_follows_lui_through_moves_and_keeps_constants() {
