@@ -1,0 +1,664 @@
+--- a/crates/rc-engine/src/particle_render.rs
++++ b/crates/rc-engine/src/particle_render.rs
+@@ -88,6 +88,11 @@
+ use rc_game::particles::{rec, type06, BSphereView, Owner, Particles, FLAG_DRAWN, PART_TYPES, POOL_RECORDS};
+ use rc_game::rng::{Rng, LEVEL_SEED};
+ 
++mod experiments;
++pub(crate) fn half_smoke() -> bool { *MODE == Mode::Half }
++pub(crate) mod instances;
++use experiments::{Mode, MODE};
++
+ const SHADER_PATH: &str = "shaders/particle.wgsl";
+ 
+ /// Per vertex of a [`quad_mesh`]: sprite index << 2 | corner (0..3: S+a, S+b, S−b, S−a).
+@@ -330,7 +335,9 @@
+ 
+ /// A particle draw entity of blend group `additive`.
+ #[derive(Component)]
+-struct ParticleDraw {
++pub(crate) struct ParticleDraw {
++    pub(crate) low_res: bool,
++    segment: u8,
+     additive: bool,
+     depth_pass: bool,
+ }
+@@ -366,6 +373,7 @@
+ /// The sprite buffers of the two blend groups [normal (0x44), additive (0x48)] and their GPU copies.
+ #[derive(Resource)]
+ struct ParticleMesh {
++    crop_words: Vec<[u32; 2]>,
+     items: Vec<ParticleItem>,
+     sprites: [SpriteBuffer; 2],
+     buffers: [Handle<ShaderBuffer>; 2],
+@@ -428,7 +436,7 @@
+     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }
+     fn fragment_shader() -> ShaderRef { SHADER_PATH.into() }
+     fn alpha_mode(&self) -> AlphaMode { AlphaMode::Blend }
+-    fn depth_bias(&self) -> f32 { DRAW_BIAS + self.slot as f32 }
++    fn depth_bias(&self) -> f32 { DRAW_BIAS + self.slot as f32 + match self.params.z as u32 { 2 => -0.25, 3 => 0.25, _ => 0.0 } }
+     fn enable_prepass() -> bool { false }
+     fn enable_shadows() -> bool { false }
+ 
+@@ -439,10 +447,20 @@
+         key: MaterialPipelineKey<Self>,
+     ) -> Result<(), SpecializedMeshPipelineError> {
+         crate::render_compat::specialize(descriptor);
++        match *MODE {
++            Mode::Octagon => descriptor.vertex.shader_defs.push("RC_TNT_OCT".into()),
++            Mode::Half => descriptor.vertex.shader_defs.push("RC_TNT_HALF".into()),
++            Mode::Crop => descriptor.vertex.shader_defs.push("RC_TNT_CROP".into()),
++            _ => {}
++        }
+         descriptor.primitive.cull_mode = None;
+         if let Some(ds) = descriptor.depth_stencil.as_mut() { ds.depth_write_enabled = Some(key.bind_group_data.z_write); }
+         crate::display_blend::specialize(descriptor);
+         descriptor.vertex.buffers = vec![layout.0.get_layout(&[ATTRIBUTE_SPRITE_CORNER.at_shader_location(0)])?];
++        if *MODE == Mode::Instance {
++            descriptor.vertex.shader_defs.push("RC_TNT_INSTANCE".into());
++            descriptor.vertex.buffers = vec![instances::layout()];
++        }
+         Ok(())
+     }
+ }
+@@ -451,6 +469,7 @@
+ 
+ impl Plugin for ParticlePlugin {
+     fn build(&self, app: &mut App) {
++        instances::install(app);
+         if !app.is_plugin_added::<crate::determinism::DeterminismPlugin>() { app.add_plugins(crate::determinism::DeterminismPlugin); }
+         // The game ticks at 60 Hz; the determinism plugin sets this clock only in frame-exact mode.
+         if !crate::determinism::deterministic() { app.insert_resource(Time::<Fixed>::from_hz(crate::determinism::TICK_HZ)); }
+@@ -536,7 +555,7 @@
+     let textures = images.add(img);
+     // Reuse a small set of immutable meshes; each blend group grows its draw
+     // capacity independently as needed, retaining the pool-sized fallback.
+-    let mesh_buckets = PARTICLE_MESH_CAPACITIES.map(|count| meshes.add(quad_mesh(count)));
++    let mesh_buckets = PARTICLE_MESH_CAPACITIES.map(|count| meshes.add(if *MODE == Mode::Octagon { experiments::octagon_mesh(count) } else { quad_mesh(count) }));
+     let mesh = mesh_buckets[0].clone();
+     let mut sprites = [SpriteBuffer::new(POOL_RECORDS as u32), SpriteBuffer::new(POOL_RECORDS as u32)];
+     let mut sprite_assets = [sprites[0].asset(), sprites[1].asset()];
+@@ -544,10 +563,12 @@
+     for asset in &mut sprite_assets { asset.enable_sparse_texture_updates(); }
+     let buffers = sprite_assets.map(|asset| shader_buffers.add(asset));
+     // (group, draw, slot): normal A, normal B, additive B, additive A (see the module doc).
+-    for (additive, draw, slot) in [(false, DRAW_A, 0u8), (false, DRAW_B, 1), (true, DRAW_B, 2), (true, DRAW_A, 3)] {
++    let mut passes = vec![(false,DRAW_A,0,0),(false,DRAW_B,1,if half_smoke() {1} else {0}),(true,DRAW_B,2,0),(true,DRAW_A,3,0)];
++    if half_smoke() { passes.extend([(false,DRAW_B,1,2),(false,DRAW_B,1,3)]); }
++    for (additive,draw,slot,segment) in passes {
+         let mat = materials.add(ParticleMaterial {
+             textures: textures.clone(),
+-            params: Vec4::new(draw as f32, 128.0, 0.0, 0.0),
++            params: Vec4::new(draw as f32, 128.0, segment as f32, 0.0),
+             sprites: buffers[additive as usize].clone(),
+             draw,
+             slot,
+@@ -558,12 +579,13 @@
+             Transform::IDENTITY,
+             NoFrustumCulling,
+             Visibility::Hidden,
+-            ParticleDraw { additive, depth_pass: draw == DRAW_A },
++            ParticleDraw { additive, segment, low_res:false, depth_pass: draw == DRAW_A },
+             crate::display_blend::DisplayEffect,
+             Name::new(format!("particles {} draw {}", if additive { "0x48" } else { "0x44" }, if draw == DRAW_A { "A (Z)" } else { "B" })),
+         ));
+     }
+     commands.insert_resource(ParticleMesh {
++        crop_words: tex.textures.iter().map(experiments::crop_words).collect(),
+         items: Vec::new(), sprites, buffers, meshes: mesh_buckets, mesh_bucket: [0; 2],
+         #[cfg(feature = "vertex-data-textures")]
+         last_snapshots: [None, None],
+@@ -653,7 +675,7 @@
+     mesh: Option<ResMut<ParticleMesh>>,
+     cams: MainCamera,
+     mut buffers: ResMut<Assets<ShaderBuffer>>,
+-    mut draws: Query<(&mut Visibility, &mut Mesh3d, &ParticleDraw, &MeshMaterial3d<ParticleMaterial>)>,
++    mut draws: Query<(&mut Visibility, &mut Mesh3d, &mut ParticleDraw, &MeshMaterial3d<ParticleMaterial>)>,
+     materials: Res<Assets<ParticleMaterial>>,
+     fog: Option<Res<crate::game_camera::GameFog>>,
+     frame: Res<crate::display::GameFrame>,
+@@ -672,7 +694,7 @@
+     let n_layers = sim.sys.defs.as_ref().map_or(0, |d| d.header[1].max(0) as u32);
+ 
+     let ParticleMesh {
+-        items, sprites: groups, buffers: handles, meshes: mesh_buckets, mesh_bucket,
++        crop_words, items, sprites: groups, buffers: handles, meshes: mesh_buckets, mesh_bucket,
+         #[cfg(feature = "vertex-data-textures")]
+         last_snapshots,
+         occupancy_frames, occupancy_sum, occupancy_max, depth_rejected_sum, empty_depth_frames, reduced_sparks_sum,
+@@ -748,6 +770,10 @@
+         else if *REDUCE_DISTANT_SPARKS { Some(60.0) } else { None };
+     let mut depth_rejected = [0u64; 2];
+     let mut has_depth = [false; 2];
++    let dense = items.len() >= 96;
++    let mut merges = experiments::Merge::default();
++    let mut soft = 0usize;
++    let (mut best, mut run) = (0u32..0,0u32..0);
+     for it in items.iter() {
+         let r = &sim.sys.pool.recs[it.index];
+         if minimum_spark_depth.is_some_and(|depth| omit_child_spark(it.index, r, it.alpha, it.c.z, depth)) {
+@@ -794,7 +820,29 @@
+         if track_depth && rejected { depth_rejected[additive as usize] += 1; }
+         let tag = layer | (additive as u32) << 16 | (flat as u32) << 17;
+         // GS strip v0 v1 v2 v3 = S+a, S+b, S−b, S−a (quad_mesh).
+-        groups[additive as usize].push(centre, a, b, rgba, tag);
++        let tnt = matches!(r[0], 11 | 13) && !flat;
++        if tnt && dense && !additive && rejected {
++            soft += 1;
++            if half_smoke() {
++                let i=groups[0].len();
++                if run.end != i { run=i..i; }
++                run.end=i+1;
++                if run.len()>best.len() { best=run.clone(); }
++            }
++            if *MODE == Mode::Smoke { continue; }
++        }
++        if *MODE == Mode::Merge && dense && r[0] == 11 && !flat && additive && r[0x3a] > 0 && rejected
++            && merges.try_merge(&mut groups[1], it.c, Vec2::new(320.0 / tx, 240.0 / ty),
++                size * size_px / (it.c.z + 0.5), layer as u8, rgba) { continue; }
++        if matches!(*MODE, Mode::Crop | Mode::Octagon) {
++            let [rect, cuts] = if tnt { crop_words[layer as usize] } else { [0x2020_0000, 0] };
++            groups[additive as usize].push_raw([centre[0],centre[1],centre[2],a[0]], [a[1],b[0],b[1],0.0], [rgba,tag,rect,cuts]);
++        } else {
++            groups[additive as usize].push(centre, a, b, rgba, tag);
++        }
++    }
++    if sim.stats && dense {
++        println!("tnt lab tick {} soft {} merged {} normal {} add {}", sim.tick, soft, merges.count, groups[0].len(), groups[1].len());
+     }
+     for g in 0..2 {
+         // A new frame can grow immediately. Only shrink after a complete
+@@ -809,8 +857,18 @@
+             .unwrap_or(PARTICLE_MESH_CAPACITIES.len() - 1);
+         mesh_bucket[g] = if *occupancy_frames == 59 { needed } else { mesh_bucket[g].max(needed) };
+     }
++    let split = half_smoke() && best.len() >= 16;
++    if split {
++        let count=groups[0].count;
++        let bytes=&mut groups[0].bytes;
++        for i in 0..count {
++            let part=if i < best.start {1} else if i>=best.end {2} else {0};
++            bytes[SPRITE_HEADER+i as usize*SPRITE_RECORD+38] |= part << 4;
++        }
++        if sim.stats { println!("tnt half tick {} run {} of {}", sim.tick,best.len(), groups[0].len()); }
++    }
+     let mut skipped_depth = [false; 2];
+-    for (mut v, mut draw_mesh, d, material) in &mut draws {
++    for (mut v, mut draw_mesh, mut d, material) in &mut draws {
+         let group = d.additive as usize;
+         // Match the shader's guard and sprite source. A changed or missing
+         // material must not inherit this group's rejection decision.
+@@ -818,7 +876,10 @@
+             .is_some_and(|m| m.sprites.id() == handles[group].id()
+                 && m.params.x < 0.5 && m.params.y >= 128.0);
+         if track_depth && guarded_depth && groups[group].len() != 0 && !has_depth[group] { skipped_depth[group] = true; }
+-        let vis = if particle_pass_visible(groups[group].len(), guarded_depth, has_depth[group]) {
++        let low_res=split && d.segment==1;
++        if d.low_res!=low_res {d.low_res=low_res;}
++        let active=match d.segment { 2=> split && best.start>0,3=> split && best.end<groups[0].count,_=>true };
++        let vis = if active && particle_pass_visible(groups[group].len(), guarded_depth, has_depth[group]) {
+             Visibility::Inherited
+         } else {
+             Visibility::Hidden
+@@ -828,7 +889,7 @@
+         if draw_mesh.0.id() != selected.id() { draw_mesh.0 = selected.clone(); }
+     }
+     for (g, sprites) in groups.iter_mut().enumerate() {
+-        if sprites.len() == 0 { continue; }
++        if sprites.len() == 0 || *MODE == Mode::Instance { continue; }
+         // Building a frame only rewrites its header and occupied prefix; the
+         // unused tail is left intact, including across empty frames.
+         #[cfg(feature = "vertex-data-textures")]
+--- a/crates/rc-engine/src/display_blend.rs
++++ b/crates/rc-engine/src/display_blend.rs
+@@ -106,10 +106,12 @@
+ #[derive(Resource)]
+ struct DisplayBlendShader(#[allow(dead_code)] Handle<Shader>);
+ 
++mod smoke;
+ pub struct DisplayBlendPlugin;
+ 
+ impl Plugin for DisplayBlendPlugin {
+     fn build(&self, app: &mut App) {
++        smoke::install(app);
+         if fast_effects() { info!("effects: experimental linear-light blending enabled"); }
+         let import = app.world().resource::<AssetServer>().load(IMPORT_PATH);
+         app.insert_resource(DisplayBlendShader(import));
+@@ -254,6 +256,7 @@
+     mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
+     set: Res<EffectEntities>,
+     stash: Res<EffectStash>,
++    particle_instances: Option<Res<crate::particle_render::instances::Overrides>>,
+ ) {
+     let view_entity = view.entity();
+     let ev = view.into_inner();
+@@ -263,7 +266,10 @@
+     if keys.is_empty() { return; }
+     let mut out = SortedRenderPhase::<Transparent3d>::default();
+     for k in keys {
+-        if let Some(item) = phase.items.shift_remove(&k) { out.items.insert(k, item); }
++        if let Some(mut item) = phase.items.shift_remove(&k) {
++            if let Some(r) = particle_instances.as_ref().filter(|r|r.1.contains(&k.1)) { item.draw_function=r.0; }
++            out.items.insert(k,item);
++        }
+     }
+     stash.0.lock().unwrap_or_else(|e| e.into_inner()).insert(view_entity, out);
+ }
+@@ -271,17 +277,18 @@
+ /// Draws the view's stashed effect items on the frame's display bytes (module doc, step 2).
+ fn effect_pass(
+     world: &World,
+-    view: ViewQuery<(&ExtractedCamera, &ViewTarget, &ViewDepthTexture, Option<&EffectTargets>)>,
++    view: ViewQuery<(&ExtractedCamera, &ViewTarget, &ViewDepthTexture, Option<&EffectTargets>, Option<&smoke::Targets>)>,
+     pipes: Option<Res<EffectPipelines>>,
+     cache: Res<PipelineCache>,
+     mut ctx: RenderContext,
+ ) {
+     let view_entity = view.entity();
+-    let (camera, target, depth, targets) = view.into_inner();
++    let (camera, target, depth, targets, smoke) = view.into_inner();
+     let stash = world.resource::<EffectStash>();
+     let guard = stash.0.lock().unwrap_or_else(|e| e.into_inner());
+     let Some(phase) = guard.get(&view_entity).filter(|p| !p.items.is_empty()) else { return };
+     if fast_effects() {
++        if smoke.is_some_and(|t| smoke::render(world,view_entity,phase,&mut ctx,camera,target,depth,t,&cache)) { return; }
+         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+             label: Some("effects: linear-light blend"),
+             color_attachments: &[Some(target.get_color_attachment())],
+--- a/crates/rc-engine/assets/shaders/particle.wgsl
++++ b/crates/rc-engine/assets/shaders/particle.wgsl
+@@ -74,8 +74,17 @@
+ }
+ 
+ 
++fn bytes4(x:u32) -> vec4<u32> { return (vec4<u32>(x) >> vec4<u32>(0u,8u,16u,24u)) & vec4<u32>(255u); }
++
+ struct ParticleVertex {
++#ifdef RC_TNT_INSTANCE
++    @builtin(vertex_index) corner: u32,
++    @location(0) p:vec4<f32>,
++    @location(1) q:vec4<f32>,
++    @location(2) c:vec4<u32>,
++#else
+     @location(0) sprite_corner: u32,
++#endif
+ }
+ 
+ struct ParticleVertexOutput {
+@@ -94,14 +103,31 @@
+ @vertex
+ fn vertex(v: ParticleVertex) -> ParticleVertexOutput {
+     var out: ParticleVertexOutput;
++#ifdef RC_TNT_INSTANCE
++    let k = v.corner;
++    let s = Sprite(v.p,v.q,v.c);
++#else
++#ifdef RC_TNT_OCT
++    let i = v.sprite_corner >> 3u;
++    let oct = v.sprite_corner & 7u;
++    let k = array<u32,8>(1u,1u,3u,3u,2u,2u,0u,0u)[oct];
++#else
+     let i = v.sprite_corner >> 2u;
+     let k = v.sprite_corner & 3u;
++#endif
+     if (i >= read_sprite_count()) {
+         // Unused quad: all four corners on one point outside the clip volume (no fragments).
+         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+         return out;
+     }
+     let s = read_sprite(i);
++#endif
++#ifdef RC_TNT_HALF
++    if (params.misc.z > 0.5 && ((s.c.y >> 20u) & 3u) != u32(params.misc.z)-1u) {
++        out.position = vec4<f32>(2.0,2.0,2.0,1.0);
++        return out;
++    }
++#endif
+     let kind = (s.c.y >> 18u) & 3u;
+     // Particle texture alpha is at most 128 in GS units. For A's >=128
+     // depth-writing test, even its maximum texel cannot make a quad whose
+@@ -146,6 +172,21 @@
+         if (k == 1u) { corner = b; }
+         if (k == 2u) { corner = -b; }
+         if (k == 3u) { corner = -a; }
++#ifdef RC_TNT_CROP
++        let box = bytes4(s.c.z);
++        st = mix(vec2<f32>(box.xy),vec2<f32>(box.zw),st) / 32.0;
++        corner = a + (b-a)*st.x - (b+a)*st.y;
++#endif
++#ifdef RC_TNT_OCT
++        let box = vec4<f32>(bytes4(s.c.z));
++        let cut = vec4<f32>(bytes4(s.c.w));
++        st = array<vec2<f32>,8>(
++            vec2(box.z-cut.y,box.y),vec2(box.z,box.y+cut.y),
++            vec2(box.z,box.w-cut.z),vec2(box.z-cut.z,box.w),
++            vec2(box.x+cut.w,box.w),vec2(box.x,box.w-cut.w),
++            vec2(box.x,box.y+cut.x),vec2(box.x+cut.x,box.y))[oct] / 32.0;
++        corner = a + (b-a)*st.x - (b+a)*st.y;
++#endif
+         if (((s.c.y >> 17u) & 1u) != 0u) {
+             // Kind 1, flat quad: the corner is a world offset in the game's XY plane (game (x, y) = Bevy (x, -z)).
+             out.position = position_world_to_clip(s.p.xyz + vec3<f32>(corner.x, 0.0, -corner.y));
+--- a/crates/rc-engine/src/performance.rs
++++ b/crates/rc-engine/src/performance.rs
+@@ -47,6 +47,7 @@
+     simulation: CounterContinuity,
+     previous: Option<Instant>,
+     intervals: Vec<f64>,
++    event_ticks: Option<Vec<u64>>,
+     done: bool,
+ }
+ 
+@@ -86,7 +87,7 @@
+         assert!((10..=1800).contains(&seconds), "RC_PERF_SECONDS must be 10..1800");
+         let report = std::env::var_os("RC_PERF_REPORT").expect("RC_PERF_REPORT is required").into();
+         let screenshot = std::env::var_os("RC_SCREENSHOT").expect("RC_SCREENSHOT is required").into();
+-        app.insert_resource(Window { seconds, report, screenshot, ready: None, start: None, simulation: CounterContinuity::default(), previous: None, intervals: Vec::new(), done: false })
++        app.insert_resource(Window { seconds, report, screenshot, ready: None, start: None, simulation: CounterContinuity::default(), previous: None, intervals: Vec::new(), event_ticks: std::env::var_os("RC_TNT_LAB").map(|_| Vec::new()), done: false })
+             .add_systems(Last, measure)
+             .add_systems(Update, report_window_policy);
+         let diagnostics = diagnostics_enabled();
+@@ -360,7 +361,9 @@
+         println!("performance window: {} seconds begin after pipeline readiness and 5-second warmup; normal game time", window.seconds);
+         return;
+     }
+-    window.simulation.observe(play.as_ref().map(|play| play.game.counter));
++    let counter=play.as_ref().map(|play| play.game.counter);
++    window.simulation.observe(counter);
++    if let Some(trace)=window.event_ticks.as_mut() {trace.push(counter.unwrap_or(0));}
+     let last = window.previous.replace(now).unwrap();
+     window.intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
+     let (start, first_tick) = window.start.unwrap();
+@@ -383,6 +386,12 @@
+         elapsed, frames, frames as f64 / elapsed, elapsed * 1000.0 / frames as f64,
+         percentile(&sorted, 50), percentile(&sorted, 95), percentile(&sorted, 99), sorted[frames - 1],
+         game_ticks, game_ticks as f64 / elapsed, window.intervals);
++    let mut report=report;
++    if let Some(ticks)=&window.event_ticks {
++        use std::fmt::Write;
++        report.pop();
++        write!(report,",\"frame_game_ticks\":{ticks:?}}}").unwrap();
++    }
+     let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&window.report)
+         .and_then(|mut file| file.write_all(report.as_bytes()));
+     if let Err(error) = written {
+--- /dev/null
++++ b/crates/rc-engine/src/display_blend/smoke.rs
+@@ -0,0 +1,101 @@
++use super::*;
++use bevy::render::render_resource::{binding_types::sampler, FilterMode, RenderPassDepthStencilAttachment, Sampler, SamplerBindingType, SamplerDescriptor};
++use crate::particle_render::ParticleDraw;
++
++#[derive(Resource,Default)]
++pub(super) struct Active(HashSet<MainEntity>);
++#[derive(Component)]
++pub(super) struct Targets { color:CachedTexture, depth:CachedTexture, reduce:CachedRenderPipelineId, composite:CachedRenderPipelineId }
++#[derive(Resource)]
++struct Pipes { depth:BindGroupLayoutDescriptor, color:BindGroupLayoutDescriptor, sampler:Sampler,
++    shader:Handle<Shader>, vertex:VertexState, ids:HashMap<TextureFormat,(CachedRenderPipelineId,CachedRenderPipelineId)> }
++
++pub(super) fn install(app:&mut App) {
++    if !crate::particle_render::half_smoke() || !fast_effects() {return;}
++    app.add_systems(PostUpdate, |mut cams:Query<&mut Camera3d,Added<Camera3d>>| {
++        for mut camera in &mut cams {camera.depth_texture_usages.0 |= TextureUsages::TEXTURE_BINDING.bits();}
++    });
++    if let Some(render)=app.get_sub_app_mut(RenderApp) {
++        render.init_resource::<Active>().add_systems(RenderStartup,init)
++            .add_systems(ExtractSchedule,extract)
++            .add_systems(Render,prepare.in_set(RenderSystems::PrepareResources));
++    }
++}
++fn extract(mut active:ResMut<Active>, q:Extract<Query<(Entity,&ParticleDraw)>>) {
++    active.0.clear();
++    active.0.extend(q.iter().filter(|(_,p)|p.low_res).map(|(e,_)|MainEntity::from(e)));
++}
++fn init(mut commands:Commands,assets:Res<AssetServer>,fullscreen:Res<FullscreenShader>, device:Res<RenderDevice>) {
++    commands.insert_resource(Pipes {
++        depth:BindGroupLayoutDescriptor::new("smoke world depth",&BindGroupLayoutEntries::single(ShaderStages::FRAGMENT,texture_2d(TextureSampleType::Float{filterable:false}))),
++        color:BindGroupLayoutDescriptor::new("smoke color",&BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT,
++            (texture_2d(TextureSampleType::Float{filterable:true}), sampler(SamplerBindingType::Filtering)))),
++        sampler:device.create_sampler(&SamplerDescriptor { mag_filter:FilterMode::Linear,min_filter:FilterMode::Linear,..default()}),
++        shader:assets.load("shaders/particle_smoke.wgsl"),vertex:fullscreen.to_vertex_state(),ids:default(),
++    });
++}
++fn prepare(mut commands:Commands,device:Res<RenderDevice>,cache:Res<PipelineCache>,mut textures:ResMut<TextureCache>,
++    pipes:Option<ResMut<Pipes>>,active:Res<Active>,views:Query<(Entity,&ExtractedCamera,&ViewTarget,Option<&Targets>)>) {
++    let Some(mut p)=pipes else {return;};
++    for (e,cam,target,_existing) in &views {
++        let Some(size)=cam.physical_target_size else {continue;};
++        if target.sampled_main_texture().is_some_and(|t|t.sample_count()!=1) || cam.viewport.is_some() {continue;}
++        let format=target.main_texture_format();
++        if !p.ids.contains_key(&format) {
++            let reduce=cache.queue_render_pipeline(RenderPipelineDescriptor{
++                label:Some("smoke depth 2x2".into()),layout:vec![p.depth.clone()],vertex:p.vertex.clone(),
++                fragment:Some(FragmentState{shader:p.shader.clone(),shader_defs:vec!["SMOKE_DEPTH".into()],entry_point:Some("depth".into()),targets:vec![]}),
++                depth_stencil:Some(DepthStencilState{format:CORE_3D_DEPTH_FORMAT,depth_write_enabled:Some(true),depth_compare:Some(CompareFunction::Always),stencil:default(),bias:default()}),..default()
++            });
++            let composite=cache.queue_render_pipeline(RenderPipelineDescriptor{
++                label:Some("upsample particle smoke".into()),layout:vec![p.color.clone()],vertex:p.vertex.clone(),
++                fragment:Some(FragmentState{shader:p.shader.clone(),shader_defs:vec![],entry_point:Some("composite".into()),
++                    targets:vec![Some(ColorTargetState{format,blend:Some(PREMULTIPLIED),write_mask:ColorWrites::ALL})]}),
++                depth_stencil:Some(DepthStencilState{format:CORE_3D_DEPTH_FORMAT,depth_write_enabled:Some(false),depth_compare:Some(CompareFunction::Always),stencil:default(),bias:default()}),..default()
++            });
++            p.ids.insert(format,(reduce,composite));
++        }
++        if active.0.is_empty() {continue;}
++        let (w,h)=(size.x.div_ceil(2).max(1),size.y.div_ceil(2).max(1));
++        let mut tex=|format,usage| textures.get(&device,TextureDescriptor{label:Some("particle smoke"),size:Extent3d{width:w,height:h,depth_or_array_layers:1},
++            mip_level_count:1,sample_count:1,dimension:TextureDimension::D2,format,usage,view_formats:&[]});
++        let (reduce,composite)=p.ids[&format];
++        commands.entity(e).insert(Targets{color:tex(format,TextureUsages::RENDER_ATTACHMENT|TextureUsages::TEXTURE_BINDING),
++            depth:tex(CORE_3D_DEPTH_FORMAT,TextureUsages::RENDER_ATTACHMENT),reduce,composite});
++    }
++}
++
++pub(super) fn render(world:&World, view:Entity, phase:&SortedRenderPhase<Transparent3d>, ctx:&mut RenderContext,
++    cam:&ExtractedCamera,target:&ViewTarget,depth:&ViewDepthTexture,t:&Targets,cache:&PipelineCache)->bool {
++    if cam.viewport.is_some() || !depth.texture.usage().contains(TextureUsages::TEXTURE_BINDING) || depth.texture.sample_count()!=1 {return false;}
++    let active=world.resource::<Active>();
++    let Some(i)=phase.items.keys().position(|k|active.0.contains(&k.1)) else {return false;};
++    let (Some(reduce),Some(composite))=(cache.get_render_pipeline(t.reduce),cache.get_render_pipeline(t.composite)) else {return false;};
++    let p=world.resource::<Pipes>();
++    let dev=ctx.render_device().clone();
++    let from_depth=dev.create_bind_group("smoke scene depth",&cache.get_bind_group_layout(&p.depth),&BindGroupEntries::single(depth.view()));
++    let from_color=dev.create_bind_group("smoke color",&cache.get_bind_group_layout(&p.color),&BindGroupEntries::sequential((&t.color.default_view,&p.sampler)));
++    {
++        let mut pass=ctx.begin_tracked_render_pass(RenderPassDescriptor{label:Some("before smoke"),color_attachments:&[Some(target.get_color_attachment())],
++            depth_stencil_attachment:Some(depth.get_attachment(StoreOp::Store)),..default()});
++        if let Err(e)=phase.render_range(&mut pass,world,view,0..i) {error!("before smoke {e:?}");}
++    }
++    {
++        let mut pass=ctx.begin_tracked_render_pass(RenderPassDescriptor{label:Some("reduce world depth"),color_attachments:&[],
++            depth_stencil_attachment:Some(RenderPassDepthStencilAttachment{view:&t.depth.default_view,depth_ops:Some(Operations{load:LoadOp::Clear(0.),store:StoreOp::Store}),stencil_ops:None}),..default()});
++        pass.set_render_pipeline(reduce);pass.set_bind_group(0,&from_depth,&[]);pass.draw(0..3,0..1);
++    }
++    {
++        let mut pass=ctx.begin_tracked_render_pass(RenderPassDescriptor{label:Some("half resolution smoke"),color_attachments:&[Some(RenderPassColorAttachment{
++            view:&t.color.default_view,depth_slice:None,resolve_target:None,ops:Operations{load:LoadOp::Clear(Default::default()),store:StoreOp::Store}})],
++            depth_stencil_attachment:Some(RenderPassDepthStencilAttachment{view:&t.depth.default_view,depth_ops:Some(Operations{load:LoadOp::Load,store:StoreOp::Discard}),stencil_ops:None}),..default()});
++        if let Err(e)=phase.render_range(&mut pass,world,view,i..i+1) {error!("half smoke {e:?}");}
++    }
++    {
++        let mut pass=ctx.begin_tracked_render_pass(RenderPassDescriptor{label:Some("composite smoke"),color_attachments:&[Some(target.get_color_attachment())],
++            depth_stencil_attachment:Some(depth.get_attachment(StoreOp::Store)),..default()});
++        pass.set_render_pipeline(composite);pass.set_bind_group(0,&from_color,&[]);pass.draw(0..3,0..1);
++        if let Err(e)=phase.render_range(&mut pass,world,view,i+1..) {error!("after smoke {e:?}");}
++    }
++    true
++}
+--- /dev/null
++++ b/crates/rc-engine/src/particle_render/experiments.rs
+@@ -0,0 +1,70 @@
++//! Opt-in TNT rendering experiments. Simulation runs before this module.
++use super::*;
++use std::collections::HashMap;
++use std::sync::LazyLock;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(super) enum Mode { Control, Crop, Octagon, Instance, Smoke, Half, Merge }
++pub(super) static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var("RC_TNT_LAB").as_deref() {
++    Ok("crop") => Mode::Crop, Ok("octagon") => Mode::Octagon, Ok("instance") => Mode::Instance,
++    Ok("smoke") => Mode::Smoke, Ok("half") => Mode::Half, Ok("merge") => Mode::Merge, _ => Mode::Control,
++});
++
++// Coordinates are texel edges. Dilating each contributing texel by one texel
++// retains the full linear filtering footprint. Calculate once at level load.
++pub(super) fn crop_words(t: &rc_formats::texture::Texture) -> [u32; 2] {
++    if t.width != 32 || t.height != 32 { return [0x2020_0000, 0]; }
++    let points: Vec<_> = t.rgba.chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0)
++        .flat_map(|(i, _)| {
++            let (x, y) = ((i % 32) as i32, (i / 32) as i32);
++            [(x-1,y-1),(x+2,y-1),(x+2,y+2),(x-1,y+2)]
++                .map(|(a,b)| (a.clamp(0,32),b.clamp(0,32)))
++        }).collect();
++    if points.is_empty() { return [0; 2]; }
++    let xmin=points.iter().map(|p|p.0).min().unwrap();
++    let ymin=points.iter().map(|p|p.1).min().unwrap();
++    let xmax=points.iter().map(|p|p.0).max().unwrap();
++    let ymax=points.iter().map(|p|p.1).max().unwrap();
++    let mut cuts=[32;4];
++    for (x,y) in points {
++        for (c,d) in cuts.iter_mut().zip([x-xmin+y-ymin,xmax-x+y-ymin,xmax-x+ymax-y,x-xmin+ymax-y]) {
++            *c=(*c).min(d).min((xmax-xmin).min(ymax-ymin)/2);
++        }
++    }
++    [u32::from_le_bytes([xmin as u8,ymin as u8,xmax as u8,ymax as u8]),u32::from_le_bytes(cuts.map(|v|v as u8))]
++}
++
++pub(super) fn octagon_mesh(count: u32) -> Mesh {
++    let corners: Vec<_>=(0..count*8).collect();
++    let indices=(0..count).flat_map(|i| (1..7).flat_map(move |k| [8*i,8*i+k,8*i+k+1])).collect();
++    Mesh::new(PrimitiveTopology::TriangleList,RenderAssetUsages::RENDER_WORLD)
++        .with_inserted_attribute(ATTRIBUTE_SPRITE_CORNER,VertexAttributeValues::Uint32(corners))
++        .with_inserted_indices(Indices::U32(indices))
++}
++
++// Only nearly coincident small, comparable additive children can share one
++// representative. Keep its position/shape and accumulate opacity, staying
++// below the depth threshold. Always preserve the pool's drawn bit.
++#[derive(Default)]
++pub(super) struct Merge { cells: HashMap<(i32,i32,i32,u8,i32,u32), usize>, pub count: u32 }
++impl Merge {
++    pub fn try_merge(&mut self, buffer: &mut SpriteBuffer, pos: Vec3, scale: Vec2, q: f32, layer: u8, rgba: u32) -> bool {
++        if !q.is_finite() || !(1.0..=32.0).contains(&q) || pos.z <= 0.0 { return false; }
++        let band=(q.log2()*3.0).floor() as i32;
++        let cell=(2.0f32.powf(band as f32/3.0)*0.65).clamp(2.0,8.0);
++        let pixel=pos.truncate()*scale/pos.z;
++        let key=((pixel.x/cell).floor() as i32,(pixel.y/cell).floor() as i32,(pos.z*2.0).floor() as i32,layer,
++            band, rgba & 0x00e0_e0e0);
++        if let Some(&index)=self.cells.get(&key) {
++            let offset=SPRITE_HEADER+index*SPRITE_RECORD+32;
++            let new_alpha=buffer.bytes[offset+3] as u32+(rgba>>24);
++            if new_alpha<127 {
++                buffer.bytes[offset+3]=new_alpha as u8;
++                self.count+=1;
++                return true;
++            }
++        }
++        self.cells.insert(key, buffer.count as usize);
++        false
++    }
++}
+--- /dev/null
++++ b/crates/rc-engine/src/particle_render/instances.rs
+@@ -0,0 +1,78 @@
++use super::*;
++use bevy::core_pipeline::core_3d::Transparent3d;
++use bevy::ecs::system::{lifetimeless::SRes, SystemParamItem};
++use bevy::mesh::VertexBufferLayout;
++use bevy::pbr::{SetMeshViewBindGroup, SetMeshViewBindingArrayBindGroup, SetMeshBindGroup, SetMaterialBindGroup, MATERIAL_BIND_GROUP_INDEX};
++use bevy::render::{Extract, ExtractSchedule, RenderApp};
++use bevy::render::render_phase::{AddRenderCommand, DrawFunctionId, DrawFunctions, PhaseItem, RenderCommand, RenderCommandResult, SetItemPipeline, TrackedRenderPass};
++use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, IndexFormat, VertexAttribute, VertexStepMode};
++use bevy::render::renderer::{RenderDevice, RenderQueue};
++use bevy::render::sync_world::MainEntity;
++use std::collections::HashMap;
++
++#[derive(Resource)]
++struct Streams {
++    index: Buffer,
++    buffers: [Buffer;2],
++    counts: [u32;2],
++    entities: HashMap<MainEntity,usize>,
++}
++type DrawInstances = (SetItemPipeline, SetMeshViewBindGroup<0>, SetMeshViewBindingArrayBindGroup<1>,
++    SetMeshBindGroup<2>, SetMaterialBindGroup<MATERIAL_BIND_GROUP_INDEX>, DrawStream);
++struct DrawStream;
++impl<P: PhaseItem> RenderCommand<P> for DrawStream {
++    type Param = SRes<Streams>;
++    type ViewQuery = ();
++    type ItemQuery = ();
++    fn render<'w>(item:&P, _:(), _:Option<()>, streams:SystemParamItem<'w,'_,Self::Param>,
++        pass:&mut TrackedRenderPass<'w>) -> RenderCommandResult {
++        let streams = streams.into_inner();
++        let Some(&i) = streams.entities.get(&item.main_entity()) else { return RenderCommandResult::Skip };
++        pass.set_vertex_buffer(0, streams.buffers[i].slice(..));
++        pass.set_index_buffer(streams.index.slice(..),IndexFormat::Uint16);
++        pass.draw_indexed(0..6,0,0..streams.counts[i]);
++        RenderCommandResult::Success
++    }
++}
++
++#[derive(Resource)]
++pub(crate) struct Overrides(pub DrawFunctionId, pub std::collections::HashSet<MainEntity>);
++pub(super) fn install(app: &mut App) {
++    if *MODE != Mode::Instance { return; }
++    if let Some(render) = app.get_sub_app_mut(RenderApp) {
++        render.add_render_command::<Transparent3d, DrawInstances>().add_systems(ExtractSchedule, extract);
++    }
++}
++fn extract(mut commands:Commands, device:Res<RenderDevice>, queue:Res<RenderQueue>, draws:Res<DrawFunctions<Transparent3d>>,
++    current:Option<ResMut<Streams>>, mesh:Extract<Option<Res<ParticleMesh>>>, entities:Extract<Query<(Entity,&ParticleDraw)>>) {
++    let init = || Streams {
++        index: device.create_buffer_with_data(&BufferInitDescriptor { label:Some("particle corners"),
++            contents:&[0,0,1,0,2,0,1,0,3,0,2,0],usage:BufferUsages::INDEX }),
++        buffers: std::array::from_fn(|_|device.create_buffer(&BufferDescriptor { label:Some("particle instances"),
++            size:POOL_RECORDS as u64*SPRITE_RECORD as u64,usage:BufferUsages::VERTEX|BufferUsages::COPY_DST,mapped_at_creation:false })),
++        counts:[0;2],entities:HashMap::new(),
++    };
++    let mut fresh=current.is_none().then(init);
++    let mut current = current;
++    let streams=current.as_deref_mut().or(fresh.as_mut()).unwrap();
++    streams.entities.clear();
++    streams.counts=[0;2];
++    if let Some(mesh)=mesh.as_ref() {
++        streams.entities.extend(entities.iter().map(|(e,d)|(e.into(),d.additive as usize)));
++        for (i,g) in mesh.sprites.iter().enumerate() {
++            if g.count==0 {continue;}
++            queue.write_buffer(&streams.buffers[i],0,&g.bytes[SPRITE_HEADER..SPRITE_HEADER+SPRITE_RECORD*g.count as usize]);
++            streams.counts[i]=g.count;
++        }
++    }
++    commands.insert_resource(Overrides(draws.read().id::<DrawInstances>(), streams.entities.keys().copied().collect()));
++    if let Some(s)=fresh { commands.insert_resource(s); }
++}
++pub(super) fn layout() -> VertexBufferLayout {
++    VertexBufferLayout { array_stride:48,step_mode:VertexStepMode::Instance,
++        attributes:vec![
++            VertexAttribute{format:VertexFormat::Float32x4,offset:0,shader_location:0},
++            VertexAttribute{format:VertexFormat::Float32x4,offset:16,shader_location:1},
++            VertexAttribute{format:VertexFormat::Uint32x4,offset:32,shader_location:2},
++        ] }
++}
+--- /dev/null
++++ b/crates/rc-engine/assets/shaders/particle_smoke.wgsl
+@@ -0,0 +1,19 @@
++#import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
++
++#ifdef SMOKE_DEPTH
++@group(0) @binding(0) var src: texture_2d<f32>;
++@fragment
++fn depth(in: FullscreenVertexOutput) -> @builtin(frag_depth) f32 {
++    let p=vec2<i32>(in.position.xy)*2;
++    let limit=vec2<i32>(textureDimensions(src))-vec2<i32>(1);
++    return max(max(textureLoad(src,p,0),textureLoad(src,min(p+vec2<i32>(1,0),limit),0)),
++               max(textureLoad(src,min(p+vec2<i32>(0,1),limit),0),textureLoad(src,min(p+vec2<i32>(1,1),limit),0))).r;
++}
++#else
++@group(0) @binding(0) var src: texture_2d<f32>;
++@group(0) @binding(1) var linear_clamp: sampler;
++@fragment
++fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
++    return textureSample(src,linear_clamp,in.uv);
++}
++#endif

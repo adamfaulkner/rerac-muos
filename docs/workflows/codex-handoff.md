@@ -1,3 +1,7 @@
+## Handheld TNT experiments complete — 2026-11-20
+
+On the RG40XX H, half-resolution smoke reduced the Umbris six-crate p95 from 131–133 ms to 101–103 ms in two matched pairs. On the single Novalis crate the same mode raised p95 from 53 to 64 ms. Keep it experimental pending a screen-coverage threshold. The Ports selection remains 738b2. The test build 60817cc5 remains on SD2 alongside 738b2 and backup e1e5. All 16 run directories and deployment staging were cleaned, and muOS returned to its launcher. The [report, measured frame times, fixed-frame comparisons and cleanup receipts](../plan/tnt-rendering-experiments-2026-11-20.md) include the tested source patch and frozen executable location.
+
 ## Umbris fence fix and reduced TNT spikes installed — 2026-11-16
 
 [Results, reproduction and receipts](../plan/umbris-fences-tnt-2026-11-16.md).
