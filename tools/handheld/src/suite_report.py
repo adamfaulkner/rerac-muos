@@ -49,7 +49,7 @@ def present_windows(log):
     return {scene: values[1:] for scene, values in windows.items()}
 
 
-def audit(run, output, script, log, *, workload=None):
+def audit(run, output, script, log, *, workload=None, capture_size=None):
     mode, instrumentation, duration, levels = parse_script(script)
     data = json.loads((output / 'performance.json').read_text())
     if ((data.get('schema'), data.get('kind'), data.get('levels')) != (1, 'rerac-handheld-suite', levels)
@@ -83,6 +83,7 @@ def audit(run, output, script, log, *, workload=None):
             visual = scene['visual']
             if (visual['tile'] != index or visual['frames'] != (8 if mode == 'glitches' else 1)
                     or visual['width'] <= 0 or visual['height'] <= 0
+                    or (capture_size and (visual['width'], visual['height']) != capture_size)
                     or len(visual['adjacent_rgb_delta']) != visual['frames'] - 1):
                 raise ValueError('Missing or invalid suite readback')
             triplet = visual.get('triplet_tiles')

@@ -325,8 +325,12 @@ def main(argv=None, *, result_runs=None):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupted)
+    command = sys.argv[1:] if argv is None else argv
+    if command[:1] == ['suite-native']:
+        from native_suite import main as run_native_suite
+        return run_native_suite(command[1:])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("lane", choices='inventory fetch-runtime target fixtures baseline harness index image runtime cpu-probe cpu native-compare compare device-gles device-platform device-status device-inventory device-recover device-session device-app device-memory device-audio-route device-data device-data-stage device-game build abi vertex-data-native prop-lod-native vertex-data-gpu vertex-data-render storage-render render-compare deploy deploy-stage delta-verify build-probe probe-abi device-vertex-data surface-native build-surface surface-abi bridge-scope bridge-abi bridge-start vm-prepare bridge-vm build-seatd egl-native egl-fault build-egl egl-abi build-bridge-runtime device-egl device-surface verify-runtime native-software-prepare'.split())
+    parser.add_argument("lane", choices='inventory fetch-runtime target fixtures baseline harness index image runtime cpu-probe cpu native-compare compare device-gles device-platform device-status device-inventory device-recover device-session device-app device-memory device-audio-route device-data device-data-stage device-game build abi vertex-data-native prop-lod-native vertex-data-gpu vertex-data-render storage-render render-compare deploy deploy-stage delta-verify build-probe probe-abi device-vertex-data surface-native build-surface surface-abi bridge-scope bridge-abi bridge-start vm-prepare bridge-vm build-seatd egl-native egl-fault build-egl egl-abi build-bridge-runtime device-egl device-surface verify-runtime native-software-prepare suite-native'.split())
     parser.add_argument('--harness-filter', action='append', help='harness only: run tests whose names contain any supplied filter; repeatable')
     parser.add_argument('--runtime-candidate', type=Path, help='bridge-vm/device-egl/device-surface/device-game: frozen shared runtime from build-bridge-runtime; cannot combine with --seatd-candidate')
     parser.add_argument('--data-reference', type=Path, help='device-game: successful complete device-data publication run')

@@ -10,6 +10,7 @@ import unittest
 
 from PIL import Image
 
+from native_suite import renderer_audit
 from presentation import receive_artifacts
 from suite_report import PGO_AUDIO_XRUN, audit, compare, make_script, parse_script
 
@@ -47,15 +48,30 @@ class SuiteReportTests(unittest.TestCase):
             (run / 'performance.json').write_text(json.dumps(data))
             Image.new('RGB', (128 * 4, 96)).save(run / 'suite-visuals.ppm')
             Image.new('RGB', (128 * 3, 96)).save(run / 'suite-flashes.ppm')
-            result = audit(run, run, 'lab:glitches:light:2:1+7', log)
+            result = audit(run, run, 'lab:glitches:light:2:1+7', log, capture_size=(640, 480))
             self.assertEqual(result['visual_review'], [[1, 1]])
             self.assertEqual(result['scenes'][0]['egl_presents_per_second'], [25.0])
             self.assertEqual(result['engine_pid'], 97)
             self.assertTrue((run / 'suite-flashes.png').is_file())
+            with self.assertRaisesRegex(ValueError, 'invalid suite readback'):
+                audit(run, run, 'lab:glitches:light:2:1+7', log, capture_size=(320, 240))
             data['scenes'].pop()
             (run / 'performance.json').write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, 'every planned scene'):
                 audit(run, run, 'lab:glitches:light:2:1+7', log)
+
+    def test_native_gles_requires_hardware_and_rejects_errors_after_startup(self):
+        probe = ("2026-11-23T20:14:13.304110Z \x1b[31mERROR\x1b[0m wgpu_hal::gles::egl: "
+                 "EGL 'eglCreateContext' code 0x3009: dri2_create_context\n")
+        device = ('INFO GL adapter: AMD Radeon RX 5700 XT; vendor 4098; device type Other\n'
+                  'INFO GL renderer: OpenGL ES 3.2 Mesa 25.3.6; 0 storage buffers per shader stage\n')
+        result = renderer_audit(probe + device)
+        self.assertEqual(result['errors'], [])
+        self.assertEqual(len(result['startup_probes']), 1)
+        self.assertEqual(len(renderer_audit(probe + device + probe)['error_lines']), 1)
+        self.assertTrue(renderer_audit(device + 'ERROR shader validation error')['errors'])
+        self.assertTrue(renderer_audit(device.replace('AMD Radeon RX 5700 XT', 'llvmpipe'))['errors'])
+        self.assertTrue(renderer_audit(device.replace('OpenGL ES 3.2', 'OpenGL 4.6'))['errors'])
 
     def test_comparison_rejects_mismatched_anchors_and_flags_slowdowns(self):
         row = {'level': 1, 'scene': 0, 'anchor': [1, 2, 3], 'p95_ms': 30, 'game_hz': 60,
