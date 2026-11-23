@@ -17,6 +17,7 @@ pub fn enabled() -> bool { std::env::var_os("RC_PERF_SECONDS").is_some() }
 // Detailed per-system clocks/marker schedules are optional instrumentation;
 // ordinary play does not install them. Full-system profiling implies them.
 pub(crate) fn diagnostics_enabled() -> bool {
+    if let Some(full) = crate::handheld_suite::full_diagnostics() { return enabled() && full; }
     enabled() && (std::env::var("RC_CPU_DIAGNOSTICS").as_deref() != Ok("0")
         || std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1"))
 }
@@ -82,6 +83,13 @@ impl Plugin for PerformancePlugin {
     fn build(&self, app: &mut App) {
         if !enabled() { return; }
         assert!(!crate::determinism::deterministic(), "Performance measurement requires normal wall-clock game time");
+        if crate::handheld_suite::requested() {
+            if diagnostics_enabled() {
+                install_main_timings(app);
+                install_stage_timings(app);
+            }
+            return;
+        }
         let seconds = std::env::var("RC_PERF_SECONDS").unwrap().parse::<u32>().expect("RC_PERF_SECONDS must be an integer");
         assert!((10..=1800).contains(&seconds), "RC_PERF_SECONDS must be 10..1800");
         let report = std::env::var_os("RC_PERF_REPORT").expect("RC_PERF_REPORT is required").into();

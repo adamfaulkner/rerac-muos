@@ -1,0 +1,86 @@
+"""Regression checks for complete routes, bounded evidence and matched comparisons."""
+
+import base64
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from PIL import Image
+
+from presentation import receive_artifacts
+from suite_report import PGO_AUDIO_XRUN, audit, compare, make_script, parse_script
+
+
+class SuiteReportTests(unittest.TestCase):
+    def test_script_validates_workload(self):
+        value = make_script('render', 'light', 6, [1, 7, 11])
+        self.assertEqual(parse_script(value), ('render', 'light', 6, [1, 7, 11]))
+        for invalid in ('lab:traverse:light:6:1+7', 'lab:train:full:6:1',
+                        'lab:glitches:production:6:1', 'lab:render:light:1:1',
+                        'lab:render:light:6:1+1', 'lab:render:light:6:19'):
+            with self.subTest(script=invalid), self.assertRaises(ValueError):
+                parse_script(invalid)
+
+    def test_report_checks_every_level_and_preserves_flash_triplets(self):
+        def scene(level, index, tile):
+            return {
+                'level': level, 'scene': index, 'scenes_on_level': 2, 'seconds': 2,
+                'game_ticks': 114, 'game_hz': 57, 'updates': 60,
+                'updates_per_second': 30, 'anchor': [level, index, 10],
+                'p95_ms': 41, 'frame_intervals_ms': [2000 / 60] * 60,
+                'visual': {'tile': tile, 'frames': 8, 'width': 640, 'height': 480,
+                           'adjacent_rgb_delta': [0.01] * 7, 'review': tile == 1,
+                           'triplet_tiles': [0, 1, 2] if tile == 1 else None},
+            }
+
+        data = {'schema': 1, 'kind': 'rerac-handheld-suite', 'pid': 97, 'levels': [1, 7],
+                'scenes': [scene(level, index, group * 2 + index)
+                           for group, level in enumerate([1, 7]) for index in range(2)]}
+        log = ('handheld suite measurement begin planet=1 scene=0\n'
+               'GLES completed presents: 8/s;\nGLES completed presents: 25/s;\n'
+               'handheld suite measurement end planet=1 scene=0\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / 'performance.json').write_text(json.dumps(data))
+            Image.new('RGB', (128 * 4, 96)).save(run / 'suite-visuals.ppm')
+            Image.new('RGB', (128 * 3, 96)).save(run / 'suite-flashes.ppm')
+            result = audit(run, run, 'lab:glitches:light:2:1+7', log)
+            self.assertEqual(result['visual_review'], [[1, 1]])
+            self.assertEqual(result['scenes'][0]['egl_presents_per_second'], [25.0])
+            self.assertEqual(result['engine_pid'], 97)
+            self.assertTrue((run / 'suite-flashes.png').is_file())
+            data['scenes'].pop()
+            (run / 'performance.json').write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, 'every planned scene'):
+                audit(run, run, 'lab:glitches:light:2:1+7', log)
+
+    def test_comparison_rejects_mismatched_anchors_and_flags_slowdowns(self):
+        row = {'level': 1, 'scene': 0, 'anchor': [1, 2, 3], 'p95_ms': 30, 'game_hz': 60,
+               'egl_presents_per_second': [32]}
+        baseline = {'schema': 1, 'mode': 'render', 'instrumentation': 'light', 'seconds': 6,
+                    'levels': [1], 'workload': {'audio': True}, 'scenes': [row]}
+        changed = {**baseline, 'scenes': [{**row, 'p95_ms': 35}]}
+        self.assertTrue(compare(baseline, changed)['scenes'][0]['review_slowdown'])
+        with self.assertRaisesRegex(ValueError, 'anchors differ'):
+            compare(baseline, {**changed, 'scenes': [{**row, 'anchor': [2, 2, 3]}]})
+
+    def test_training_xrun_matches_only_the_known_rodio_diagnostic(self):
+        prefix = '2026-11-05T19:57:13.708945Z ERROR rodio::stream: audio stream error: '
+        self.assertIsNotNone(PGO_AUDIO_XRUN.fullmatch(prefix + 'Buffer underrun/overrun occurred.'))
+        self.assertIsNone(PGO_AUDIO_XRUN.fullmatch(prefix + 'Device is no longer available.'))
+
+    def test_large_diagnostic_log_transport_checks_original_bytes(self):
+        data = b'diagnostic\n' * 500_000
+        encoded = base64.b64encode(gzip.compress(data)).decode()
+        result = {'returned': {'client.log': encoded}, 'encodings': {'client.log': 'gzip'},
+                  'artifacts': {'client.log': {'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'device'
+            receive_artifacts(output, result)
+            self.assertEqual((output / 'client.log').read_bytes(), data)
+            result['artifacts']['client.log']['size'] -= 1
+            with self.assertRaisesRegex(ValueError, 'evidence bytes differ'):
+                receive_artifacts(Path(tmp) / 'bad', result)

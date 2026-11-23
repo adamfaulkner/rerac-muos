@@ -189,6 +189,7 @@ pub struct Travel {
     hero_hidden: bool,
     /// The world view replaced ([`TRAVEL_LAYER`]).
     blank: bool,
+    suite_blank: bool,
     blanked_now: bool,
     /// The last frame's actor poses and the lump they belong to.
     poses: Vec<ActorPose>,
@@ -199,7 +200,9 @@ pub struct Travel {
 impl Travel {
     /// The transition's black screen replaces the world view ([`TRAVEL_LAYER`], [`view_layers`]): crate::title_world
     /// gives the cameras back to it (until then the title world is the last image the transition's fades darken).
-    pub(crate) fn blanked(&self) -> bool { self.blank }
+    pub(crate) fn blanked(&self) -> bool { self.blank || self.suite_blank }
+
+    pub(crate) fn set_suite_blank(&mut self, blank: bool) { self.suite_blank = blank; }
 
     /// The fog of a running level transition (`DoSpaceTransition`), whose loops never run `UpdateFog`: its own block
     /// for the cards and movies, the reset view context's for the flight; None outside a transition (the level's).
@@ -1361,7 +1364,7 @@ pub(crate) fn view_layers(
     mut main: MainCams,
     mut sky: Query<(&mut Camera, &mut RenderLayers), With<crate::sky_render::SkyCamera>>,
 ) {
-    let want = t.blank;
+    let want = t.blanked();
     if want == t.blanked_now { return; }
     t.blanked_now = want;
     for (e, mut cam, _) in &mut main {

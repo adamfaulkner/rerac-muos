@@ -500,6 +500,7 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
         if Path('/run').is_symlink() or not any(row[1:3] == ['/run', 'tmpfs'] for row in mounts):
             raise ValueError('PGO training requires the original /run tmpfs')
         pgo_directory = Path('/run') / ('rerac-pgo-' + root.name)
+    suite_script = (game or {}).get('performance', {}).get('play_script', '')
     probe_files = ['frame.png'] if mode == 'game' else ['egl-report.json', 'egl-readback.rgba'] if mode == 'egl' else ['surface-report.json', *('surface-readback-' + str(index) + '.rgba' for index in range(3))]
     manifest = {'schema': 1, 'kind': 'rerac-owned-device-run', 'purpose': 'Exact ' + mode + ' GLES window/present/readback through scoped Westonpack; physical scanout/input/audio are separate gates', 'created_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'device_path': str(root), 'host_evidence': request['host_evidence'], 'source_revision': request['source_revision'], 'mount': mount, prefix + '_release': str(probe), 'runtime_release': str(runtime), prefix + '_release_id': request[prefix + '_release_id'], 'runtime_release_id': request['runtime_release_id'], 'owned_paths': ['manifest.json', 'inventory.json', 'preflight.json', 'phase-timings.json', 'runtime-image-reuse.json', 'runtime.squashfs', 'runtime/', 'tmp/', 'ipc/', 'launch-request.json', 'controller.log', 'controller-process.json', 'controller-result.json', 'worker.log', 'worker-process.json', 'namespace.json', 'server-command.json', 'server-processes.json', 'server-exit.json', 'weston.log', 'weston.stdout', 'seatd-processes.json', 'seatd-exit.json', 'seatd.stdout', 'client-command.json', 'client-process.json', 'client-exit.json', 'client.log', 'loop-lease.json', *('loop-cleanup-' + str(index) + '.json' for index in range(8)), 'foreground-module.sh', 'foreground-helper.log', 'foreground-lease.json', 'foreground-registered.json', 'foreground-cleanup.json', *probe_files, 'result.json'], 'cleanup': 'After evidence retrieval, only this exact run is disposable. Both immutable releases may be shared; preserve all gamedata/userdata, installed OS inputs and unrelated runs.'}
     if 'native_handoff' in request:
@@ -514,6 +515,12 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
         if 'performance' in game:
             manifest['purpose'] = 'Bounded normal-clock game performance and final scene capture on physical Mali'
             manifest['owned_paths'].append('performance.json')
+            if suite_script.startswith('lab:'):
+                manifest['owned_paths'].remove('frame.png')
+                if not suite_script.startswith('lab:train:'):
+                    manifest['owned_paths'].append('suite-visuals.ppm')
+                if suite_script.startswith('lab:glitches:'):
+                    manifest['owned_paths'].append('suite-flashes.ppm')
     if compressed:
         manifest['owned_paths'] += ['game-root/', 'game-lease/', 'game-image-result.json', 'runtime-image-move.json']
     helpers['json_file'](root / 'manifest.json', manifest)
@@ -613,7 +620,7 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
         error = error or 'Foreground state did not return to its original bytes/inode; foreign state is preserved'
     if {path for path, value in final.items() if value.get('exists')} != set(observed['foreground']):
         error = error or 'Foreground field set changed during the probe; foreign state is preserved'
-    artifacts, returned = {}, {}
+    artifacts, returned, encodings = {}, {}, {}
     excluded = {'runtime.squashfs', 'manifest.json', 'inventory.json'}
     total = 0
     for path in sorted(root.rglob('*')):
@@ -631,11 +638,22 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
         artifacts[relative] = {'size': size, 'sha256': helpers['digest'](path)}
         if relative in excluded:
             continue
-        total += size
-        if size > 4 * 1024**2 or total > 16 * 1024**2:
+        compressed_log = relative == 'client.log' and suite_script.startswith('lab:') and 4 * 1024**2 < size <= 64 * 1024**2
+        if compressed_log:
+            import gzip
+            payload = gzip.compress(path.read_bytes(), compresslevel=1)
+        elif size <= 4 * 1024**2:
+            payload = path.read_bytes()
+        else:
             error = error or 'Presentation evidence exceeds its return bound; retrieve the exact SD2 run'
             continue
-        returned[relative] = base64.b64encode(path.read_bytes()).decode()
+        total += len(payload)
+        if len(payload) > 4 * 1024**2 or total > 16 * 1024**2:
+            error = error or 'Presentation evidence exceeds its return bound; retrieve the exact SD2 run'
+            continue
+        if compressed_log:
+            encodings[relative] = 'gzip'
+        returned[relative] = base64.b64encode(payload).decode()
     controller = json.loads((root / 'controller-result.json').read_text()) if (root / 'controller-result.json').is_file() else {}
     if compressed:
         game_image = json.loads((root / 'game-image-result.json').read_text()) if (root / 'game-image-result.json').is_file() else {}
@@ -645,6 +663,6 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
         'execute_seconds': time.monotonic() - execution_start,
         'post_launch_evidence_seconds': time.monotonic() - evidence_start,
     }
-    result = {'schema': 1, 'passed': status == 0 and error is None and controller.get('passed') is True, 'exit_code': status, 'error': error, 'device_path': str(root), 'artifacts': artifacts, 'returned': returned, 'foreground_after': final, 'timings': timings, 'scope': 'Window draw/swap/readback and owned runtime only; host checks pixels/driver/logs separately; no physical scanout/input/audio acceptance'}
+    result = {'schema': 1, 'passed': status == 0 and error is None and controller.get('passed') is True, 'exit_code': status, 'error': error, 'device_path': str(root), 'artifacts': artifacts, 'returned': returned, 'encodings': encodings, 'foreground_after': final, 'timings': timings, 'scope': 'Window draw/swap/readback and owned runtime only; host checks pixels/driver/logs separately; no physical scanout/input/audio acceptance'}
     helpers['json_file'](root / 'result.json', {key: value for key, value in result.items() if key != 'returned'})
     return result

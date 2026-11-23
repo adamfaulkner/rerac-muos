@@ -510,9 +510,17 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
     from software import audit_client_log
 
     errors = []
+    script = (performance or {}).get('play_script', '')
+    suite = script.startswith('lab:')
     log_path = root / 'client.log'
     text = log_path.read_text(errors='replace') if log_path.is_file() else ''
     bad, expected = audit_client_log(text, 'game')
+    if script.startswith('lab:train:production:') and performance.get('pgo_training') is True:
+        # The instrumented trainer can miss the audio buffer deadline. Keep
+        # this known xrun in its receipt and keep all other log errors fatal.
+        from suite_report import PGO_AUDIO_XRUN
+        expected.extend(line for line in bad if PGO_AUDIO_XRUN.fullmatch(line))
+        bad = [line for line in bad if not PGO_AUDIO_XRUN.fullmatch(line)]
     bad += [line for line in text.splitlines() if re.search(r'shader validation error|wgpu error|Validation Error|GL_INVALID_', line, re.I) and line not in bad]
     server = audit_logs(root, owned_root=presentation.read_report(root / 'launch-request.json').get('root', ''))
     write_json(run / 'log-audit.json', {'client_errors': bad, 'expected_lines': expected, 'server': server})
@@ -531,7 +539,10 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
             errors.append('Game unexpectedly enabled synchronous pipeline compilation')
     else:
         markers.append(synchronous_marker)
-    markers += ['performance window:', 'normal game time', 'performance complete:', 'performance screenshot saved to '] if performance else ['screenshot of frame 180 saved to ', 'pipelines ready']
+    if suite:
+        markers += ['handheld suite measurement begin', 'handheld suite measurement end']
+    else:
+        markers += ['performance window:', 'normal game time', 'performance complete:', 'performance screenshot saved to '] if performance else ['screenshot of frame 180 saved to ', 'pipelines ready']
     for marker in markers:
         if marker not in text:
             errors.append('Missing full-game capture evidence: ' + marker)
@@ -595,7 +606,7 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
     if audio_requested and (env.get('PIPEWIRE_RUNTIME_DIR') != '/run' or not re.search(r'audio: \d+ sounds, \d+ samples,', text)):
         errors.append('Requested audio route or loaded game sound data is missing')
     if performance is not None and performance.get('play_script'):
-        if env.get('RC_PLAY_SCRIPT') != performance['play_script'] or 'gameplay: RC_PLAY_SCRIPT drives the pad' not in text:
+        if env.get('RC_PLAY_SCRIPT') != performance['play_script'] or (not suite and 'gameplay: RC_PLAY_SCRIPT drives the pad' not in text):
             errors.append('Requested scripted controls did not reach gameplay')
     if performance is not None and performance.get('disable_moby_metal') is True and env.get('RC_MOBY_METAL') != '0':
         errors.append('Requested metal-off option did not reach the game client')
@@ -895,6 +906,19 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
     server_command = presentation.read_report(root / 'server-command.json')
     if server_command.get('shell') != 'desktop' or '--shell=desktop-shell.so' not in server_command.get('argv', []):
         errors.append('Full game did not use the tested managed desktop shell')
+    if suite:
+        from suite_report import audit
+        try:
+            audit(run, root, script, text, workload={
+                'width': 640, 'height': performance['height'], 'aa': performance['aa'],
+                'shadows': performance['shadows'], 'threads': performance['threads'],
+                'audio': audio_requested, 'dataset': dataset['dataset_id'],
+                'device': 'RG40XX H', 'runtime': presentation.read_report(run / 'runtime-release/deployment.json').get('release_id'),
+                'options': {key: value for key, value in performance.items() if key not in ('seconds', 'play_script')},
+            })
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append(f'Incomplete handheld suite evidence: {error}')
+        return errors
     image = root / 'frame.png'
     if image.is_file() and not image.is_symlink():
         with Image.open(image) as picture:

@@ -168,7 +168,7 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=
             raise ValueError(f"Unexpected symlink in candidate: {path}")
         if path.is_file():
             files[str(path.relative_to(stage))] = {"sha256": sha256(path), "size": path.stat().st_size}
-    capabilities = ["global-egl-loader-v1", "normal-clock-performance-v1", WATER_DISABLE_CAPABILITY]
+    capabilities = ["global-egl-loader-v1", "normal-clock-performance-v1", "handheld-suite-v1", WATER_DISABLE_CAPABILITY]
     if vertex_data_textures:
         capabilities.append(PLANET_POLICY_CAPABILITY)
         capabilities.append('dense-dynamic-palette-v1')

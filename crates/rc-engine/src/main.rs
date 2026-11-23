@@ -127,6 +127,7 @@ mod world_lights;
 mod render_compat;
 #[cfg(any(feature = "vertex-data-textures", test))]
 mod handheld_profile;
+mod handheld_suite;
 mod render_data;
 #[cfg(feature = "vertex-data-textures")]
 mod vertex_data;
@@ -319,7 +320,7 @@ fn main() -> anyhow::Result<AppExit> {
     .insert_resource(ClearColor(Color::srgb_u8(bg[0], bg[1], bg[2])))
     .insert_resource(Level(level))
     // The runtime level change and the level start's schedules (crate::level_switch), planet travel (crate::travel_render).
-    .add_plugins(level_switch::LevelSwitchPlugin)
+    .add_plugins((level_switch::LevelSwitchPlugin, handheld_suite::SuitePlugin))
     .add_plugins(travel_render::TravelPlugin)
     .add_plugins(flight_render::FlightRenderPlugin)
     .add_plugins(title_world::TitleWorldPlugin)

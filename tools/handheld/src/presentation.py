@@ -827,8 +827,10 @@ def verify_client_diagnostics_delta(run, profile, candidate, reference, *, perfo
 
 def receive_artifacts(root, result):
     returned = result.get('returned', {})
-    if not isinstance(returned, dict) or len(returned) > 128:
-        raise ValueError('Unexpected presentation evidence count')
+    encodings = result.get('encodings', {})
+    if (not isinstance(returned, dict) or len(returned) > 128 or not isinstance(encodings, dict)
+            or encodings not in ({}, {'client.log': 'gzip'}) or not set(encodings) <= set(returned)):
+        raise ValueError('Unexpected presentation evidence count or encoding')
     root.mkdir()
     total = 0
     for name, encoded in returned.items():
@@ -836,8 +838,18 @@ def receive_artifacts(root, result):
             raise ValueError('Unsafe presentation evidence path/size')
         data = base64.b64decode(encoded, validate=True)
         total += len(data)
+        if len(data) > 4 * 1024**2 or total > 16 * 1024**2:
+            raise ValueError('Presentation evidence exceeds its transport bound')
         expected = result.get('artifacts', {}).get(name, {})
-        if len(data) > 4 * 1024**2 or total > 16 * 1024**2 or expected.get('size') != len(data) or expected.get('sha256') != hashlib.sha256(data).hexdigest():
+        if name in encodings:
+            import gzip
+            import io
+            size = expected.get('size')
+            if type(size) is not int or not 0 < size <= 64 * 1024**2:
+                raise ValueError('Invalid compressed client log size')
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                data = stream.read(size + 1)
+        if expected.get('size') != len(data) or expected.get('sha256') != hashlib.sha256(data).hexdigest():
             raise ValueError('Presentation evidence bytes differ: ' + name)
         with (root / name).open('xb') as output:
             output.write(data)

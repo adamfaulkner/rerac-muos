@@ -369,7 +369,16 @@ def bridge(run, profile, fetched, inputs, seatd_candidate=None, runtime_image=Fa
         argv += ['-virtfs', f'local,path={fixture["root"]},mount_tag=fixtures,security_model=none,readonly=on,id=fixtures']
     version = subprocess.check_output(['qemu-system-aarch64', '--version'], text=True)
     write_json(run / 'vm-command.json', {'argv': argv, 'memory_mib': software_diagnostic_memory_mib or 1024, 'diagnostic_only': software_diagnostic_memory_mib is not None, 'qemu': version, 'inputs': receipt, 'input_run': str(root), 'initrd_sha256': sha256(initrd), 'scope': 'Actual ARM system emulation with generic kernel, private disk overlay, no network/GPU/host devices; writable share restricted to this run; larger-memory diagnostic cannot pass the feasibility gate'})
-    status = run_logged(argv, run / 'serial.log', timeout=1320 if software_mode == 'game' else 480 if runtime_candidate and presentation.MOUNT_NET_CAPABILITY in info.get('capabilities', []) else 300 if runtime_candidate or software_mode else 180)
+    # The two namespace routes run all deadline and cleanup cases under TCG.
+    # Keep the guest's per-case bounds and allow slower build hosts enough
+    # wall time for the complete lifecycle suite.
+    if software_mode == 'game':
+        vm_timeout = 1320
+    elif runtime_candidate and presentation.MOUNT_NET_CAPABILITY in info.get('capabilities', []):
+        vm_timeout = 720
+    else:
+        vm_timeout = 300 if runtime_candidate or software_mode else 180
+    status = run_logged(argv, run / 'serial.log', timeout=vm_timeout)
     errors = []
     serial = (run / 'serial.log').read_text(errors='replace')
     if status or 'RERAC_VM_USERSPACE_EXIT=0' not in serial or 'RERAC_VM_CLEAN_UNMOUNT' not in serial or 'RERAC_VM_BOOT_FAILED' in serial or 'Kernel panic' in serial:

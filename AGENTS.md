@@ -8,6 +8,9 @@ current operating instructions. Start with the [handoff](docs/workflows/codex-ha
 
 For RG40XX H / muOS tasks, read the [port plan and task queue](docs/plan/rg40xxh-muos.md)
 and the [verified hardware-access workflow](docs/workflows/handheld.md).
+Use the repo skills for [SSH copy](.agents/skills/rerac-handheld-copy/SKILL.md),
+[one-process tests](.agents/skills/rerac-handheld-tests/SKILL.md), and
+[PGO builds and installation](.agents/skills/rerac-handheld-release/SKILL.md).
 
 ## Environment and state
 

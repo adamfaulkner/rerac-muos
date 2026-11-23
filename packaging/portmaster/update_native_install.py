@@ -8,6 +8,7 @@ Set preserve_settings=true for a bug-fix update that keeps all existing game
 preferences and performance configuration; unchanged files are not rewritten.
 """
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,12 +35,13 @@ def native_settings(text):
     return '\n'.join(lines) + '\n'
 
 
-def main():
-    payload = json.load(sys.stdin)
-    required = {'expected_executable', 'executable', 'sha256', 'launcher', 'readme'}
-    if not required <= set(payload) or set(payload) - required - {'preserve_settings', 'brightness'}:
+def main(payload=None):
+    if payload is None:
+        payload = json.load(sys.stdin)
+    required = {'expected_executable', 'executable', 'sha256'}
+    if not required <= set(payload) or set(payload) - required - {'preserve_settings', 'brightness', 'launcher', 'readme'}:
         raise ValueError('Unexpected update payload')
-    preserve_settings = payload.get('preserve_settings', False)
+    preserve_settings = payload.get('preserve_settings', 'launcher' not in payload)
     if not isinstance(preserve_settings, bool):
         raise ValueError('preserve_settings must be a boolean')
     if 'brightness' in payload and payload['brightness'] not in ('0', '1', '2'):
@@ -49,12 +51,21 @@ def main():
             raise ValueError('Expected published SD2 game release')
     if not re.fullmatch(r'[a-f0-9]{64}', payload['sha256']):
         raise ValueError('Invalid candidate executable digest')
-    if not any(row[1] == '/mnt/sdcard' and 'rw' in row[3].split(',')
-               for row in (line.split() for line in Path('/proc/mounts').read_text().splitlines())):
-        raise RuntimeError('SD2 is not mounted writable')
-    for path in [PORT, *PORT.parents, PORT / 'play.lock', Path(payload['executable'])]:
+    mounts = [row for row in (line.split() for line in Path('/proc/mounts').read_text().splitlines())
+              if row[1] == '/mnt/sdcard']
+    if (len(mounts) != 1 or mounts[0][:3] != ['/dev/mmcblk1p1', '/mnt/sdcard', 'vfat']
+            or 'rw' not in mounts[0][3].split(',') or 'noexec' in mounts[0][3].split(',')):
+        raise RuntimeError('Expected mounted writable executable SD2')
+    executable = Path(payload['executable'])
+    for path in [PORT, *PORT.parents, PORT / 'play.lock', executable, *executable.parents]:
         if path.is_symlink(): raise ValueError('Unexpected installation symlink')
-    if not Path(payload['executable']).is_file(): raise ValueError('Deploy the candidate first')
+    if not executable.is_file(): raise ValueError('Deploy the candidate first')
+    digest = hashlib.sha256()
+    with executable.open('rb') as source:
+        for block in iter(lambda: source.read(1024**2), b''):
+            digest.update(block)
+    if digest.hexdigest() != payload['sha256']:
+        raise ValueError('Published executable differs from the requested build')
     with (PORT / 'play.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if Path('/opt/muos/config/system/foreground_process').read_text().strip() != 'muxfrontend':
@@ -75,13 +86,16 @@ def main():
         performance = config['request']['game']['performance']
         if not preserve_settings:
             performance.update(height=480, aa='off', minimal_detail=False, audio=True)
-        after = {'installation.json': json.dumps(config, indent=2) + '\n',
-                 'rerac_port.py': payload['launcher'], 'README.md': payload['readme']}
+        after = {'installation.json': json.dumps(config, indent=2) + '\n'}
+        for key, filename in (('launcher', 'rerac_port.py'), ('readme', 'README.md')):
+            if key in payload:
+                after[filename] = payload[key]
         if 'brightness' in payload:
             after['brightness.txt'] = payload['brightness'] + '\n'
         if not preserve_settings:
             after['settings.toml'] = native_settings(before['settings.toml'] or '')
-        compile(after['rerac_port.py'], str(PORT / 'rerac_port.py'), 'exec')
+        if 'rerac_port.py' in after:
+            compile(after['rerac_port.py'], str(PORT / 'rerac_port.py'), 'exec')
         # Stage all small files first, then publish the executable selection last.
         staged = []
         try:

@@ -32,7 +32,7 @@ RUN sed -i "s|http://deb.debian.org/debian$|https://snapshot.debian.org/archive/
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup target add aarch64-unknown-linux-gnu \
-    && rustup component add clippy rustfmt
+    && rustup component add clippy rustfmt llvm-tools
 
 # Debian's PRoot 5.1 predates modern filesystem syscall translation. Pin the
 # upstream static host tool; it is lab-only and never included in the game.
@@ -46,7 +46,7 @@ RUN curl -fsSL --retry 3 "https://github.com/proot-me/proot/releases/download/${
 # Device orchestration stays in the lab. Install after sysroot extraction so
 # host SSH dependencies cannot change the audited target SDK.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-client sshpass \
+    && apt-get install -y --no-install-recommends openssh-client sshpass rsync zstd \
     && dpkg-query -W > /opt/handheld/device-tool-packages.tsv \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*

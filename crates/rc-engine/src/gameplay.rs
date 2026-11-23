@@ -259,7 +259,7 @@ impl Plugin for GameplayPlugin {
             println!("gameplay: RC_PLAY=0: fly camera only, no game tick");
             return;
         }
-        let script = std::env::var("RC_PLAY_SCRIPT").ok().filter(|s| !s.trim().is_empty()).map(|s| match Script::parse(&s) {
+        let script = std::env::var("RC_PLAY_SCRIPT").ok().filter(|s| !s.trim().is_empty() && !crate::handheld_suite::is_suite_script(s)).map(|s| match Script::parse(&s) {
             Ok(sc) => sc,
             Err(e) => panic!("RC_PLAY_SCRIPT: {e}"),
         });
@@ -2650,7 +2650,7 @@ fn tick(
     play: Option<ResMut<Play>>,
     level: Res<crate::Level>,
     (pad, mut buttons): (Res<PadFrame>, ResMut<TickButtons>),
-    script: Res<PlayScript>,
+    (script, suite): (Res<PlayScript>, Option<Res<crate::handheld_suite::Driver>>),
     source: Res<CameraSource>,
     mut budget: ResMut<TickBudget>,
     mut anim: Option<ResMut<MobyAnim>>,
@@ -2666,6 +2666,7 @@ fn tick(
 ) {
     let _system_time = crate::performance::system_scope("gameplay.tick");
     let Some(mut play) = play else { return };
+    if suite.as_ref().is_some_and(|driver| driver.transitioning) { return; }
     // Mode 5's world frames (crate::interact_render: substates 0 / 2) run one tick in the scene form.
     let world_frame = mode.as_ref().is_some_and(|m| !m.state.mode.advances_tick() && m.world_tick);
     if mode.as_ref().is_some_and(|m| !m.state.mode.advances_tick()) && !world_frame { return; }
@@ -2737,12 +2738,18 @@ fn tick(
         println!("gameplay: death reload done: respawned at {}", if checkpoint { "the checkpoint" } else { "the uid-0 moby" });
     }
 
-    let input = match &script.0 {
-        // Indexed by the main-loop frame (= the gameplay tick index, counter − 1 after the load's increment,
-        // until a menu pauses the tick).
-        Some(s) => s.at(mode.as_ref().map_or(p.game.counter.saturating_sub(1), |m| m.loop_frame)),
-        None if *source == CameraSource::Play => buttons.next_tick(pad.0),
-        None => PadInput::neutral(),
+    let driver = suite.as_deref().filter(|driver| driver.active);
+    let input = if let Some(driver) = driver {
+        crate::handheld_suite::Driver::replenish(p);
+        driver.input(p.game.counter)
+    } else {
+        match &script.0 {
+            // Indexed by the main-loop frame (= the gameplay tick index, counter − 1 after the load's increment,
+            // until a menu pauses the tick).
+            Some(s) => s.at(mode.as_ref().map_or(p.game.counter.saturating_sub(1), |m| m.loop_frame)),
+            None if *source == CameraSource::Play => buttons.next_tick(pad.0),
+            None => PadInput::neutral(),
+        }
     };
     // Dev builds: the noclip takes the pad (the tick sees it neutral; noclip_step moves the hero after it).
     let noclip_pad = p.noclip.map(|_| input);
@@ -3045,6 +3052,7 @@ fn tick(
             p.svc.water.underwater_store = Some((p.game.counter.wrapping_sub(1), rc_game::water::world::UnderwaterStore::Off));
         }
     }
+    if let Some(driver) = driver { driver.recover(p); }
     // Hits taken and deaths (rc_game::hero::damage): the game state's counters (0x15eea8 / 0x13df88[level],
     // 0x15eeac / 0x13dfd8[level]) and the killer's mission deaths (0x14ee90, `LevelMissions::hero_death`).
     for e in std::mem::take(&mut p.game.hero.damage.events) {
