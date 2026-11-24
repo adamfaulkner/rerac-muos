@@ -9,9 +9,21 @@ from common import write_json
 MODES = ('render', 'traverse', 'glitches', 'train')
 PROFILES = ('production', 'light', 'full')
 PRESENT = re.compile(r'GLES completed presents: ([0-9.]+)/s;')
-PGO_AUDIO_XRUN = re.compile(
+AUDIO_XRUN = re.compile(
     r'^\S+ +ERROR rodio::stream: audio stream error: Buffer underrun/overrun occurred\.$')
 BOUNDARY = re.compile(r'handheld suite measurement (begin|end) planet=(\d+) scene=(\d+)')
+
+
+def post_measurement_xrun(log, errors, exit_report):
+    """Recognize a single audio underrun after a suite's final timing window."""
+    if (len(errors) != 1 or not AUDIO_XRUN.fullmatch(errors[0])
+            or exit_report != {'exit_code': 0, 'error': None, 'forced': False}):
+        return False
+    last_boundary = None
+    for boundary in BOUNDARY.finditer(log):
+        last_boundary = boundary
+    return (last_boundary is not None and last_boundary[1] == 'end'
+            and last_boundary.end() < log.rfind(errors[0]))
 
 
 def make_script(mode, instrumentation, seconds, levels):

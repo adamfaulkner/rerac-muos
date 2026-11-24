@@ -12,7 +12,7 @@ from PIL import Image
 
 from native_suite import renderer_audit
 from presentation import receive_artifacts
-from suite_report import PGO_AUDIO_XRUN, audit, compare, make_script, parse_script
+from suite_report import AUDIO_XRUN, audit, compare, make_script, parse_script, post_measurement_xrun
 
 
 class SuiteReportTests(unittest.TestCase):
@@ -85,8 +85,20 @@ class SuiteReportTests(unittest.TestCase):
 
     def test_training_xrun_matches_only_the_known_rodio_diagnostic(self):
         prefix = '2026-11-05T19:57:13.708945Z ERROR rodio::stream: audio stream error: '
-        self.assertIsNotNone(PGO_AUDIO_XRUN.fullmatch(prefix + 'Buffer underrun/overrun occurred.'))
-        self.assertIsNone(PGO_AUDIO_XRUN.fullmatch(prefix + 'Device is no longer available.'))
+        self.assertIsNotNone(AUDIO_XRUN.fullmatch(prefix + 'Buffer underrun/overrun occurred.'))
+        self.assertIsNone(AUDIO_XRUN.fullmatch(prefix + 'Device is no longer available.'))
+
+    def test_only_a_single_post_measurement_xrun_is_expected_after_clean_exit(self):
+        begin = 'handheld suite measurement begin planet=7 scene=0'
+        end = 'handheld suite measurement end planet=7 scene=0'
+        xrun = '2026-11-24T06:02:34.867861Z ERROR rodio::stream: audio stream error: Buffer underrun/overrun occurred.'
+        clean_exit = {'exit_code': 0, 'error': None, 'forced': False}
+        complete = '\n'.join((begin, end, xrun))
+        self.assertTrue(post_measurement_xrun(complete, [xrun], clean_exit))
+        self.assertFalse(post_measurement_xrun('\n'.join((begin, xrun, end)), [xrun], clean_exit))
+        self.assertFalse(post_measurement_xrun(complete + '\n' + begin, [xrun], clean_exit))
+        self.assertFalse(post_measurement_xrun(complete, [xrun, 'ERROR shader'], clean_exit))
+        self.assertFalse(post_measurement_xrun(complete, [xrun], {**clean_exit, 'exit_code': 1}))
 
     def test_large_diagnostic_log_transport_checks_original_bytes(self):
         data = b'diagnostic\n' * 500_000

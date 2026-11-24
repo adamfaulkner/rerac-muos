@@ -508,6 +508,7 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
     from PIL import Image
     from bridge import audit_logs
     from software import audit_client_log
+    from suite_report import AUDIO_XRUN, post_measurement_xrun
 
     errors = []
     script = (performance or {}).get('play_script', '')
@@ -518,9 +519,11 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
     if script.startswith('lab:train:production:') and performance.get('pgo_training') is True:
         # The instrumented trainer can miss the audio buffer deadline. Keep
         # this known xrun in its receipt and keep all other log errors fatal.
-        from suite_report import PGO_AUDIO_XRUN
-        expected.extend(line for line in bad if PGO_AUDIO_XRUN.fullmatch(line))
-        bad = [line for line in bad if not PGO_AUDIO_XRUN.fullmatch(line)]
+        expected.extend(line for line in bad if AUDIO_XRUN.fullmatch(line))
+        bad = [line for line in bad if not AUDIO_XRUN.fullmatch(line)]
+    elif suite and post_measurement_xrun(text, bad, presentation.read_report(root / 'native-app-exit.json')):
+        expected.extend(bad)
+        bad = []
     bad += [line for line in text.splitlines() if re.search(r'shader validation error|wgpu error|Validation Error|GL_INVALID_', line, re.I) and line not in bad]
     server = audit_logs(root, owned_root=presentation.read_report(root / 'launch-request.json').get('root', ''))
     write_json(run / 'log-audit.json', {'client_errors': bad, 'expected_lines': expected, 'server': server})
