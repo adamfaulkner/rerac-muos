@@ -163,6 +163,13 @@ fn minimum_lod(triangles: [usize; 3], coarse: bool) -> u32 {
     else { medium as u32 }
 }
 
+pub(super) fn needs_original_mesh(level: u32, class: i32) -> bool {
+    // Umbris's metal ladders flicker between bright and dark rungs on the
+    // baked mesh. The original class mesh keeps their near LOD and draw order.
+    // This class has no wind sway, so it can share the fixed baked LOD state.
+    level == 7 && class == 1090 && crate::disc_source::current() == crate::disc_source::Game::Rac1
+}
+
 fn narrow_indices(indices: &[u32]) -> Option<Vec<u16>> {
     indices.iter().map(|&index| u16::try_from(index).ok()).collect()
 }
@@ -274,6 +281,7 @@ pub(super) fn spawn(
             level.ties.instances.len(), crate::tie_lod::FIXED_LOD_BANK_CAPACITY);
     }
     for (ii, instance) in level.ties.instances.iter().enumerate() {
+        if needs_original_mesh(level.particles.level, instance.o_class) { continue; }
         let Some(class) = level.ties.class_of[ii] else { st.no_class += 1; continue };
         if instance.draw_distance == 0 { st.zero_distance += 1; continue; }
         st.placed += 1;

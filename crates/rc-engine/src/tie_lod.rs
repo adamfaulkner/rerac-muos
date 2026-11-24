@@ -370,12 +370,14 @@ impl TieQualityCap {
             .map_or(Self::Disabled, Self::Fixed)
     }
 
-    fn for_level(self, level: u32) -> Option<f32> {
+    fn for_level(self, game: crate::disc_source::Game, level: u32) -> Option<f32> {
         match self {
             Self::Disabled => None,
             Self::Fixed(cap) => Some(cap),
             Self::PlanetPerformance => match level {
-                5 => Some(100.0),
+                // Keep the authored draw distances on Rilgar. A short cap
+                // drops large sections of the skyline when turning at the ship.
+                5 if game == crate::disc_source::Game::Rac2 => Some(100.0),
                 4 | 7 | 11 | 18 => Some(120.0),
                 12 | 13 | 16 => Some(200.0),
                 _ => None,
@@ -389,7 +391,7 @@ fn tie_quality_cap(level: u32) -> Option<f32> {
     // current level; never cache the first planet's resolved distance.
     static POLICY: std::sync::OnceLock<TieQualityCap> = std::sync::OnceLock::new();
     let policy = *POLICY.get_or_init(|| TieQualityCap::parse(std::env::var("RC_TIE_MAX_DISTANCE").ok().as_deref()));
-    let cap = policy.for_level(level);
+    let cap = policy.for_level(crate::disc_source::current(), level);
     if let Some(cap) = cap {
         println!("experimental: distant static props capped at {cap} units (level {level}, policy {policy:?})");
     } else if policy == TieQualityCap::PlanetPerformance {
@@ -595,14 +597,15 @@ mod tests {
 
     #[test]
     fn planet_performance_cap_resolves_each_level_and_preserves_fixed_overrides() {
+        use crate::disc_source::Game;
         let preset = TieQualityCap::parse(Some("planet-performance"));
-        for level in [4, 7, 11, 18] { assert_eq!(preset.for_level(level), Some(120.0)); }
-        for level in [12, 13, 16] { assert_eq!(preset.for_level(level), Some(200.0)); }
-        for level in [0, 1, 17, 255] { assert_eq!(preset.for_level(level), None); }
-        assert_eq!(preset.for_level(5), Some(100.0), "level changes must not cache a prior planet's cap");
-        for level in [5, 16, 18] { assert_eq!(TieQualityCap::parse(Some("150")).for_level(level), Some(150.0)); }
+        for level in [4, 7, 11, 18] { assert_eq!(preset.for_level(Game::Rac1, level), Some(120.0)); }
+        for level in [12, 13, 16] { assert_eq!(preset.for_level(Game::Rac1, level), Some(200.0)); }
+        for level in [0, 1, 5, 17, 255] { assert_eq!(preset.for_level(Game::Rac1, level), None); }
+        assert_eq!(preset.for_level(Game::Rac2, 5), Some(100.0));
+        for level in [5, 16, 18] { assert_eq!(TieQualityCap::parse(Some("150")).for_level(Game::Rac1, level), Some(150.0)); }
         for value in [None, Some(""), Some("0"), Some("-1"), Some("NaN"), Some("inf"), Some("invalid")] {
-            assert_eq!(TieQualityCap::parse(value).for_level(5), None);
+            assert_eq!(TieQualityCap::parse(value).for_level(Game::Rac1, 5), None);
         }
     }
 

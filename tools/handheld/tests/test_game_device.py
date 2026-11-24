@@ -895,7 +895,7 @@ class FullGameInputs(unittest.TestCase):
                 for level, marker in [
                     (2, 'experimental: distant static props uncapped (level 2, policy PlanetPerformance)'),
                     (4, 'experimental: distant static props capped at 120 units (level 4, policy PlanetPerformance)'),
-                    (5, 'experimental: distant static props capped at 120 units (level 5, policy PlanetPerformance)'),
+                    (5, 'experimental: distant static props uncapped (level 5, policy PlanetPerformance)'),
                     (6, 'experimental: distant static props uncapped (level 6, policy PlanetPerformance)'),
                     (8, 'experimental: distant static props uncapped (level 8, policy PlanetPerformance)'),
                     (9, 'experimental: distant static props uncapped (level 9, policy PlanetPerformance)'),
@@ -905,13 +905,15 @@ class FullGameInputs(unittest.TestCase):
                     (18, 'experimental: distant static props capped at 120 units (level 18, policy PlanetPerformance)'),
                     (17, 'experimental: distant static props uncapped (level 17, policy PlanetPerformance)'),
                 ]:
-                    log.write_text('display: initial window 640x480, game frame 256x192\n')
+                    display = 'display: initial window 640x480, game frame 256x192\n'
+                    old_rilgar_cap = 'experimental: distant static props capped at 100 units (level 5, policy PlanetPerformance)\n'
+                    log.write_text(display + (old_rilgar_cap if level == 5 else ''))
                     missing = root / f'missing-{level}'
                     active = root / f'active-{level}'
                     missing.mkdir()
                     active.mkdir()
                     self.assertIn(error, game_device.check_capture(missing, output, dataset, level, performance=performance))
-                    log.write_text(log.read_text() + marker + '\n')
+                    log.write_text(display + marker + '\n')
                     prewarm_error = 'Requested planet-specific prewarm policy did not activate for this level'
                     errors = game_device.check_capture(active, output, dataset, level, performance=performance)
                     self.assertNotIn(error, errors)
@@ -921,23 +923,26 @@ class FullGameInputs(unittest.TestCase):
                     cache_error = 'Requested planet-specific static-world selection cache did not activate'
                     self.assertEqual(cache_error in errors, level in (4, 5, 11, 16, 18))
                     terrain_error = 'Requested planet preset did not select terrain LOD1'
-                    self.assertEqual(terrain_error in errors, level in (4, 6, 9, 16))
+                    terrain_lod1 = level in (2, 4, 5, 6, 8, 9, 11, 16, 18)
+                    self.assertEqual(terrain_error in errors, terrain_lod1)
                     fresh_error = 'Requested planet preset did not select fresh world-index allocations'
-                    self.assertEqual(fresh_error in errors, level in (6, 15, 16))
+                    fresh = level in (2, 6, 15, 16, 18)
+                    self.assertEqual(fresh_error in errors, fresh)
                     u16_error = 'Requested planet preset did not select fixed prop u16 indices'
-                    self.assertEqual(u16_error in errors, level in (6, 11, 15, 16))
-                    enabled = str(level in (2, 8, 11, 16)).lower()
-                    translucent = str(level == 11).lower()
+                    prop_u16 = level in (2, 5, 6, 8, 9, 11, 15, 16, 18)
+                    self.assertEqual(u16_error in errors, prop_u16)
+                    enabled = str(level in (2, 5, 8, 11, 15, 16)).lower()
+                    translucent = str(level in (11, 15)).lower()
                     log.write_text(log.read_text() + f'moby prewarm: planet-performance level {level} additive={enabled} fade={enabled} translucent={translucent}\n')
                     if level == 5:
                         log.write_text(log.read_text() + 'experimental: Rilgar liquid grid uses live uniform height\n')
                     if level in (4, 5, 11, 16, 18):
                         log.write_text(log.read_text() + 'experimental: static-world index selections use relevant dependencies\n')
-                    if level in (4, 6, 9, 16):
+                    if terrain_lod1:
                         log.write_text(log.read_text() + 'handheld baked terrain: fixed retail LOD1 geometry\n')
-                    if level in (6, 15, 16):
+                    if fresh:
                         log.write_text(log.read_text() + f'experimental: planet world-index allocation level {level} fresh=true\n')
-                    if level in (6, 11, 15, 16):
+                    if prop_u16:
                         log.write_text(log.read_text() + 'experimental: fixed baked prop u16 indices enabled\n')
                     ready = root / f'ready-{level}'
                     ready.mkdir()

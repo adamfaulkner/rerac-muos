@@ -780,7 +780,7 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
                                 ('parallel_poses', 'RC_PARALLEL_POSES')):
             if performance.get(field) is False and env.get(variable) != '0':
                 errors.append(f'Explicitly disabled {field} did not reach the game client')
-        cap = {4: 120, 5: 100, 7: 120, 11: 120, 12: 200, 13: 200, 16: 200, 18: 120}.get(level)
+        cap = {4: 120, 7: 120, 11: 120, 12: 200, 13: 200, 16: 200, 18: 120}.get(level)
         marker = (f'experimental: distant static props capped at {cap} units (level {level}, policy PlanetPerformance)'
                   if cap is not None else f'experimental: distant static props uncapped (level {level}, policy PlanetPerformance)')
         if env.get('RC_TIE_MAX_DISTANCE') != 'planet-performance' or marker not in text:

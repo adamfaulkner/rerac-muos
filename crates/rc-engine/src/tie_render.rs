@@ -564,13 +564,28 @@ fn spawn_ties_on(
     let lod_buffer = lod_state.buffer.clone();
     let tint = if crate::tie_lod::tint_enabled() { 1.0 } else { 0.0 };
     #[cfg(feature = "vertex-data-textures")]
+    let mut baked_world = false;
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let baked_world = false;
+    #[cfg(feature = "vertex-data-textures")]
     if let Some(atlas) = atlas.as_ref().filter(|_| std::env::var("RC_TIE_BAKED").as_deref() != Ok("0")
         && std::env::var("RC_TIE_LOD").as_deref() != Ok("0")) {
         baked::spawn(commands, level, &parts, &models, meshes, materials, atlas,
             &inst_buffer, &lod_buffer, &mut lod_state, layer, &mut st);
-        commands.insert_resource(lod_state);
-        st.build = t0.elapsed();
-        return st;
+        baked_world = true;
+        let mut render_unbaked = false;
+        for &ci in &used {
+            if !baked::needs_original_mesh(level.particles.level, ties.classes[ci].o_class) { continue; }
+            render_unbaked = true;
+            st.meshes += parts[&ci].len();
+            st.vertices += parts[&ci].iter().map(|p| meshes.get(&p.mesh).map_or(0, |m| m.count_vertices())).sum::<usize>();
+            println!("handheld static props: class {} uses the original mesh path", ties.classes[ci].o_class);
+        }
+        if !render_unbaked {
+            commands.insert_resource(lod_state);
+            st.build = t0.elapsed();
+            return st;
+        }
     }
 
     // Images (mip chain, raw GS alpha) and materials per (texture, wrap, blend).
@@ -621,6 +636,8 @@ fn spawn_ties_on(
     let mut batches: HashSet<(AssetId<Mesh>, AssetId<TieMaterial>)> = HashSet::new();
 
     for (ii, inst) in ties.instances.iter().enumerate() {
+        #[cfg(feature = "vertex-data-textures")]
+        if baked_world && !baked::needs_original_mesh(level.particles.level, inst.o_class) { continue; }
         let Some(ci) = ties.class_of[ii] else { st.no_class += 1; continue };
         if inst.draw_distance == 0 { st.zero_distance += 1; continue; }
         st.placed += 1;
@@ -684,9 +701,9 @@ fn spawn_ties_on(
         let slots = parts[&ci].iter().fold(0u64, |m, p| m | p.slots);
         st.clamped_slots += (0..SLOTS).filter(|&s| slots & (1 << s) != 0 && c[s][..3].contains(&243)).count();
     }
-    st.draw_batches = batches.len();
-    st.images = image_cache.len() + usize::from(atlas.is_some());
-    st.blended_materials = mats.keys().filter(|k| k.2 != GsPass::Opaque).count();
+    st.draw_batches += batches.len();
+    st.images += image_cache.len() + usize::from(atlas.is_some() && !baked_world);
+    st.blended_materials += mats.keys().filter(|k| k.2 != GsPass::Opaque).count();
     st.build = t0.elapsed();
     st
 }
