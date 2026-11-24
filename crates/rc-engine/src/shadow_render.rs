@@ -197,10 +197,13 @@ pub fn shadow_tick(settings: Res<ShadowSettings>, play: Option<ResMut<Play>>, le
     let hero_id = p.game.hero_moby;
     let Some(hero_moby) = p.game.mobys.mobys.get(hero_id) else { return };
     let light = shadows::light_dir(&sg.dir_a, hero_moby.light);
-    let scene = p.svc.hero_scene(&p.game.mobys, p.classes.clone(), None);
-    let sc = scene.scene();
+    // Probe against the live pre-update collision records, then publish only
+    // the shadow fields. This avoids projecting the entire moby table on
+    // each fixed tick and preserves the old snapshot's collision semantics.
+    let scene = p.svc.scene_parts(&p.game.mobys, p.classes.as_ref());
+    let sc = p.svc.scene(&scene);
     let line = |a: [f32; 3], b: [f32; 3]| coll_line_m(coll, Some(&sc), a, b, QueryFlags(shadows::PROBE_FLAGS), None).map(|o| o.point[2]);
-    if ticked {
+    let hero_shadow = ticked.then(|| {
         let h = &p.game.hero;
         let hin = HeroShadowIn {
             group: h.group,
@@ -212,12 +215,21 @@ pub fn shadow_tick(settings: Res<ShadowSettings>, play: Option<ResMut<Play>>, le
         };
         // `0x22a260` runs on the hero moby 0x1413d0 (a body's while one is in: rc_game::hero::bodies).
         let hm = p.game.hero.hero_moby(hero_id);
-        shadows::update_hero_shadow(&mut p.game.mobys.mobys[hm], &mut sg.pitch, &mut sg.dirs, &hin, light, line);
-    }
+        let shadow = shadows::hero_shadow(p.game.mobys.mobys[hm].bsphere, &mut sg.pitch, &mut sg.dirs, &hin, light, line);
+        (hm, shadow)
+    });
     // The scene actors (`CutsceneModeUpdate`, right after each actor's `MobyBuildMatrix`: +0x7f ≠ 0 →
     // ShadowProbeAlongDir 0x26f0e0 with direction 0), before the direction update at the end of the frame.
+    let mut actor_slabs = Vec::new();
     for (id, _) in actors.iter().chain(space) {
-        if let Some(m) = p.game.mobys.mobys.get_mut(*id).filter(|m| m.b7f != 0) { shadows::probe_along_dir(m, sg.dirs.of(0), line); }
+        if let Some(m) = p.game.mobys.mobys.get(*id).filter(|m| m.b7f != 0) {
+            actor_slabs.push((*id, shadows::probe_along_dir_slab(m.bsphere, sg.dirs.of(0), line)));
+        }
+    }
+    if let Some((id, shadow)) = hero_shadow { shadow.apply(&mut p.game.mobys.mobys[id]); }
+    for (id, slab) in actor_slabs {
+        let m = &mut p.game.mobys.mobys[id];
+        (m.shadow_lo, m.shadow_hi) = slab;
     }
     if ticked { shadows::update_shadow_dir(&mut sg.dirs, light); }
 }
