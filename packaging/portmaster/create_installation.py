@@ -28,21 +28,9 @@ def main():
     request['executable_sha256'] = game['files']['rerac.aarch64']['sha256']
     request['seatd'] = runtime['device_path'] + '/seatd.aarch64'
     request['seatd_sha256'] = runtime['files']['seatd.aarch64']['sha256']
-    # These are global play defaults. Do not carry scene-specific forced
-    # LODs, scripts, diagnostics or captures across planet transitions.
+    # The launcher attaches its fixed performance settings on every boot.
     request['game']['level'] = 0
-    request['game']['performance'] = {
-        'seconds': 10, 'height': 480, 'aa': 'off', 'shadows': False,
-        'threads': 1, 'audio': True, 'audio_async': True,
-        'direct_present': True, 'minimal_detail': False, 'omit_shrubs': True,
-        'disable_moby_metal': True, 'fast_effects': True, 'simple_sea': True,
-        'disable_gizmos': True, 'trim_postprocess': True,
-        'skip_hidden_hero_palette': True, 'sky_batch': True,
-        'moby_prefetch': True, 'three_tick_budget': True,
-        'tie_cap_planets': True,
-        'planet_policy': {'schema': 1, 'lod1': 392188,
-                          'terrain_u16': 392188, 'prop_u16': 392164},
-    }
+    request['game'].pop('performance', None)
     request['allowed_frontends'] = ['rerac-launcher']
     request.pop('root', None)
     request.pop('image', None)

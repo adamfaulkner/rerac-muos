@@ -13,11 +13,11 @@ podman exec rerac-dev cargo xtask test-handheld suite-native traverse 1
 podman exec rerac-dev cargo xtask test-handheld suite-native glitches
 ```
 
-Level 1 is Novalis. Use `--seconds 2` for a quick coverage run, or `--release --seconds 12` for local performance comparisons with complete EGL sampling windows. The local runner disables sound and uses the read-only data mount. Evidence is available under `work/handheld/` in the host checkout.
+Level 1 is Novalis. Use `--seconds 2` for a quick coverage run, or `--release --seconds 12` for local performance comparisons with complete EGL sampling windows. Both runners use the same [compiled Ports preset](../../../crates/rc-engine/src/ports_play.rs) as interactive handheld play. The local runner uses the read-only data mount. Evidence is available under `work/handheld/` in the host checkout.
 
 ## H700 console
 
-Run the matching command inside the configured builder. `CANDIDATE` is the path printed by an ARM build or a production workflow. Build baseline and variant with the suite included.
+Run the matching command inside the configured builder. `CANDIDATE` is the path printed by an ARM build or a production workflow. Both builds must include the fixed Ports suite.
 
 ```sh
 podman exec -e RC_HANDHELD_PASSWORD rerac-handheld-device python3 -B tools/handheld/workflow.py render CANDIDATE

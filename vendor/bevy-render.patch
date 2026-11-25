@@ -493,23 +493,60 @@ index 4af5a7f..92ecda0 100644
 +    }
  }
 diff --git a/vendor/bevy-render/src/view/mod.rs b/vendor/bevy-render/src/view/mod.rs
-index ddabb60..213084a 100644
 --- a/vendor/bevy-render/src/view/mod.rs
 +++ b/vendor/bevy-render/src/view/mod.rs
-@@ -712,6 +712,12 @@ pub struct ViewTarget {
+@@ -692,6 +692,11 @@
+     pub offset: u32,
+ }
+
++/// Keep the stored multisample color for a later camera that shares the
++/// attachment and resolves it. This view must have no resolved-color readers.
++#[derive(Component, ExtractComponent, Clone, Copy)]
++pub struct DeferMsaaResolve;
++
+ #[derive(Component, Clone)]
+ pub struct ViewTarget {
+     main_textures: MainTargetTextures,
+@@ -701,6 +706,7 @@
+     main_texture: Arc<AtomicUsize>,
+     /// The final output attachment this view will present to, if available.
+     out_texture: Option<OutputColorAttachment>,
++    defer_msaa_resolve: bool,
+     /// Color space of values stored in the main texture (for blit conversion to output)
+     pub compositing_space: Option<CompositingSpace>,
+ }
+@@ -711,6 +717,12 @@
+ /// [`OutputColorAttachment`] to this resource before [`prepare_view_targets`] is called.
  #[derive(Resource, Default, Deref, DerefMut)]
  pub struct ViewTargetAttachments(HashMap<NormalizedRenderTarget, OutputColorAttachment>);
- 
++
 +/// Explicitly nominated image targets that may double as their main color texture.
 +/// Callers must refresh this map before `prepare_view_targets`. Only full-size,
 +/// single-sample, replace-only camera groups with matching formats are eligible.
 +#[derive(Resource, Default, Deref, DerefMut)]
 +pub struct ViewTargetImageAliases(HashMap<NormalizedRenderTarget, CachedTexture>);
-+
+
  pub struct PostProcessWrite<'a> {
      pub source: &'a TextureView,
-     pub source_texture: &'a Texture,
-@@ -924,6 +930,21 @@ impl ViewTarget {
+@@ -823,11 +835,15 @@
+
+     /// Retrieve this target's main texture's color attachment.
+     pub fn get_color_attachment(&self) -> RenderPassColorAttachment<'_> {
+-        if self.main_texture.load(Ordering::SeqCst) == 0 {
++        let mut attachment = if self.main_texture.load(Ordering::SeqCst) == 0 {
+             self.main_textures.a.get_attachment()
+         } else {
+             self.main_textures.b.get_attachment()
+-        }
++        };
++        if self.defer_msaa_resolve {
++            attachment.resolve_target = None;
++        }
++        attachment
+     }
+
+     /// Retrieve this target's "unsampled" main texture's color attachment.
+@@ -924,6 +940,21 @@
          &self,
          clear_color: Option<LinearRgba>,
      ) -> Option<RenderPassColorAttachment<'_>> {
@@ -531,10 +568,10 @@ index ddabb60..213084a 100644
          self.out_texture
              .as_ref()
              .map(|t| t.get_attachment(clear_color))
-@@ -1196,10 +1217,13 @@ type MainTextureKey = (
+@@ -1196,10 +1227,13 @@
      Msaa,
  );
- 
+
 +type PreviousImageTarget = (CachedTexture, CachedTexture, Arc<AtomicUsize>);
 +
  pub fn prepare_view_targets(
@@ -545,8 +582,11 @@ index ddabb60..213084a 100644
      mut texture_cache: ResMut<TextureCache>,
      cameras: Query<(
          Entity,
-@@ -1209,7 +1233,9 @@ pub fn prepare_view_targets(
+@@ -1207,14 +1241,17 @@
+         &ExtractedView,
+         &CameraMainTextureUsages,
          &Msaa,
++        Has<DeferMsaaResolve>,
      )>,
      view_target_attachments: Res<ViewTargetAttachments>,
 +    image_aliases: Option<Res<ViewTargetImageAliases>>,
@@ -554,8 +594,14 @@ index ddabb60..213084a 100644
 +    mut previous_image_targets: Local<HashMap<MainTextureKey, PreviousImageTarget>>,
  ) {
      main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
- 
-@@ -1257,6 +1283,9 @@ pub fn prepare_view_targets(
+
+     let mut textures = <HashMap<_, _>>::default();
+-    for (entity, camera, view, texture_usage, msaa) in cameras.iter() {
++    for (entity, camera, view, texture_usage, msaa, defer_msaa_resolve) in cameras.iter() {
+         let Some(target_size) = camera.physical_target_size else {
+             // If we don't have a target size, we can't create the main texture and have to bail
+             commands.entity(entity).try_remove::<ViewTarget>();
+@@ -1257,6 +1294,9 @@
              *msaa,
          );
          let (a, b, sampled, main_texture) = textures.entry(key.clone()).or_insert_with(|| {
@@ -565,7 +611,7 @@ index ddabb60..213084a 100644
              let descriptor = TextureDescriptor {
                  label: None,
                  size: target_size.to_extents(),
-@@ -1264,20 +1293,60 @@ pub fn prepare_view_targets(
+@@ -1264,20 +1304,60 @@
                  sample_count: 1,
                  dimension: TextureDimension::D2,
                  format: main_texture_format,
@@ -594,7 +640,7 @@ index ddabb60..213084a 100644
 +                }
 +                // A camera with automatic/alpha output would composite against
 +                // its own destination. Fall back for the entire shared target.
-+                let replace_only = cameras.iter().all(|(_, other, other_view, other_usage, other_msaa)| {
++                let replace_only = cameras.iter().all(|(_, other, other_view, other_usage, other_msaa, _)| {
 +                    if other.target.as_ref() != Some(target) { return true; }
 +                    other.viewport.is_none()
 +                        && other.compositing_space.is_none()
@@ -629,7 +675,7 @@ index ddabb60..213084a 100644
              let b = texture_cache.get(
                  &render_device,
                  TextureDescriptor {
-@@ -1305,7 +1374,7 @@ pub fn prepare_view_targets(
+@@ -1305,7 +1385,7 @@
              };
              // re-use the same atomics frame to frame for views with the same main texture
              // to ensure post process writes persist through msaa writeback
@@ -638,7 +684,7 @@ index ddabb60..213084a 100644
                  Entry::Occupied(e) => e
                      .get()
                      .upgrade()
-@@ -1316,6 +1385,27 @@ pub fn prepare_view_targets(
+@@ -1316,6 +1396,27 @@
                      arc
                  }
              };
@@ -665,10 +711,16 @@ index ddabb60..213084a 100644
 +            }
              (a, b, sampled, main_texture)
          });
- 
-@@ -1333,4 +1423,5 @@ pub fn prepare_view_targets(
+
+@@ -1330,7 +1431,10 @@
+             main_textures,
+             main_texture_format,
+             out_texture: out_attachment.cloned(),
++            defer_msaa_resolve: defer_msaa_resolve
++                && matches!(camera.output_mode, bevy_camera::CameraOutputMode::Skip),
              compositing_space: camera.compositing_space,
          });
      }
+-}
 +    previous_image_targets.retain(|key, _| textures.contains_key(key));
- }
++}

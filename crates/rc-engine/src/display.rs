@@ -183,6 +183,9 @@ impl DisplaySettings {
         if let Some(f) = crate::render_settings::load_key("fullscreen") { s.fullscreen = f.trim() == "1"; }
         if let Some(r) = std::env::var("RC_RESOLUTION").ok().as_deref().and_then(Resolution::parse) { s.resolution = r; }
         if let Ok(f) = std::env::var("RC_FULLSCREEN") { s.fullscreen = f.trim() == "1"; }
+        if crate::ports_play::active() {
+            s.resolution = Resolution::Height(crate::ports_play::RENDER_HEIGHT);
+        }
         s
     }
 
@@ -355,7 +358,7 @@ fn refresh_resized_targets(images: Res<Assets<Image>>, mut cams: Query<(&Camera,
 
 /// F11: fullscreen on / off (saved).
 fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<DisplaySettings>) {
-    if !keys.just_pressed(KeyCode::F11) { return; }
+    if !keys.just_pressed(KeyCode::F11) || crate::ports_play::active() { return; }
     settings.fullscreen = !settings.fullscreen;
     settings.save();
 }

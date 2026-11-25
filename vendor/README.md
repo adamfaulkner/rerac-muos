@@ -157,11 +157,16 @@ ReRAC nominates only its native 640×480 GameFrame when
 `direct_present::tests::native_frame_alias_preserves_load_flip_and_capture`
 test covers retained pixels, A/fallback transitions, postprocess B and capture.
 
+`DeferMsaaResolve` lets a camera with skip output retain its multisample color
+attachment for the next camera. The fixed Ports sky camera uses it because
+the world camera loads the same samples and resolves the composed scene.
+
 The native GLES program cache is opt-in through
 `WGPU_GLES_PROGRAM_CACHE_DIR`. It stores driver-linked program binaries with
 exact generated-source/stage/link-binding/driver identity, bounded to128MiB.
 Restores rebuild Naga reflection and run ordinary post-link resource mapping;
 rejected or corrupt entries fall back to compilation. Writes are atomic and
 cache hits do not rewrite files. `gles.patch` includes the implementation.
-Handheld interactive play selects the managed SD2 directory; automated runs
-require an explicit cache path. See the shader-cache population report.
+Ports play and the handheld scene suites share the managed SD2 directory.
+Other automated runs can select an explicit cache path. See the shader-cache
+population report.

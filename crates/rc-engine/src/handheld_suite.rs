@@ -21,10 +21,16 @@ enum Mode {
     Train,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Instrumentation {
+    Production,
+    Light,
+    Full,
+}
+
 struct Config {
     mode: Mode,
-    intervals: bool,
-    full: bool,
+    instrumentation: Instrumentation,
     seconds: u64,
     levels: Vec<u32>,
 }
@@ -42,9 +48,10 @@ impl Config {
             "train" => Mode::Train,
             _ => anyhow::bail!("unknown suite mode"),
         };
-        let intervals = match *instrumentation {
-            "production" => false,
-            "light" | "full" => true,
+        let instrumentation = match *instrumentation {
+            "production" => Instrumentation::Production,
+            "light" => Instrumentation::Light,
+            "full" => Instrumentation::Full,
             _ => anyhow::bail!("unknown suite instrumentation"),
         };
         let seconds = seconds.parse()?;
@@ -55,9 +62,9 @@ impl Config {
         anyhow::ensure!(levels.iter().enumerate().all(|(i, level)| !levels[..i].contains(level)),
             "duplicate level in suite");
         anyhow::ensure!(mode != Mode::Traverse || levels.len() == 1, "traverse requires exactly one planet");
-        anyhow::ensure!(mode != Mode::Train || !intervals, "training requires production instrumentation");
-        anyhow::ensure!(mode != Mode::Glitches || intervals, "glitch detection requires light or full instrumentation");
-        Ok(Self { mode, intervals, full: *instrumentation == "full", seconds, levels })
+        anyhow::ensure!(mode != Mode::Train || instrumentation == Instrumentation::Production, "training requires production instrumentation");
+        anyhow::ensure!(mode != Mode::Glitches || instrumentation != Instrumentation::Production, "glitch detection requires light or full instrumentation");
+        Ok(Self { mode, instrumentation, seconds, levels })
     }
 
     fn burst(&self) -> usize {
@@ -77,11 +84,11 @@ static SCRIPT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(||
 
 pub(crate) fn requested() -> bool { SCRIPT.is_some() }
 
-pub(crate) fn full_diagnostics() -> Option<bool> {
-    static FULL: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        SCRIPT.as_deref().map(|script| Config::parse(script).is_ok_and(|config| config.full))
+pub(crate) fn instrumentation() -> Option<Instrumentation> {
+    static INSTRUMENTATION: std::sync::LazyLock<Option<Instrumentation>> = std::sync::LazyLock::new(|| {
+        SCRIPT.as_deref().and_then(|script| Config::parse(script).ok().map(|config| config.instrumentation))
     });
-    *FULL
+    *INSTRUMENTATION
 }
 
 const THUMB_WIDTH: u32 = 128;
@@ -385,7 +392,9 @@ fn run(
             }
             Phase::Measure(mut timing) => {
                 timing.frames += 1;
-                if suite.config.intervals { timing.ms.push(now.duration_since(timing.last).as_secs_f64() * 1000.0); }
+                if suite.config.instrumentation != Instrumentation::Production {
+                    timing.ms.push(now.duration_since(timing.last).as_secs_f64() * 1000.0);
+                }
                 timing.last = now;
                 if now.duration_since(timing.start).as_secs_f64() < suite.config.seconds as f64 {
                     return Ok(Phase::Measure(timing));

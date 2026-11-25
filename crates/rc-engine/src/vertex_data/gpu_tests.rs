@@ -337,7 +337,7 @@ fn check_integer_updates(texture_slots: u8) {
         ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
     }, uniform_layout_entry(1, ShaderStages::VERTEX), uniform_layout_entry(5, ShaderStages::VERTEX)] });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-    for samples in [1, 4] {
+    for (samples, defer_first_resolve) in [(1, false), (4, false), (4, true)] {
     let format = if samples == 1 { wgpu::TextureFormat::Rgba8Uint } else { wgpu::TextureFormat::Rgba8Unorm };
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("exact vertex texture readback"), layout: Some(&pipeline_layout),
@@ -446,7 +446,8 @@ fn check_integer_updates(texture_slots: u8) {
             // not drawn again across a real command-buffer state reset.
             // This also exercises the native ES FBO cache and resolve path.
             let load = if initial { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
-            let attachments = [Some(wgpu::RenderPassColorAttachment { view: multisampled_view.as_ref().unwrap_or(&target_view), depth_slice: None, resolve_target: multisampled_view.as_ref().map(|_| &target_view), ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })];
+            let resolve_target = multisampled_view.as_ref().filter(|_| !initial || !defer_first_resolve).map(|_| &target_view);
+            let attachments = [Some(wgpu::RenderPassColorAttachment { view: multisampled_view.as_ref().unwrap_or(&target_view), depth_slice: None, resolve_target, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })];
             let commands = if initial { &mut first_encoder } else { &mut encoder };
             let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, ..Default::default() });
             pass.set_pipeline(&pipeline);
@@ -494,7 +495,7 @@ fn check_integer_updates(texture_slots: u8) {
     println!("actor normal uniform: all 256 packed pairs, both lanes and maximal-index zero bounds passed");
     println!("framebuffer reuse: second pass preserves untouched pixels with exact readback");
     }
-    println!("framebuffer resolve: exact two-pass words with 1x integer and 4x normalized attachments");
+    println!("framebuffer resolve: exact two-pass words with 1x integer, 4x normalized and deferred 4x resolves");
     println!("transfer reset boundary: dirty scissor, intervening uploads and mixed draw/readback preserve exact pixels");
 }
 

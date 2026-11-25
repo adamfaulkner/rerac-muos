@@ -127,6 +127,7 @@ mod world_lights;
 mod render_compat;
 #[cfg(any(feature = "vertex-data-textures", test))]
 mod handheld_profile;
+mod ports_play;
 mod handheld_suite;
 mod render_data;
 #[cfg(feature = "vertex-data-textures")]
@@ -158,7 +159,6 @@ struct ScreenshotRequest {
 }
 
 fn main() -> anyhow::Result<AppExit> {
-    shader_cache::configure();
     input_map::install_sdl_mappings();
     crash_log::install();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -167,8 +167,10 @@ fn main() -> anyhow::Result<AppExit> {
     }
     // `--version-json` exits here; a missing or wrong data folder exits with a clear error (crate::disc_source).
     let root = disc_source::startup();
+    let _fixed_ports_play = ports_play::configure();
+    shader_cache::configure(_fixed_ports_play);
     #[cfg(feature = "vertex-data-textures")]
-    handheld_profile::configure(std::path::Path::new(&asset_dir()))?;
+    handheld_profile::configure(std::path::Path::new(&asset_dir()), _fixed_ports_play)?;
     #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
     heap_reclaim::configure_allocator()?;
     let initial_window_size = display::startup_window_size()?;

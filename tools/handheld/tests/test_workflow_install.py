@@ -25,7 +25,7 @@ class SelectionInstallerTests(unittest.TestCase):
         candidate = b'new executable bytes'
         digest = hashlib.sha256(candidate).hexdigest()
         config = {'request': {'executable': old, 'executable_sha256': '3' * 64,
-                              'game': {'performance': {'aa': 'original'}}},
+                              'game': {'level': 0}},
                   'controller': 'existing controller'}
         unchanged = {
             'settings.toml': b'resolution = original\n', 'rerac_port.py': b'existing launcher\n',

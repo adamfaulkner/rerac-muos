@@ -48,12 +48,13 @@ use crate::tfrag_render::game_to_bevy;
 use anyhow::{Context, Result};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
-use bevy::camera::{Camera3dDepthLoadOp, CameraOutputMode, ClearColorConfig};
+use bevy::camera::{Camera3dDepthLoadOp, CameraOutputMode, ClearColorConfig, MsaaWriteback};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::{MeshVertexBufferLayoutRef, PrimitiveTopology};
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
+use bevy::render::{extract_component::ExtractComponentPlugin, view::DeferMsaaResolve};
 use bevy::render::render_resource::{
     AsBindGroup, BlendState, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension,
     TextureFormat,
@@ -244,6 +245,9 @@ pub struct SkyRenderPlugin;
 
 impl Plugin for SkyRenderPlugin {
     fn build(&self, app: &mut App) {
+        if crate::ports_play::active() {
+            app.add_plugins(ExtractComponentPlugin::<DeferMsaaResolve>::default());
+        }
         app.add_plugins(MaterialPlugin::<SkyMaterial>::default())
             .add_systems(crate::level_switch::LevelStartup, spawn_sky)
             .add_systems(crate::level_switch::LevelPostStartup, main_camera_loads)
@@ -285,7 +289,7 @@ fn spawn_sky(
     let (order, n_tris, star_order) = (s.order, s.triangles, s.star_order);
     let has_dome = ls.sky.shells.iter().any(|s| !s.textured());
     let clear_first_frame_only = level_zeroes_clear_flag(ls.level);
-    commands.spawn((
+    let mut sky_camera = commands.spawn((
         Camera3d { depth_load_op: Camera3dDepthLoadOp::Clear(0.0), ..default() },
         // First frame: the loader's clear_screen = 1 clears to the level background (the ClearColor resource).
         Camera { order: -1, clear_color: ClearColorConfig::Default, output_mode: CameraOutputMode::Skip, ..default() },
@@ -297,6 +301,11 @@ fn spawn_sky(
         // Same MSAA as the main camera (crate::render_settings): the main pass loads this pass's depth.
         crate::render_settings::WorldCamera,
     ));
+    if crate::ports_play::active() {
+        // The world camera loads this attachment and resolves the composed
+        // scene. The sky camera's Skip output has no resolved-color consumer.
+        sky_camera.insert(DeferMsaaResolve);
+    }
     let desc = |r: &ShellRotation| format!("shell {} period {} ×{}{}", r.shell, r.period, r.mul, if r.ry != 0.0 { format!(" Ry {}", r.ry) } else { String::new() });
     println!(
         "sky: {} shells ({} gouraud), {} draws, {} triangles, {} textures; rotating: [{}]{}; frame clear: {}",
@@ -522,10 +531,17 @@ fn sky_atlas(ls: &LevelSky, images: &mut Assets<Image>) -> Option<(Handle<Image>
 /// sky camera's output (module doc, "Output").
 fn main_camera_loads(
     sky_cam: Query<(), With<SkyCamera>>,
-    mut cams: Query<(&mut Camera, &mut Camera3d), Without<SkyCamera>>,
+    mut cams: Query<(&mut Camera, &mut Camera3d, Has<crate::render_settings::WorldCamera>), Without<SkyCamera>>,
 ) {
-    if sky_cam.is_empty() { return; }
-    for (mut cam, mut c3d) in &mut cams {
+    let has_sky = !sky_cam.is_empty();
+    let fixed_ports = crate::ports_play::active();
+    for (mut cam, mut c3d, world) in &mut cams {
+        if fixed_ports && world {
+            // These cameras share the stored multisample attachment. The Ports
+            // sky pass leaves its samples intact for the world camera to load.
+            cam.msaa_writeback = if has_sky { MsaaWriteback::Off } else { MsaaWriteback::Auto };
+        }
+        if !has_sky { continue; }
         cam.clear_color = ClearColorConfig::None;
         cam.output_mode = CameraOutputMode::Write { blend_state: Some(BlendState::REPLACE), clear_color: ClearColorConfig::None };
         c3d.depth_load_op = Camera3dDepthLoadOp::Load;

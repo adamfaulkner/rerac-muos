@@ -8,6 +8,7 @@ from common import write_json
 
 MODES = ('render', 'traverse', 'glitches', 'train')
 PROFILES = ('production', 'light', 'full')
+FIXED_SUITE_CAPABILITY = 'fixed-ports-suite-v1'
 PRESENT = re.compile(r'GLES completed presents: ([0-9.]+)/s;')
 AUDIO_XRUN = re.compile(
     r'^\S+ +ERROR rodio::stream: audio stream error: Buffer underrun/overrun occurred\.$')
@@ -61,8 +62,22 @@ def present_windows(log):
     return {scene: values[1:] for scene, values in windows.items()}
 
 
-def audit(run, output, script, log, *, workload=None, capture_size=None):
+def ports_workload(log):
+    prefix = 'Ports play preset: '
+    records = [line.removeprefix(prefix) for line in log.splitlines() if line.startswith(prefix)]
+    if len(records) != 1:
+        raise ValueError('Suite is missing the engine’s fixed Ports preset')
+    options = dict(part.split('=', 1) for part in records[0].split(', '))
+    width, height = map(int, options['RC_WINDOW_SIZE'].split('x'))
+    return {'width': width, 'height': height, 'aa': options['RC_GFX_ANTI_ALIASING'],
+            'shadows': options['RC_SHADOWS'] == '1', 'audio': options['RC_AUDIO'] == '1',
+            'threads': int(options['RC_THREADS']), 'options': options}
+
+
+def audit(run, output, script, log, *, workload=None):
     mode, instrumentation, duration, levels = parse_script(script)
+    preset = ports_workload(log)
+    capture_size = (preset['width'], preset['height'])
     data = json.loads((output / 'performance.json').read_text())
     if ((data.get('schema'), data.get('kind'), data.get('levels')) != (1, 'rerac-handheld-suite', levels)
             or type(data.get('pid')) is not int or data['pid'] <= 0):
@@ -94,8 +109,7 @@ def audit(run, output, script, log, *, workload=None, capture_size=None):
         if mode != 'train':
             visual = scene['visual']
             if (visual['tile'] != index or visual['frames'] != (8 if mode == 'glitches' else 1)
-                    or visual['width'] <= 0 or visual['height'] <= 0
-                    or (capture_size and (visual['width'], visual['height']) != capture_size)
+                    or (visual['width'], visual['height']) != capture_size
                     or len(visual['adjacent_rgb_delta']) != visual['frames'] - 1):
                 raise ValueError('Missing or invalid suite readback')
             triplet = visual.get('triplet_tiles')
@@ -121,7 +135,8 @@ def audit(run, output, script, log, *, workload=None, capture_size=None):
         convert_sheet(run, output, 'suite-flashes', len(flash_tiles))
     result = {
         'schema': 1, 'mode': mode, 'instrumentation': instrumentation, 'seconds': duration,
-        'levels': levels, 'engine_pid': data['pid'], 'workload': workload or {}, 'scenes': scenes,
+        'levels': levels, 'engine_pid': data['pid'], 'workload': {**(workload or {}), **preset},
+        'scenes': scenes,
         'visual_review': [[s['level'], s['scene']] for s in scenes if s.get('visual', {}).get('review')],
         'slow_scenes': [[s['level'], s['scene']] for s in scenes if s['review_slow']],
     }
@@ -147,13 +162,20 @@ def compare(baseline, candidate):
     before, after = baseline['scenes'], candidate['scenes']
     if len(before) != len(after):
         raise ValueError('Route lengths differ')
+    def p25_fps(scene):
+        rates = sorted(1000 / ms for ms in scene['frame_intervals_ms'])
+        return rates[math.ceil(len(rates) / 4) - 1]
+
     rows = []
     for a, b in zip(before, after):
         if any(a[k] != b[k] for k in ('level', 'scene', 'anchor')):
             raise ValueError('Route anchors differ')
         change = b['p95_ms'] - a['p95_ms']
+        slow_fps_before, slow_fps_after = p25_fps(a), p25_fps(b)
         rows.append({'level': a['level'], 'scene': a['scene'], 'p95_ms_before': a['p95_ms'],
                      'p95_ms_after': b['p95_ms'], 'p95_ms_change': change,
+                     'p25_fps_before': slow_fps_before, 'p25_fps_after': slow_fps_after,
+                     'p25_fps_change': slow_fps_after - slow_fps_before,
                      'game_hz_before': a['game_hz'], 'game_hz_after': b['game_hz'],
                      'present_windows_before': a['egl_presents_per_second'],
                      'present_windows_after': b['egl_presents_per_second'],

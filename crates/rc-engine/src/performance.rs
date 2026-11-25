@@ -11,13 +11,18 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub fn enabled() -> bool { std::env::var_os("RC_PERF_SECONDS").is_some() }
+use crate::handheld_suite::{self, Instrumentation};
+
+pub fn enabled() -> bool {
+    handheld_suite::instrumentation().map_or_else(|| std::env::var_os("RC_PERF_SECONDS").is_some(),
+        |instrumentation| instrumentation != Instrumentation::Production)
+}
 
 // FPS, successful presents and actual game ticks remain measured independently.
 // Detailed per-system clocks/marker schedules are optional instrumentation;
 // ordinary play does not install them. Full-system profiling implies them.
 pub(crate) fn diagnostics_enabled() -> bool {
-    if let Some(full) = crate::handheld_suite::full_diagnostics() { return enabled() && full; }
+    if let Some(instrumentation) = handheld_suite::instrumentation() { return instrumentation == Instrumentation::Full; }
     enabled() && (std::env::var("RC_CPU_DIAGNOSTICS").as_deref() != Ok("0")
         || std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() == Ok("1"))
 }

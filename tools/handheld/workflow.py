@@ -17,15 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))
 from common import PROFILE, REPO, new_run, require_container, run_logged, sha256, source_state, write_json
 from contract import load_profile
 from main import ssh_argv
-from suite_report import PROFILES, compare, make_script
+from suite_report import FIXED_SUITE_CAPABILITY, PROFILES, compare, make_script
 
 LAB = REPO / 'work/handheld'
 CONFIG = LAB / 'workflow.json'
-SUITE_CAPABILITY = 'handheld-suite-v1'
 PRODUCTION_FLAGS = ['--vertex-data-textures', '--thin-lto']
-# Train on different geometry, actors, water and effects without using a single
-# potentially memory-heavy level as the only profile input.
-TRAINING_PASSES = ((1, 7), (5, 11))
+# Use independent processes to keep transition peaks out of trainer memory.
+TRAINING_PASSES = ((1,), (7,), (5,), (11,))
 
 
 def read(path):
@@ -170,22 +168,14 @@ main()
 """
         self.remote(source, run / f'{label}.json', timeout=180)
 
-    def run_suite(self, run, stage, mode, levels, *, seconds, instrumentation,
-                  height=480, threads=0, label='suite'):
+    def run_suite(self, run, stage, mode, levels, *, seconds, instrumentation, label='suite'):
         script = make_script(mode, instrumentation, seconds, levels)
         # Bound the owned native application independently of measured windows.
         limit = suite_deadline(mode, levels, seconds)
-        env = {**self.env, 'RERAC_HANDHELD_PLAY_SCRIPT': script, 'RERAC_HANDHELD_AUDIO': '1'}
-        if mode == 'train':
-            env['RERAC_HANDHELD_PGO_TRAINING'] = '1'
-        if instrumentation == 'full':
-            env['RERAC_HANDHELD_WHOLE_SYSTEM_TIMINGS'] = '1'
+        env = {**self.env, 'RERAC_HANDHELD_PLAY_SCRIPT': script}
         args = ['--candidate', stage, '--runtime-candidate', self.runtime, '--reference', self.runtime_reference,
                 '--data-reference', self.data_reference, '--exploratory-session', self.config['session'],
-                '--level', levels[0], '--performance-seconds', limit,
-                '--render-height', height, '--threads', threads, '--disable-aa']
-        if instrumentation == 'full':
-            args.append('--cpu-diagnostics')
+                '--level', levels[0], '--performance-seconds', limit]
         result = lane(run, 'device-game-pass-' + label, args, environment=env, timeout=940 + limit)
         receipt = read(result / 'suite.json')
         print(f'{len(receipt["scenes"])} scenes across {len(receipt["levels"])} planets · '
@@ -226,8 +216,8 @@ def suite_deadline(mode, levels, seconds):
 
 
 def check_suite_candidate(stage):
-    if SUITE_CAPABILITY not in read(stage / 'build-info.json').get('capabilities', []):
-        raise ValueError('Build a candidate containing the handheld suite first')
+    if FIXED_SUITE_CAPABILITY not in read(stage / 'build-info.json').get('capabilities', []):
+        raise ValueError('Build a candidate containing the fixed Ports suite first')
 
 
 def production(device, run):
@@ -284,12 +274,17 @@ def install(device, run, source):
             or read(abi / 'result.json').get('passed') is not True
             or read(abi / 'abi-results.json')['candidate_manifest_sha256'] != manifest['candidate_manifest_sha256']):
         raise ValueError('Installation requires a verified production run')
+    check_suite_candidate(stage)
     selection = device.publish(run, stage)
     smoke = device.run_suite(run, stage, 'render', [1], seconds=5, instrumentation='light', label='install-smoke')
     if read(smoke / 'suite.json')['visual_review']:
         raise ValueError(f'Production smoke flagged a capture for review. See {smoke / "suite.json"}')
     payload = {'expected_executable': selection['previous'], 'executable': selection['executable'],
                'sha256': selection['sha256'], 'preserve_settings': True}
+    if 'fixed-ports-play-v1' in read(stage / 'build-info.json')['capabilities']:
+        packaging = stage / 'ports'
+        payload.update(launcher=(packaging / 'rerac_port.py').read_text(),
+                       readme=(packaging / 'README.md').read_text())
     source_code = (REPO / 'packaging/portmaster/update_native_install.py').read_text()
     source_code = "globals()['__name__'] = 'selection_update'\n" + source_code
     receipt = run / 'install-receipt.json'
@@ -367,12 +362,10 @@ def main():
             test.add_argument('--levels', type=int, nargs='+', default=list(range(19)))
         test.add_argument('--instrumentation', choices=PROFILES, default='light')
         test.add_argument('--seconds', type=int, default=6 if name == 'render' else 4)
-        test.add_argument('--height', type=int, choices=(480, 416, 360, 300, 240, 192, 160), default=480)
-        test.add_argument('--threads', type=int, choices=range(5), default=0)
     pair = sub.add_parser('compare', help='Compare two matched lightweight suite.json reports')
     pair.add_argument('baseline', type=Path)
     pair.add_argument('candidate', type=Path)
-    sub.add_parser('production', help='Build, train twice on the handheld, merge and build with PGO')
+    sub.add_parser('production', help='Build, train on the handheld, merge and build with PGO')
     installer = sub.add_parser('install', help='Publish, run an isolated smoke, then switch the existing Ports entry')
     installer.add_argument('production_run', type=Path)
     args = parser.parse_args()
@@ -405,7 +398,7 @@ def main():
             suite_deadline(args.action, levels, args.seconds)
             device.publish(run, stage)
             device.run_suite(run, stage, args.action, levels, seconds=args.seconds,
-                             instrumentation=args.instrumentation, height=args.height, threads=args.threads)
+                             instrumentation=args.instrumentation)
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@ import os
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,21 @@ import client
 
 
 class ClientEnvironment(unittest.TestCase):
+    def test_ports_launcher_replaces_legacy_play_settings(self):
+        launcher = Path(__file__).resolve().parents[3] / 'packaging/portmaster/rerac_port.py'
+        play_game = runpy.run_path(str(launcher))['play_game']
+        old = {'dataset': '/test-data', 'level': 6,
+               'performance': {'height': 192, 'shadows': True, 'cpu_diagnostics': True}}
+        game = play_game(old)
+        self.assertEqual(game['level'], 0)
+        self.assertEqual(game['dataset'], old['dataset'])
+        self.assertEqual(game['performance']['height'], 480)
+        self.assertFalse(game['performance']['shadows'])
+        self.assertNotIn('cpu_diagnostics', game['performance'])
+        self.assertTrue(game['performance']['tie_cap_planets'])
+        self.assertEqual(client.play_environment(game, '/tmp/session', '2')['RC_THREADS'], '1')
+        self.assertEqual(old['performance']['height'], 192)
+
     def test_muos_face_buttons_match_playstation_positions(self):
         fields = dict(field.split(':', 1) for field in client.MUOS_GILRS_MAPPING.split(',')[2:] if ':' in field)
         self.assertEqual({key: fields[key] for key in ('a', 'b', 'x', 'y')},

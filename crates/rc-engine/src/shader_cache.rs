@@ -75,11 +75,11 @@ fn sweep(cache: Res<PipelineCache>, server: Res<AssetServer>, mut seen: Local<us
     }
 }
 
-/// Called before Bevy starts worker threads. Native handheld play uses one
-/// managed SD2 caches; automated runs must explicitly opt into cache paths.
-pub fn configure() {
+/// Called before Bevy starts worker threads. Ports and its handheld suites
+/// share the managed SD2 caches.
+pub fn configure(_fixed_ports_play: bool) {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    if std::env::var("RC_SAVE_DIR").is_ok_and(|v| !v.is_empty() && v != "0")
+    if (_fixed_ports_play || std::env::var("RC_SAVE_DIR").is_ok_and(|v| !v.is_empty() && v != "0"))
         && std::fs::read_to_string("/proc/mounts").is_ok_and(|text| text.lines().any(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
             fields.get(1) == Some(&"/mnt/sdcard") && fields.get(3).is_some_and(|v| v.split(',').any(|v| v == "rw"))

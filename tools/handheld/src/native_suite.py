@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 
 from common import REPO, new_run, require_container, run_logged, sha256, source_state, write_json
-from render import check_quality
 from runner import readonly_mount
 from suite_report import PROFILES, audit, make_script
 
@@ -74,27 +73,21 @@ def run_suite(run, args, script, first_level, timeout):
     binary = build(run, args.release)
     profile = 'release' if args.release else 'dev'
     full = args.instrumentation == 'full'
-    quality = {'height': args.height, 'aa': 'off', 'shadows': True, 'threads': args.threads}
     # Own the display and clear experimental overrides to keep repeat runs comparable.
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(('RC_', 'RERAC_', 'WGPU_', 'MESA_', 'LIBGL_', 'GALLIUM_', 'EGL_', 'SDL_'))}
     env.update(RC_DATA_DIR='/game-data', RC_EXTRACTED='/game-data', RC_SETTINGS_FILE='0', RC_SAVE_DIR='0',
-               RC_CACHE='0', RC_FRONTEND='0', RC_SCENE='0', RC_AUDIO='0', RC_CAPTURE_WINDOW='1',
-               RC_WINDOW_SIZE='640x480', RC_ASPECT='4:3', RC_LEVEL=str(first_level),
-               RC_RESOLUTION='window' if args.height == 480 else str(args.height),
-               RC_GFX_ANTI_ALIASING='off', RC_SHADOWS='1', RC_THREADS=str(args.threads),
-               RC_PERF_SECONDS='10', RC_PERF_REPORT=str(run / 'performance.json'),
-               RC_PLAY_SCRIPT=script, RC_PIPELINE_SYNC='1', RC_NOVSYNC='1', RC_FRAME_CAP='0',
-               RC_WHOLE_SYSTEM_TIMINGS=str(int(full)), RC_CPU_DIAGNOSTICS=str(int(full)),
-               WGPU_GLES_COMMAND_TIMINGS=str(int(full)),
-               WGPU_BACKEND='gl', MESA_GL_VERSION_OVERRIDE='3.2', RERAC_TEST_HANDHELD_LIFECYCLE='1',
+               RC_CACHE='0', RC_FRONTEND='0', RC_SCENE='0', RC_CAPTURE_WINDOW='1',
+               RC_LEVEL=str(first_level),
+               RC_PERF_REPORT=str(run / 'performance.json'), RC_PLAY_SCRIPT=script,
+               WGPU_GLES_PROGRAM_CACHE_DIR=str(run.parent / 'native-suite-gl-programs'),
+               MESA_GL_VERSION_OVERRIDE='3.2', RERAC_TEST_HANDHELD_LIFECYCLE='1',
+               RERAC_VALIDATION_WIDTH='640', RERAC_VALIDATION_HEIGHT='480',
                RERAC_VALIDATION_LOG=str(run / 'weston.log'),
                RUST_LOG='info,wgpu=warn,wgpu_hal::gles::egl=info,naga=warn')
-    if args.instrumentation != 'production':
-        env['WGPU_GLES_TIMINGS'] = '1'
     argv = ['bash', str(REPO / '.devcontainer/with-validation-display.sh'), str(binary)]
     write_json(run / 'request.json', {'argv': argv, 'program': script, 'binary_sha256': sha256(binary),
-                                     'cargo_profile': profile, 'options': quality, 'timeout_seconds': timeout})
+                                     'cargo_profile': profile, 'timeout_seconds': timeout})
     client_log = run / 'client.log'
     with tempfile.TemporaryDirectory(prefix='rerac-suite-') as runtime:
         env['XDG_RUNTIME_DIR'] = runtime
@@ -102,7 +95,6 @@ def run_suite(run, args, script, first_level, timeout):
     log = client_log.read_text(errors='replace')
     log_audit = renderer_audit(log)
     errors = log_audit['errors']
-    errors.extend(check_quality(log, quality))
     if status:
         errors.append(f'Native suite exited {status}')
     if full and 'performance whole-system timings:' not in log:
@@ -112,9 +104,8 @@ def run_suite(run, args, script, first_level, timeout):
         raise ValueError(' '.join(errors))
     return audit(run, run, script, log, workload={
         'platform': 'native-gles', 'adapter': log_audit['adapter'], 'renderer': log_audit['renderer'],
-        'cargo_profile': profile, 'audio': False, 'game_data': '/game-data',
-        'capture_width': 640, 'capture_height': 480, **quality,
-    }, capture_size=(640, 480))
+        'cargo_profile': profile, 'game_data': '/game-data',
+    })
 
 
 def main(argv):
@@ -128,8 +119,6 @@ def main(argv):
             test.add_argument('--levels', nargs='+', type=int, default=list(range(19)))
         test.add_argument('--seconds', type=int, default=6 if mode == 'render' else 4)
         test.add_argument('--instrumentation', choices=PROFILES, default='light')
-        test.add_argument('--height', type=int, choices=(480, 416, 360, 300, 240, 192, 160), default=480)
-        test.add_argument('--threads', type=int, choices=range(5), default=0)
         test.add_argument('--release', action='store_true', help='Build in release mode for local timing comparisons')
     args = parser.parse_args(argv)
     levels = [args.level] if args.mode == 'traverse' else args.levels

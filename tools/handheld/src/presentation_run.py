@@ -566,6 +566,9 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
             runtime_image_source=str(previous_image))
     if game is not None:
         configuration.update(game=game, memory_limit_bytes=600 * 1024**2)
+        if suite_script.startswith('lab:'):
+            # The suite uses the same SDL surface setup as the Ports launcher.
+            configuration['sdl_settings'] = {'SDL_BLITTER_DISABLED': '1', 'SDL_HQ_SCALER': '0', 'SDL_ROTATION': '0'}
         if request.get('reuse_recorded_inputs') is True:
             configuration['reuse_recorded_inputs'] = True
         if pgo_directory is not None:

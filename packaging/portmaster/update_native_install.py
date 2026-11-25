@@ -83,8 +83,8 @@ def main(payload=None):
             raise RuntimeError('Installed selection changed since preparation')
         config['request']['executable'] = payload['executable']
         config['request']['executable_sha256'] = payload['sha256']
-        performance = config['request']['game']['performance']
-        if not preserve_settings:
+        performance = config['request']['game'].get('performance')
+        if not preserve_settings and performance is not None:
             performance.update(height=480, aa='off', minimal_detail=False, audio=True)
         after = {'installation.json': json.dumps(config, indent=2) + '\n'}
         for key, filename in (('launcher', 'rerac_port.py'), ('readme', 'README.md')):

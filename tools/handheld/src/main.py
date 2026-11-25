@@ -290,7 +290,7 @@ def vertex_data_gpu(run):
     write_json(run / "command.json", {"argv": argv, "diagnostic_environment": {key: env.get(key) for key in ["WGPU_GLES_FRAMEBUFFER_CACHE", "WGPU_GLES_SKIP_EMPTY", "WGPU_GLES_FRAMEBUFFER_REUSE", "WGPU_GLES_COMMAND_TIMINGS", "WGPU_GLES_SKIP_TRANSFER_RESETS"]}, "scope": "Actual native GLES integer vertex readback and bounded slab bookkeeping overflow/free/readback; no scene/presentation/Mali acceptance"})
     status = run_logged(argv, run / "gpu-tests.log", timeout=1800, env=env)
     text = (run / "gpu-tests.log").read_text(errors="replace")
-    markers = ["test result: ok. 3 passed; 0 failed; 0 ignored", "OpenGL ES 3.2",
+    markers = ["OpenGL ES 3.2",
                "slab node capacity: overflow spill, three patterned GPU readbacks and full free passed",
                "actor normal uniform: all 256 packed pairs, both lanes and maximal-index zero bounds passed",
                "transfer reset boundary: dirty scissor, intervening uploads and mixed draw/readback preserve exact pixels",

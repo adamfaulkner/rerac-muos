@@ -1,21 +1,49 @@
 """Regression checks for complete routes, bounded evidence and matched comparisons."""
 
 import base64
+from contextlib import redirect_stderr
 import gzip
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
+import runpy
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
+import native_suite
+from common import REPO
+from game_device import suite_request
 from native_suite import renderer_audit
 from presentation import receive_artifacts
 from suite_report import AUDIO_XRUN, audit, compare, make_script, parse_script, post_measurement_xrun
 
 
 class SuiteReportTests(unittest.TestCase):
+    def test_runners_have_no_graphics_override_arguments(self):
+        workflow = runpy.run_path(str(REPO / 'tools/handheld/workflow.py'))['main']
+        for option in ('--height', '--threads', '--aa', '--shadows'):
+            for entry, invocation in ((native_suite.main, ['render', option, '300']),
+                                      (lambda _: workflow(), ['render', 'candidate', option, '300'])):
+                with patch.object(sys, 'argv', ['runner', *invocation]), redirect_stderr(StringIO()) as error:
+                    with self.assertRaises(SystemExit) as stopped:
+                        entry(invocation)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(f'unrecognized arguments: {option}', error.getvalue())
+
+    def test_suite_request_uses_only_transport_fields_and_requested_instrumentation(self):
+        request = suite_request({'seconds': 120, 'play_script': 'lab:render:full:6:5',
+                                 'height': 300, 'threads': 4, 'shadows': True, 'audio': False,
+                                 'terrain_lod1': False, 'async_pipelines': True}, 5)
+        self.assertEqual(request, {'seconds': 120, 'play_script': 'lab:render:full:6:5',
+                                  'height': 480, 'aa': 'off', 'threads': 1, 'shadows': False,
+                                  'audio': True, 'tie_cap_planets': True,
+                                  'cpu_diagnostics': True, 'whole_system_timings': True})
+
     def test_script_validates_workload(self):
         value = make_script('render', 'light', 6, [1, 7, 11])
         self.assertEqual(parse_script(value), ('render', 'light', 6, [1, 7, 11]))
@@ -40,7 +68,9 @@ class SuiteReportTests(unittest.TestCase):
         data = {'schema': 1, 'kind': 'rerac-handheld-suite', 'pid': 97, 'levels': [1, 7],
                 'scenes': [scene(level, index, group * 2 + index)
                            for group, level in enumerate([1, 7]) for index in range(2)]}
-        log = ('handheld suite measurement begin planet=1 scene=0\n'
+        log = ('Ports play preset: RC_WINDOW_SIZE=640x480, RC_GFX_ANTI_ALIASING=4x, '
+               'RC_SHADOWS=0, RC_AUDIO=1, RC_THREADS=1\n'
+               'handheld suite measurement begin planet=1 scene=0\n'
                'GLES completed presents: 8/s;\nGLES completed presents: 25/s;\n'
                'handheld suite measurement end planet=1 scene=0\n')
         with tempfile.TemporaryDirectory() as tmp:
@@ -48,13 +78,15 @@ class SuiteReportTests(unittest.TestCase):
             (run / 'performance.json').write_text(json.dumps(data))
             Image.new('RGB', (128 * 4, 96)).save(run / 'suite-visuals.ppm')
             Image.new('RGB', (128 * 3, 96)).save(run / 'suite-flashes.ppm')
-            result = audit(run, run, 'lab:glitches:light:2:1+7', log, capture_size=(640, 480))
+            result = audit(run, run, 'lab:glitches:light:2:1+7', log)
             self.assertEqual(result['visual_review'], [[1, 1]])
             self.assertEqual(result['scenes'][0]['egl_presents_per_second'], [25.0])
             self.assertEqual(result['engine_pid'], 97)
+            self.assertEqual(result['workload']['aa'], '4x')
+            self.assertTrue(result['workload']['audio'])
             self.assertTrue((run / 'suite-flashes.png').is_file())
             with self.assertRaisesRegex(ValueError, 'invalid suite readback'):
-                audit(run, run, 'lab:glitches:light:2:1+7', log, capture_size=(320, 240))
+                audit(run, run, 'lab:glitches:light:2:1+7', log.replace('640x480', '320x240'))
             data['scenes'].pop()
             (run / 'performance.json').write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, 'every planned scene'):
@@ -75,11 +107,13 @@ class SuiteReportTests(unittest.TestCase):
 
     def test_comparison_rejects_mismatched_anchors_and_flags_slowdowns(self):
         row = {'level': 1, 'scene': 0, 'anchor': [1, 2, 3], 'p95_ms': 30, 'game_hz': 60,
-               'egl_presents_per_second': [32]}
+               'egl_presents_per_second': [32], 'frame_intervals_ms': [20, 40, 25, 20]}
         baseline = {'schema': 1, 'mode': 'render', 'instrumentation': 'light', 'seconds': 6,
                     'levels': [1], 'workload': {'audio': True}, 'scenes': [row]}
-        changed = {**baseline, 'scenes': [{**row, 'p95_ms': 35}]}
-        self.assertTrue(compare(baseline, changed)['scenes'][0]['review_slowdown'])
+        changed = {**baseline, 'scenes': [{**row, 'p95_ms': 35, 'frame_intervals_ms': [50, 20, 25, 20]}]}
+        comparison = compare(baseline, changed)['scenes'][0]
+        self.assertTrue(comparison['review_slowdown'])
+        self.assertEqual(comparison['p25_fps_change'], -5)
         with self.assertRaisesRegex(ValueError, 'anchors differ'):
             compare(baseline, {**changed, 'scenes': [{**row, 'anchor': [2, 2, 3]}]})
 

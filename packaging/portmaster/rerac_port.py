@@ -14,13 +14,22 @@ import sys
 PORT = Path('/mnt/sdcard/rerac/port')
 
 
+def play_game(game):
+    # The installed controller expects the existing capture envelope. The
+    # planet flag lets it locate its meshoptimizer library. Play settings live
+    # in the engine's Ports preset.
+    return {**game, 'level': 0, 'performance': {
+        'seconds': 10, 'height': 480, 'aa': 'off', 'shadows': False,
+        'threads': 1, 'tie_cap_planets': True,
+    }}
+
+
 def main():
     # Never create a directory on SD1 if SD2 is missing.
     mounts = [line.split() for line in Path('/proc/mounts').read_text().splitlines()]
     if not any(row[1] == '/mnt/sdcard' and 'rw' in row[3].split(',') for row in mounts):
         raise RuntimeError('SD2 is not mounted read/write at /mnt/sdcard')
-    protected = [PORT, *PORT.parents, PORT / 'play.lock', PORT / 'settings.toml',
-                 PORT / 'memcard', PORT / 'sessions', PORT / 'brightness.txt',
+    protected = [PORT, *PORT.parents, PORT / 'play.lock', PORT / 'memcard', PORT / 'sessions',
                  PORT / 'installation.json', PORT / 'runtime.squashfs',
                  PORT / 'last-controller.log', PORT / 'last-game.log']
     if any(path.is_symlink() for path in protected):
@@ -36,13 +45,6 @@ def main():
         raise OSError('Could not set the muOS application name')
 
     config = json.loads((PORT / 'installation.json').read_text())
-    settings = PORT / 'settings.toml'
-    # Exclusive creation preserves a player's existing preferences.
-    try:
-        with settings.open('x') as output:
-            output.write('resolution = window\naspect = 4:3\nfullscreen = 1\nanti_aliasing = off\ndetail = reduced\ntextures = original\n')
-    except FileExistsError:
-        pass
     (PORT / 'memcard').mkdir(exist_ok=True)
     sessions = PORT / 'sessions'
     sessions.mkdir(exist_ok=True)
@@ -51,12 +53,10 @@ def main():
     root.mkdir()
     for name in ('runtime', 'tmp/.X11-unix', 'ipc'):
         (root / name).mkdir(parents=True)
-    brightness_file = PORT / 'brightness.txt'
-    brightness = brightness_file.read_text().strip() if brightness_file.exists() else '1'
-    if brightness not in ('0', '1', '2'):
-        raise ValueError('brightness.txt must contain 0, 1, or 2')
     request = dict(config['request'])
-    request.update(root=str(root), interactive=True, brightness=brightness,
+    request.update(root=str(root), interactive=True, brightness='2',
+                   game=play_game(request['game']),
+                   sdl_settings={'SDL_BLITTER_DISABLED': '1', 'SDL_HQ_SCALER': '0', 'SDL_ROTATION': '0'},
                    image=str(PORT / 'runtime.squashfs'), reuse_recorded_inputs=True,
                    memory_limit_bytes=None)
     (root / 'launch-request.json').write_text(json.dumps(request))

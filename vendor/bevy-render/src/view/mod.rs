@@ -692,6 +692,11 @@ pub struct ViewUniformOffset {
     pub offset: u32,
 }
 
+/// Keep the stored multisample color for a later camera that shares the
+/// attachment and resolves it. This view must have no resolved-color readers.
+#[derive(Component, ExtractComponent, Clone, Copy)]
+pub struct DeferMsaaResolve;
+
 #[derive(Component, Clone)]
 pub struct ViewTarget {
     main_textures: MainTargetTextures,
@@ -701,6 +706,7 @@ pub struct ViewTarget {
     main_texture: Arc<AtomicUsize>,
     /// The final output attachment this view will present to, if available.
     out_texture: Option<OutputColorAttachment>,
+    defer_msaa_resolve: bool,
     /// Color space of values stored in the main texture (for blit conversion to output)
     pub compositing_space: Option<CompositingSpace>,
 }
@@ -829,11 +835,15 @@ impl ViewTarget {
 
     /// Retrieve this target's main texture's color attachment.
     pub fn get_color_attachment(&self) -> RenderPassColorAttachment<'_> {
-        if self.main_texture.load(Ordering::SeqCst) == 0 {
+        let mut attachment = if self.main_texture.load(Ordering::SeqCst) == 0 {
             self.main_textures.a.get_attachment()
         } else {
             self.main_textures.b.get_attachment()
+        };
+        if self.defer_msaa_resolve {
+            attachment.resolve_target = None;
         }
+        attachment
     }
 
     /// Retrieve this target's "unsampled" main texture's color attachment.
@@ -1231,6 +1241,7 @@ pub fn prepare_view_targets(
         &ExtractedView,
         &CameraMainTextureUsages,
         &Msaa,
+        Has<DeferMsaaResolve>,
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
     image_aliases: Option<Res<ViewTargetImageAliases>>,
@@ -1240,7 +1251,7 @@ pub fn prepare_view_targets(
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, view, texture_usage, msaa) in cameras.iter() {
+    for (entity, camera, view, texture_usage, msaa, defer_msaa_resolve) in cameras.iter() {
         let Some(target_size) = camera.physical_target_size else {
             // If we don't have a target size, we can't create the main texture and have to bail
             commands.entity(entity).try_remove::<ViewTarget>();
@@ -1316,7 +1327,7 @@ pub fn prepare_view_targets(
                 }
                 // A camera with automatic/alpha output would composite against
                 // its own destination. Fall back for the entire shared target.
-                let replace_only = cameras.iter().all(|(_, other, other_view, other_usage, other_msaa)| {
+                let replace_only = cameras.iter().all(|(_, other, other_view, other_usage, other_msaa, _)| {
                     if other.target.as_ref() != Some(target) { return true; }
                     other.viewport.is_none()
                         && other.compositing_space.is_none()
@@ -1420,6 +1431,8 @@ pub fn prepare_view_targets(
             main_textures,
             main_texture_format,
             out_texture: out_attachment.cloned(),
+            defer_msaa_resolve: defer_msaa_resolve
+                && matches!(camera.output_mode, bevy_camera::CameraOutputMode::Skip),
             compositing_space: camera.compositing_space,
         });
     }

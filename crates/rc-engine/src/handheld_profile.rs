@@ -1,6 +1,6 @@
-//! Immutable candidate renderer tuning, loaded before Bevy starts its threads.
-//! Keep these switches out of user saves/settings and the runtime protocol.
-//! Changing this asset needs a newly frozen candidate, but no renderer rebuild.
+//! Renderer tuning read before Bevy starts its threads. Ports play embeds the
+//! profile in the executable. Lab builds can use the frozen asset and explicit
+//! developer overrides.
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -115,7 +115,7 @@ fn parse(text: &str) -> Result<[bool; OPTIONS.len()]> {
 }
 
 #[cfg(feature = "vertex-data-textures")]
-pub fn configure(assets: &std::path::Path) -> Result<()> {
+pub fn configure(assets: &std::path::Path, ports_play: bool) -> Result<()> {
     let policy = match std::env::var("RC_PLANET_PERFORMANCE_POLICY") {
         Ok(value) => {
             ensure!(std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"),
@@ -128,10 +128,15 @@ pub fn configure(assets: &std::path::Path) -> Result<()> {
         Err(_) => bail!("Invalid planet performance policy encoding"),
     };
     PLANET_POLICY.set(policy).map_err(|_| anyhow::anyhow!("Planet policy already initialized"))?;
-    let path = assets.join("handheld-render.cfg");
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("Cannot read handheld renderer profile {}", path.display()))?;
-    let values = parse(&text).with_context(|| format!("Invalid renderer profile {}", path.display()))?;
+    let (text, source) = if ports_play {
+        (include_str!("../assets/handheld-render.cfg").into(), "compiled Ports profile".into())
+    } else {
+        let path = assets.join("handheld-render.cfg");
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("Cannot read handheld renderer profile {}", path.display()))?;
+        (text, path.display().to_string())
+    };
+    let values = parse(&text).with_context(|| format!("Invalid renderer profile {source}"))?;
     let mut effective = Vec::new();
     for ((key, variable), enabled) in OPTIONS.into_iter().zip(values) {
         // Preserve explicit developer overrides. The owned handheld launcher
@@ -142,7 +147,7 @@ pub fn configure(assets: &std::path::Path) -> Result<()> {
         }
         effective.push(format!("{key}={}", std::env::var(variable).unwrap_or_else(|_| "<non-UTF8>".into())));
     }
-    println!("handheld renderer profile: {}; {}", effective.join(", "), path.display());
+    println!("handheld renderer profile: {}; {source}", effective.join(", "));
     Ok(())
 }
 

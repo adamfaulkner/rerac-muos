@@ -255,9 +255,7 @@ def whole_system_option(performance, exploratory_session, option):
     return {**performance, 'whole_system_timings': True}
 
 
-def device(run, profile, candidate, runtime_candidate, reference, data_reference, ssh_argv, *, level=1, performance=None, exploratory_session=None):
-    performance = play_script_option(performance, exploratory_session,
-        os.environ.get('RERAC_HANDHELD_PLAY_SCRIPT'))
+def diagnostic_options(performance, exploratory_session, level):
     performance = metal_performance_option(performance, exploratory_session,
         os.environ.get('RERAC_HANDHELD_DISABLE_MOBY_METAL'))
     performance = direct_present_option(performance, exploratory_session,
@@ -448,16 +446,45 @@ def device(run, profile, candidate, runtime_candidate, reference, data_reference
     if performance is not None and performance.get('moby_ordinary_prewarm') and (
             level != 15 or not performance.get('moby_translucent_prewarm')):
         raise ValueError('Ordinary moby prewarm requires Quartu and translucent prewarm')
-    performance = whole_system_option(performance, exploratory_session,
+    return whole_system_option(performance, exploratory_session,
         os.environ.get('RERAC_HANDHELD_WHOLE_SYSTEM_TIMINGS'))
+
+
+def suite_request(performance, level):
+    from suite_report import parse_script
+    script = performance['play_script']
+    mode, instrumentation, _, levels = parse_script(script)
+    if level != levels[0]:
+        raise ValueError('The suite must start on its first requested planet')
+    # Older frozen controllers require these envelope fields and use the
+    # planet flag to supply their meshoptimizer library. The engine supplies
+    # the play settings and reports them in the suite log.
+    request = {'seconds': performance['seconds'], 'play_script': script,
+               'height': 480, 'aa': 'off', 'shadows': False, 'threads': 1,
+               'audio': True, 'tie_cap_planets': True}
+    if mode == 'train':
+        request['pgo_training'] = True
+    if instrumentation == 'full':
+        request.update(cpu_diagnostics=True, whole_system_timings=True)
+    return request
+
+
+def device(run, profile, candidate, runtime_candidate, reference, data_reference, ssh_argv, *, level=1, performance=None, exploratory_session=None):
+    from suite_report import FIXED_SUITE_CAPABILITY
+    performance = play_script_option(performance, exploratory_session,
+        os.environ.get('RERAC_HANDHELD_PLAY_SCRIPT'))
+    suite = (performance or {}).get('play_script', '').startswith('lab:')
+    performance = suite_request(performance, level) if suite else diagnostic_options(performance, exploratory_session, level)
     # Revalidate raw receipts from the exact frozen runtime, rather than trusting
     # a success bit or substituting a previously tested runtime's sources.
     runtime_candidate, info = presentation.validate(runtime_candidate, profile)
     game_info = json.loads((Path(candidate) / 'build-info.json').read_text())
     game_caps = game_info.get('capabilities', [])
+    if suite and FIXED_SUITE_CAPABILITY not in game_caps:
+        return ['The suite requires a candidate with the fixed Ports preset']
     legacy_variable_off = ('dense-dynamic-palette-variable-v1' in game_caps and
                            'dense-dynamic-palette-variable-auto-v1' not in game_caps)
-    policy = selected_planet_policy(performance, info, os.environ.get('RERAC_HANDHELD_PLANET_POLICY'))
+    policy = None if suite else selected_planet_policy(performance, info, os.environ.get('RERAC_HANDHELD_PLANET_POLICY'))
     if policy is not None:
         if error := planet_policy_game_error(policy, game_info):
             return [error]
@@ -611,6 +638,19 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
     if performance is not None and performance.get('play_script'):
         if env.get('RC_PLAY_SCRIPT') != performance['play_script'] or (not suite and 'gameplay: RC_PLAY_SCRIPT drives the pad' not in text):
             errors.append('Requested scripted controls did not reach gameplay')
+    server_command = presentation.read_report(root / 'server-command.json')
+    if server_command.get('shell') != 'desktop' or '--shell=desktop-shell.so' not in server_command.get('argv', []):
+        errors.append('Full game did not use the tested managed desktop shell')
+    if suite:
+        from suite_report import audit
+        try:
+            audit(run, root, script, text, workload={
+                'dataset': dataset['dataset_id'],
+                'device': 'RG40XX H', 'runtime': presentation.read_report(run / 'runtime-release/deployment.json').get('release_id'),
+            })
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append(f'Incomplete handheld suite evidence: {error}')
+        return errors
     if performance is not None and performance.get('disable_moby_metal') is True and env.get('RC_MOBY_METAL') != '0':
         errors.append('Requested metal-off option did not reach the game client')
     if performance is not None and performance.get('direct_present') is True and env.get('RC_DIRECT_PRESENT') != '1':
@@ -906,22 +946,6 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
         errors.append('Requested planet preset did not select terrain LOD1')
     if performance is not None and performance.get('whole_system_timings') is True and env.get('RC_WHOLE_SYSTEM_TIMINGS') != '1':
         errors.append('Requested whole-system timings did not reach the game client')
-    server_command = presentation.read_report(root / 'server-command.json')
-    if server_command.get('shell') != 'desktop' or '--shell=desktop-shell.so' not in server_command.get('argv', []):
-        errors.append('Full game did not use the tested managed desktop shell')
-    if suite:
-        from suite_report import audit
-        try:
-            audit(run, root, script, text, workload={
-                'width': 640, 'height': performance['height'], 'aa': performance['aa'],
-                'shadows': performance['shadows'], 'threads': performance['threads'],
-                'audio': audio_requested, 'dataset': dataset['dataset_id'],
-                'device': 'RG40XX H', 'runtime': presentation.read_report(run / 'runtime-release/deployment.json').get('release_id'),
-                'options': {key: value for key, value in performance.items() if key not in ('seconds', 'play_script')},
-            })
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            errors.append(f'Incomplete handheld suite evidence: {error}')
-        return errors
     image = root / 'frame.png'
     if image.is_file() and not image.is_symlink():
         with Image.open(image) as picture:
