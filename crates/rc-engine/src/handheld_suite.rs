@@ -28,6 +28,7 @@ pub(crate) enum Instrumentation {
     Full,
 }
 
+#[derive(Clone)]
 struct Config {
     mode: Mode,
     instrumentation: Instrumentation,
@@ -78,17 +79,30 @@ impl Config {
 
 pub(crate) fn is_suite_script(script: &str) -> bool { script.starts_with("lab:") }
 
-static SCRIPT: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
-    std::env::var("RC_PLAY_SCRIPT").ok().filter(|script| is_suite_script(script))
+static CONFIG: std::sync::LazyLock<Option<Config>> = std::sync::LazyLock::new(|| {
+    let script = std::env::var("RC_PLAY_SCRIPT").ok().filter(|script| is_suite_script(script))?;
+    Some(Config::parse(&script).expect("invalid handheld suite request"))
 });
 
-pub(crate) fn requested() -> bool { SCRIPT.is_some() }
+pub(crate) fn requested() -> bool { CONFIG.is_some() }
 
 pub(crate) fn instrumentation() -> Option<Instrumentation> {
-    static INSTRUMENTATION: std::sync::LazyLock<Option<Instrumentation>> = std::sync::LazyLock::new(|| {
-        SCRIPT.as_deref().and_then(|script| Config::parse(script).ok().map(|config| config.instrumentation))
-    });
-    *INSTRUMENTATION
+    CONFIG.as_ref().map(|config| config.instrumentation)
+}
+
+pub(crate) fn configure_instrumentation() {
+    let Some(config) = CONFIG.as_ref() else { return };
+    if config.instrumentation != Instrumentation::Production {
+        std::env::set_var("WGPU_GLES_TIMINGS", "1");
+    }
+    if config.instrumentation == Instrumentation::Full {
+        // The portable simulation uses this marker together with
+        // RC_CPU_DIAGNOSTICS to enable its scheduler and collision timers.
+        std::env::set_var("RC_PERF_SECONDS", config.seconds.to_string());
+        std::env::set_var("RC_CPU_DIAGNOSTICS", "1");
+        std::env::set_var("RC_WHOLE_SYSTEM_TIMINGS", "1");
+        std::env::set_var("WGPU_GLES_COMMAND_TIMINGS", "1");
+    }
 }
 
 const THUMB_WIDTH: u32 = 128;
@@ -305,9 +319,7 @@ pub(crate) struct SuitePlugin;
 
 impl Plugin for SuitePlugin {
     fn build(&self, app: &mut App) {
-        if !requested() { return; }
-        let config = Config::parse(SCRIPT.as_deref().unwrap())
-            .expect("invalid handheld suite request");
+        let Some(config) = CONFIG.as_ref().cloned() else { return };
         for flag in ["RC_SAVE_DIR", "RC_SETTINGS_FILE", "RC_CACHE", "RC_FRONTEND", "RC_SCENE"] {
             assert_eq!(std::env::var(flag).as_deref(), Ok("0"), "suite requires {flag}=0");
         }

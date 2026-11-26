@@ -1,7 +1,7 @@
 //! The fixed play settings shared by the native Ports entry and the scene suites.
 
 use std::ffi::OsStr;
-use crate::handheld_suite::{self, Instrumentation};
+use crate::handheld_suite;
 
 const PORT_CARD: &str = "/mnt/sdcard/rerac/port/memcard";
 pub(crate) const RENDER_HEIGHT: u16 = 480;
@@ -73,14 +73,7 @@ pub(crate) fn configure() -> bool {
         if !retains_variable(&name.to_string_lossy(), suite) { std::env::remove_var(name); }
     }
     for (name, value) in SETTINGS { std::env::set_var(name, value); }
-    if let Some(instrumentation) = handheld_suite::instrumentation() {
-        if instrumentation != Instrumentation::Production { std::env::set_var("WGPU_GLES_TIMINGS", "1"); }
-        if instrumentation == Instrumentation::Full {
-            std::env::set_var("WGPU_GLES_COMMAND_TIMINGS", "1");
-            std::env::set_var("RC_CPU_DIAGNOSTICS", "1");
-            std::env::set_var("RC_WHOLE_SYSTEM_TIMINGS", "1");
-        }
-    }
+    handheld_suite::configure_instrumentation();
     let settings = SETTINGS.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
     println!("Ports play preset: {}", settings.join(", "));
     true
