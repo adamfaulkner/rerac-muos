@@ -1,3 +1,23 @@
+## Current RG40XX H release and profiling — 2026-11-26 UTC
+
+Ports selects `/mnt/sdcard/rerac/lab/releases/sha256-9ba044077f1d44ba7d53c75f6c8635e90fbfdbe60b007e204dc446d6a4217d35/rerac.aarch64`.
+The executable SHA-256 is `2f8d7ec3b27f997337dc972f933e6492380f44e2c08f362e560c46dce17e36fd`.
+Source `9a01667` restores detailed simulation timings in full profiles. The build
+used profiles from four on-device training passes. The optimized executable passed
+ARM ABI checks, a seven-planet render sweep and the Novalis installation smoke at
+the fixed 640×480, 4× MSAA Ports preset.
+
+Fixed updates took 17–35 ms per frame and GLES driver submission took 9–26 ms
+across the seven routes. The bounding-sphere cache and rotating sparse actor
+palette were reverted after the lightweight comparisons failed to show a
+repeatable lower-quartile frame rate gain. Use the [handheld test skill](../../.agents/skills/rerac-handheld-tests/SKILL.md)
+for matching light comparisons and full diagnostics.
+
+Host evidence is under `work/handheld/latency-20261126/`. `sd2-inventory.json`
+records the selected release, two backups, the reused runtime image, retained
+run directories and retired paths. `final-install.log` points to the installation
+receipt. The install reused the published binary and copied zero runtime bytes.
+
 ## Handheld TNT experiments complete — 2026-11-20
 
 On the RG40XX H, half-resolution smoke reduced the Umbris six-crate p95 from 131–133 ms to 101–103 ms in two matched pairs. On the single Novalis crate the same mode raised p95 from 53 to 64 ms. Keep it experimental pending a screen-coverage threshold. The Ports selection remains 738b2. The test build 60817cc5 remains on SD2 alongside 738b2 and backup e1e5. All 16 run directories and deployment staging were cleaned, and muOS returned to its launcher. The [report, measured frame times, fixed-frame comparisons and cleanup receipts](../plan/tnt-rendering-experiments-2026-11-20.md) include the tested source patch and frozen executable location.
