@@ -9,7 +9,7 @@ The face buttons follow PlayStation positions: handheld X is Triangle, A is
 Circle, B is Cross, and Y is Square.
 
 The memory card is in `/mnt/sdcard/rerac/port/memcard/`. Ports play uses a fixed
-fullscreen 640×480 profile with a 4:3 frame, 4× MSAA, Far detail, Smooth textures,
+fullscreen 640×480 profile with a 4:3 frame, anti-aliasing off, Far detail, Smooth textures,
 the Original HUD, shadows off, audio on and display lift 2. The launcher
 temporarily raises a low screen backlight and restores the muOS setting on exit.
 

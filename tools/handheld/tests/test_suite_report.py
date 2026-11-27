@@ -68,7 +68,7 @@ class SuiteReportTests(unittest.TestCase):
         data = {'schema': 1, 'kind': 'rerac-handheld-suite', 'pid': 97, 'levels': [1, 7],
                 'scenes': [scene(level, index, group * 2 + index)
                            for group, level in enumerate([1, 7]) for index in range(2)]}
-        log = ('Ports play preset: RC_WINDOW_SIZE=640x480, RC_GFX_ANTI_ALIASING=4x, '
+        log = ('Ports play preset: RC_WINDOW_SIZE=640x480, RC_GFX_ANTI_ALIASING=off, '
                'RC_SHADOWS=0, RC_AUDIO=1, RC_THREADS=1\n'
                'handheld suite measurement begin planet=1 scene=0\n'
                'GLES completed presents: 8/s;\nGLES completed presents: 25/s;\n'
@@ -82,7 +82,7 @@ class SuiteReportTests(unittest.TestCase):
             self.assertEqual(result['visual_review'], [[1, 1]])
             self.assertEqual(result['scenes'][0]['egl_presents_per_second'], [25.0])
             self.assertEqual(result['engine_pid'], 97)
-            self.assertEqual(result['workload']['aa'], '4x')
+            self.assertEqual(result['workload']['aa'], 'off')
             self.assertTrue(result['workload']['audio'])
             self.assertTrue((run / 'suite-flashes.png').is_file())
             with self.assertRaisesRegex(ValueError, 'invalid suite readback'):

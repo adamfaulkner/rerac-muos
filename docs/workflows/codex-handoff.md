@@ -1,4 +1,19 @@
-## Current RG40XX H release and profiling — 2026-11-26 UTC
+## Current RG40XX H release — 2026-11-27 UTC
+
+Ports selects `/mnt/sdcard/rerac/lab/releases/sha256-0a26b028bf2e71b75ddc47b25577633c3fdb0e5f6eca51fce142f3cf15250f68/rerac.aarch64`.
+Its SHA-256 is `d967d6d9d4ef20974a4b0f87bea1b7c03b423ad5354ab5239079f7e1536b202c`.
+The compiled 640×480 preset fixes anti-aliasing to Off in Ports and the
+handheld suites. The release used fresh on-device PGO from Novalis, Umbris,
+Rilgar, and Pokitaru. The Novalis installation smoke confirmed AA Off and
+showed no visual flags. It averaged 27.7 FPS with a 51.6 ms p95 frame time.
+
+The production manifest, installation receipt, and trainer retirement receipt
+are under `work/handheld/20261127T182127Z-workflow-production-8ebf9424ac6d/`,
+`work/handheld/20261127T185901Z-workflow-install-7580b01da52d/`, and
+`work/handheld/20261127T185857Z-retire-disposable-release-070df9baea88/`.
+The installer kept the existing SD2 memory card and runtime.
+
+## Previous RG40XX H release and profiling — 2026-11-26 UTC
 
 Ports selects `/mnt/sdcard/rerac/lab/releases/sha256-9ba044077f1d44ba7d53c75f6c8635e90fbfdbe60b007e204dc446d6a4217d35/rerac.aarch64`.
 The executable SHA-256 is `2f8d7ec3b27f997337dc972f933e6492380f44e2c08f362e560c46dce17e36fd`.

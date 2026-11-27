@@ -8,7 +8,8 @@ from common import write_json
 
 MODES = ('render', 'traverse', 'glitches', 'train')
 PROFILES = ('production', 'light', 'full')
-FIXED_SUITE_CAPABILITY = 'fixed-ports-suite-v1'
+# Version 2 uses the fixed 640×480 Ports preset with anti-aliasing off.
+FIXED_SUITE_CAPABILITY = 'fixed-ports-suite-v2'
 PRESENT = re.compile(r'GLES completed presents: ([0-9.]+)/s;')
 AUDIO_XRUN = re.compile(
     r'^\S+ +ERROR rodio::stream: audio stream error: Buffer underrun/overrun occurred\.$')

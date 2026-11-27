@@ -12,7 +12,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RC_WINDOW_SIZE", "640x480"),
     ("RC_ASPECT", "4:3"),
     ("RC_FULLSCREEN", "1"),
-    ("RC_GFX_ANTI_ALIASING", "4x"),
+    ("RC_GFX_ANTI_ALIASING", "off"),
     ("RC_GFX_DETAIL", "far"),
     ("RC_GFX_HUD", "original"),
     ("RC_GFX_TEXTURES", "smooth"),
@@ -104,5 +104,14 @@ mod tests {
         assert!(!retains_variable("RC_WHOLE_SYSTEM_TIMINGS", true));
         assert!(!retains_variable("RC_PLAY_SCRIPT", false));
         assert!(!retains_variable("RC_WHOLE_SYSTEM_TIMINGS", false));
+    }
+
+    #[test]
+    fn ports_and_suites_keep_anti_aliasing_off() {
+        assert!(SETTINGS.contains(&("RC_GFX_ANTI_ALIASING", "off")));
+        for name in ["RC_GFX_ANTI_ALIASING", "RC_GFX_PRESET", "RC_MSAA", "RC_MSAA_SWITCH"] {
+            assert!(!retains_variable(name, false), "{name}");
+            assert!(!retains_variable(name, true), "{name}");
+        }
     }
 }
