@@ -1,6 +1,35 @@
-## Current RG40XX H release — 2026-11-27 UTC
+## Current RG40XX H camera release — 2026-11-27 UTC
 
-Ports selects `/mnt/sdcard/rerac/lab/releases/sha256-0a26b028bf2e71b75ddc47b25577633c3fdb0e5f6eca51fce142f3cf15250f68/rerac.aarch64`.
+Ports selects `/mnt/sdcard/rerac/lab/releases/sha256-45278da3e24cd377d14c0d490078faa4d514a4df8e6fa9ad8181b8123043898b/rerac.aarch64`.
+The executable SHA-256 is `1fdcd79ea43d5116c0865d27123ae6304469318680a41949ef7f9a83a692afe9`.
+The release uses fresh handheld PGO and the fixed 640×480 Ports preset
+with anti-aliasing off.
+
+Across five uninterrupted gameplay routes, the full profile measured
+17.6–29.9 ms per frame in fixed updates and 10.7–13.7 ms in GLES driver
+submission, which can overlap. The actor scheduler accounted for 8.3–13.0 ms
+within fixed updates. The retained change checks actor focus records inside
+the camera's collision query and preserves pose-cache order. Camera
+preparation fell from 0.159–0.646 to 0.014–0.033 ms per simulation tick.
+The VU trigonometry and bolt update trial was reverted after its mixed
+console results.
+
+The final release improved lower-quartile FPS on four of five routes,
+with a median gain of 0.55 FPS. Kerwan gained 2.52 FPS and Kalebo III
+gained 1.55. The separate Batalia gameplay replay averaged 27.2 FPS.
+The Novalis installation smoke had zero visual flags and averaged 27.9 FPS.
+
+Evidence and final SD2 inventory are under
+`work/handheld/latency-aa-off-20261127/`. The PGO build and install receipts
+are in `work/handheld/20261127T201130Z-workflow-production-0101f329a4b4/`
+and `work/handheld/20261127T205515Z-workflow-install-79a4f06c1edc/`.
+Installation reused the staged release and copied zero runtime bytes.
+The temporary trainer and both trials were retired. The previous
+`0a26b028bf2e` release and the SD2 memory card are retained.
+
+## Previous RG40XX H release — 2026-11-27 UTC
+
+Ports selected `/mnt/sdcard/rerac/lab/releases/sha256-0a26b028bf2e71b75ddc47b25577633c3fdb0e5f6eca51fce142f3cf15250f68/rerac.aarch64`.
 Its SHA-256 is `d967d6d9d4ef20974a4b0f87bea1b7c03b423ad5354ab5239079f7e1536b202c`.
 The compiled 640×480 preset fixes anti-aliasing to Off in Ports and the
 handheld suites. The release used fresh on-device PGO from Novalis, Umbris,

@@ -692,16 +692,6 @@ impl Game {
             }),
             _ => None,
         };
-        // The follow camera's focus scan candidates (`0x3111d8`): mobys whose target record's byte +0x0d is set.
-        let me = self.hero_moby;
-        self.camera.world.focus = self
-            .mobys
-            .mobys
-            .iter()
-            .enumerate()
-            .filter(|&(id, m)| id != me && crate::moby_update::triggers::pvar_record(m).is_some_and(|o| m.pvars[o + 0xd] != 0))
-            .map(|(id, _)| id)
-            .collect();
         // The class-18 regions' mobys and groups (`0x2fb9c8`: their moby or their group's first live member).
         {
             let (mut mobys, mut groups) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
@@ -754,10 +744,18 @@ impl Game {
         // The camera's queries see the table after the hero's write-back (Ratchet re-registered).
         // The engine words the level cameras read (crate::follow_camera::flyby).
         if let Some(w) = hooks.world.as_deref() { self.camera.engine = crate::follow_camera::flyby::CamEngine { fade: w.fade(), tan: w.view_tan() }; }
+        // Read the target record when the follow camera's sphere query reaches
+        // a candidate instead of scanning every moby before every camera tick.
+        let me = self.hero_moby;
+        let table = &self.mobys.mobys;
+        let has_focus = |id| id != me && table.get(id).is_some_and(|m| {
+            crate::moby_update::triggers::pvar_record(m).is_some_and(|offset| m.pvars[offset + 0xd] != 0)
+        });
         let mut camera = None;
         let mut update_camera = |mobys: Option<&MobyScene<'_>>| {
             if cpu_profile { cpu_marks[10] = Some(Instant::now()); }
-            camera = Some(self.camera.update(&CamInput { hero: &self.hero, pad: &self.pad, coll, mobys, hero_moby }));
+            let input = CamInput { hero: &self.hero, pad: &self.pad, coll, mobys, hero_moby };
+            camera = Some(self.camera.update_with_focus(&input, Some(&has_focus)));
         };
         if let Some(w) = hooks.world.as_deref_mut() {
             w.with_camera_scene(&self.mobys, &mut update_camera);

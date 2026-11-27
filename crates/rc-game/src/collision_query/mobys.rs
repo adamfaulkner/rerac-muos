@@ -691,24 +691,37 @@ pub(super) fn volume_pass(sc: &MobyScene, fl: u32, vol: &Volume, h: Option<F>, i
 /// with a hit template, a hit record for every listed moby with `mode & 0x4000` (done by the caller:
 /// `moby_update::services::sphere_mobys_in`). Returns the list (the kernel returns its length).
 pub fn coll_sphere_mobys(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>) -> Vec<usize> {
-    sphere_mobys_impl::<true>(sc, centre, radius, flags, ignore)
+    let mut hits = Vec::new();
+    sphere_mobys_impl(sc, centre, radius, flags, ignore, |_| true, |id| hits.push(id));
+    hits
 }
 
 /// Preserve the query's pose-cache accesses when its caller cannot use hits.
 pub(crate) fn touch_sphere_moby_poses(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>) {
-    let _ = sphere_mobys_impl::<false>(sc, centre, radius, flags, ignore);
+    sphere_mobys_impl(sc, centre, radius, flags, ignore, |_| false, |_| {});
 }
 
-fn sphere_mobys_impl<const COLLECT_HITS: bool>(sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>) -> Vec<usize> {
+pub(crate) fn sphere_touches_moby_matching(
+    sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>,
+    matches: impl Fn(usize) -> bool,
+) -> bool {
+    let mut hit = false;
+    sphere_mobys_impl(sc, centre, radius, flags, ignore, matches, |_| hit = true);
+    hit
+}
+
+fn sphere_mobys_impl(
+    sc: &MobyScene, centre: [f32; 3], radius: f32, flags: super::QueryFlags, ignore: Option<usize>,
+    include: impl Fn(usize) -> bool, mut hit_moby: impl FnMut(usize),
+) {
     let fl = flags.0;
-    let Some(vol) = Volume::new(centre, radius, None) else { return Vec::new() };
+    let Some(vol) = Volume::new(centre, radius, None) else { return };
     let c = vol.c1024;
     let r = vol.r1024;
     let best = vol.rr; // vf24.x = (r*1024)^2, never updated
     let lo = [0, 1].map(|k| (ftoi0(vol.lo[k]) as u32) >> 4);
     let hi = [0, 1].map(|k| (ftoi0(vol.hi[k]) as u32) >> 4);
     let mut stamped: Vec<usize> = Vec::new();
-    let mut out = Vec::new();
     for y in lo[1]..=hi[1] {
         for x in lo[0]..=hi[0] {
             for &idx in sc.grid.cell(x, y) {
@@ -726,7 +739,9 @@ fn sphere_mobys_impl<const COLLECT_HITS: bool>(sc: &MobyScene, centre: [f32; 3],
                 let Some(blob) = sc.classes.get(&m.o_class) else { continue };
                 let n = joint_count(blob, fl);
                 let joints = if n != 0 { sc.joints(id, m.key, n) } else { Vec::new() };
-                if !COLLECT_HITS { continue; }
+                // Pose queries are order-sensitive even for classes whose
+                // collision results this caller does not consume.
+                if !include(id) { continue; }
                 let pos = vmuls(m.position, K1024);
                 let mut hit = false;
                 if !blob.vertices.is_empty() {
@@ -740,11 +755,10 @@ fn sphere_mobys_impl<const COLLECT_HITS: bool>(sc: &MobyScene, centre: [f32; 3],
                         vol_prim_test(c, r, cc, rad, best).is_some()
                     });
                 }
-                if hit { out.push(id); }
+                if hit { hit_moby(id); }
             }
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------------

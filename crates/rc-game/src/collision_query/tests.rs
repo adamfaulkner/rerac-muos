@@ -519,7 +519,8 @@ fn discarded_sphere_hits_preserve_pose_cache_order_and_contents() {
                                          [0, (i as f32 * 200.0).to_bits(), 3072.0f32.to_bits(), 0]])).collect();
     let src = Fixed { table: &w.table, joints: w.joints.clone() };
     let optimized_cache = Mutex::new(PoseCache::default());
-    for cache in [&w.cache, &optimized_cache] {
+    let filtered_cache = Mutex::new(PoseCache::default());
+    for cache in [&w.cache, &optimized_cache, &filtered_cache] {
         let mut cache = cache.lock().unwrap();
         cache.next = 4;
         cache.keys[0] = 3;
@@ -528,6 +529,9 @@ fn discarded_sphere_hits_preserve_pose_cache_order_and_contents() {
     }
     let full = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &w.cache };
     let fast = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &optimized_cache };
+    let filtered = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &filtered_cache };
+    let matches = |id| id % 3 == 2;
+    let mut matching_hit = false;
     for (center, radius, flags, ignore) in [
         ([70.0, 70.0, 21.0], 15.0, QueryFlags::NONE, None),
         ([70.0, 70.0, 21.0], 15.0, QueryFlags(0x2), Some(3)),
@@ -535,12 +539,17 @@ fn discarded_sphere_hits_preserve_pose_cache_order_and_contents() {
         ([1.0, 1.0, 1.0], 15.0, QueryFlags::NONE, None),
         ([70.0, 70.0, 21.0], 15.0, QueryFlags::NONE, None),
     ] {
-        let _ = coll_sphere_mobys(&full, center, radius, flags, ignore);
+        let expected = coll_sphere_mobys(&full, center, radius, flags, ignore).into_iter().any(matches);
         touch_sphere_moby_poses(&fast, center, radius, flags, ignore);
+        assert_eq!(sphere_touches_moby_matching(&filtered, center, radius, flags, ignore, matches), expected);
+        matching_hit |= expected;
         let a = w.cache.lock().unwrap();
-        let b = optimized_cache.lock().unwrap();
-        assert_eq!((a.next, &a.keys, &a.slots), (b.next, &b.keys, &b.slots));
+        for cache in [&optimized_cache, &filtered_cache] {
+            let b = cache.lock().unwrap();
+            assert_eq!((a.next, &a.keys, &a.slots), (b.next, &b.keys, &b.slots));
+        }
     }
+    assert!(matching_hit, "test must exercise a matching collision");
     assert!(w.cache.lock().unwrap().keys.iter().any(|&key| (4..=12).contains(&key)), "test must exercise posed mobys");
     let center = [70.0, 70.0, 21.0];
     assert_eq!(coll_sphere_mobys(&full, center, 15.0, QueryFlags::NONE, None),

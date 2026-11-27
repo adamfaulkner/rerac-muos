@@ -812,6 +812,10 @@ impl Camera {
 
     /// One `CameraUpdate` (0x20eca8) after the hero update. Returns the published view.
     pub fn update(&mut self, inp: &CamInput) -> CameraView {
+        self.update_with_focus(inp, None)
+    }
+
+    pub(crate) fn update_with_focus(&mut self, inp: &CamInput, has_focus: Option<&dyn Fn(usize) -> bool>) -> CameraView {
         self.hit = None;
         self.g.since_switch += 1;
         self.pre_flags(inp);
@@ -859,7 +863,7 @@ impl Camera {
         } else if self.first_person.active {
             self.first_person_update(inp);
         } else {
-            self.update_type0(inp);
+            self.update_type0(inp, has_focus);
             self.cam.prev_pos = self.cam.pos;
         }
         // `Camera_handleCollWithHero` 0x20d068 for the camera now current (the camera moby; in the game before the
@@ -956,7 +960,7 @@ impl Camera {
     }
 
     /// The type-0 update 0x314e00.
-    fn update_type0(&mut self, inp: &CamInput) {
+    fn update_type0(&mut self, inp: &CamInput, has_focus: Option<&dyn Fn(usize) -> bool>) {
         self.platform_carry(inp);
         // 0x3111d8 state tweaks (the camera's reset 0x311010 at the end of the update undoes them each tick).
         // The ledge states (0x1415d4 = 0xd): the auto-yaw behind the hanging hero, yaw rate D+0x1bc = 12°/tick and
@@ -1042,7 +1046,11 @@ impl Camera {
         self.level_cams.focus = 0;
         if let Some(sc) = inp.mobys {
             let feet = to_f32x3(inp.hero.pos);
-            if self.world.focus.is_empty() {
+            if let Some(has_focus) = has_focus {
+                if crate::collision_query::sphere_touches_moby_matching(sc, feet, 15.0, QueryFlags(1), inp.hero_moby, has_focus) {
+                    self.level_cams.focus = 1;
+                }
+            } else if self.world.focus.is_empty() {
                 // The hits cannot change focus, but the original query's pose
                 // cache accesses affect subsequent collision queries.
                 touch_sphere_moby_poses(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);

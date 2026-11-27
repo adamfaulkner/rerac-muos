@@ -32,7 +32,7 @@ use rc_formats::collision::{Collision, CollisionCell};
 
 pub mod mobys;
 pub use mobys::{coll_sphere_mobys, pose_joints, CollMoby, MobyGrid, MobyScene, MobySource, OwnedScene, PoseCache, TableMobys};
-pub(crate) use mobys::touch_sphere_moby_poses;
+pub(crate) use mobys::{sphere_touches_moby_matching, touch_sphere_moby_poses};
 
 /// `0x3f7fdf3b` = 0.99951: the sphere/capsule "best distance" shrink factor. The initial best is
 /// `K * r^2`, and each accepted face sets `best = K * d^2`, so a later face must be closer.
