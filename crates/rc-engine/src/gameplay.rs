@@ -111,6 +111,7 @@ use crate::play_camera::{self, PlayView};
 use bevy::mesh::MeshTag;
 use bevy::prelude::*;
 use crate::render_data::ShaderBuffer;
+use crate::shadow_render::ShadowSettings;
 use rc_formats::collision::Collision;
 use rc_formats::save_game::{ChunkTables, ItemTables, SaveGameLump};
 use rc_game::game_state::{GameState, SessionState};
@@ -1521,7 +1522,7 @@ fn setup(
     mut done: Local<bool>,
     generation: Res<crate::level_switch::LevelGeneration>,
     mut commands: Commands,
-    level: Res<crate::Level>,
+    (level, shadow_settings): (Res<crate::Level>, Option<Res<ShadowSettings>>),
     spawn: Option<Res<MobySpawn>>,
     state: Option<Res<Persistent>>,
     session: Option<Res<Session>>,
@@ -1642,6 +1643,7 @@ fn setup(
 
     // The moby loop's services and the load pass (counter 0) on the game's stream.
     let mut svc = Services::new();
+    svc.actor_shadow_probes = shadow_settings.is_none_or(|settings| settings.enabled);
     svc.level = level_index;
     svc.death_z = lv.death_z;
     // The persistent death bits the classes latch on (0x14c190: the save's memory in the game).
@@ -2648,7 +2650,7 @@ type MainCamera<'w, 's> = Query<'w, 's, &'static Transform, (With<Camera3d>, Wit
 #[allow(clippy::too_many_arguments)]
 fn tick(
     play: Option<ResMut<Play>>,
-    level: Res<crate::Level>,
+    (level, shadow_settings): (Res<crate::Level>, Option<Res<ShadowSettings>>),
     (pad, mut buttons): (Res<PadFrame>, ResMut<TickButtons>),
     (script, suite): (Res<PlayScript>, Option<Res<crate::handheld_suite::Driver>>),
     source: Res<CameraSource>,
@@ -2685,6 +2687,7 @@ fn tick(
     // live moby collision is still evaluated on every query.
     let _line_cache = rc_game::collision_query::immutable_line_cache_scope(coll);
     let p = &mut *play;
+    p.svc.actor_shadow_probes = shadow_settings.is_none_or(|settings| settings.enabled);
     // Save-isolated launch-tube handoff; normal controller runs the escape.
     static BLARG_ESCAPE_PROBE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         let enabled = std::env::var("RERAC_TEST_BLARG_ESCAPE").as_deref() == Ok("1");

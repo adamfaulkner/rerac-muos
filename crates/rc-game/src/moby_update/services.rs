@@ -873,6 +873,8 @@ pub struct Services {
     /// The level-def plays of level03's `0x27a618` ([`World::play_level_def`]): (index, moby), in order (a test log).
     pub level_defs_played: Vec<(i32, MobyId)>,
     pub glints: Glints,
+    /// Whether actor updates should query the ground for shadow volumes.
+    pub actor_shadow_probes: bool,
     /// The blob shadows of this tick (`0x16e500`, `crate::shadows::blob`), stamped with the tick counter.
     pub blobs: (u64, Vec<(MobyId, crate::shadows::Blob)>),
     pub save: SaveBits,
@@ -1030,6 +1032,7 @@ impl Services {
             sounds: Vec::new(),
             level_defs_played: Vec::new(),
             glints: Glints::default(),
+            actor_shadow_probes: true,
             blobs: (0, Vec::new()),
             save: SaveBits::default(),
             counters: GameCounters::default(),

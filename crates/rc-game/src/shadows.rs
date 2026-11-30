@@ -245,8 +245,9 @@ pub fn probe_down_with(m: &mut Moby, line: impl FnOnce([f32; 3], [f32; 3]) -> Op
 }
 
 /// [`probe_down_slab`] on moby `id` inside the moby loop (`CollLine_Fix` against the world and the mobys, flags
-/// [`PROBE_FLAGS`], no moby ignored).
+/// [`PROBE_FLAGS`], no moby ignored). The slab is only consumed by the shadow renderer.
 pub fn probe_down(w: &mut World, id: MobyId) {
+    if !w.svc.actor_shadow_probes { return; }
     let v = |p: [f32; 3]| crate::moby_update::services::pv([p[0], p[1], p[2], 0.0]);
     let slab = probe_down_slab(w.m(id).position, |a, b| w.coll_line(v(a), v(b), PROBE_FLAGS, None).map(|o| o.point[2]));
     let m = w.mm(id);
@@ -401,5 +402,29 @@ mod tests {
         assert!(close(drop, (a2[2] - 59.0) / n), "the second probe reaches 1/7.14 = 14 % of the way: {drop}");
         probe_along_dir(&mut m, dir0, |_, _| None);
         assert_eq!((m.shadow_lo, m.shadow_hi), (0.0, 0.0));
+    }
+
+    #[test]
+    fn actor_probe_obeys_shadow_setting() {
+        use crate::moby_runtime::MobyTable;
+        use crate::moby_update::services::{ClassTable, Services};
+
+        let mut moby = ratchet();
+        set_ground(&mut moby, 12.0);
+        let slab = (moby.shadow_lo, moby.shadow_hi);
+        let mut table = MobyTable::new(vec![moby], 0);
+        let hero = crate::hero::Hero::new();
+        let mut rng = crate::rng::Rng::default();
+        let classes = ClassTable::default();
+        let mut services = Services::new();
+        let mut world = World::new(&mut table, &hero, &mut rng, &classes, &mut services, 0);
+
+        world.svc.actor_shadow_probes = false;
+        probe_down(&mut world, 0);
+        assert_eq!((world.m(0).shadow_lo, world.m(0).shadow_hi), slab);
+
+        world.svc.actor_shadow_probes = true;
+        probe_down(&mut world, 0);
+        assert_eq!((world.m(0).shadow_lo, world.m(0).shadow_hi), (0.0, 0.0));
     }
 }
