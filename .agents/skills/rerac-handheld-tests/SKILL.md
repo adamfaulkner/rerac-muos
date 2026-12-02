@@ -13,7 +13,7 @@ podman exec rerac-dev cargo xtask test-handheld suite-native traverse 1
 podman exec rerac-dev cargo xtask test-handheld suite-native glitches
 ```
 
-Level 1 is Novalis. Use `--seconds 2` for a quick coverage run, or `--release --seconds 12` for local performance comparisons with complete EGL sampling windows. Both runners use the same [compiled Ports preset](../../../crates/rc-engine/src/ports_play.rs) as interactive handheld play. The local runner uses the read-only data mount. Evidence is available under `work/handheld/` in the host checkout.
+Level 1 is Novalis. Use `--seconds 2` for a quick coverage run, or `--release --seconds 12` for local performance comparisons with complete EGL sampling windows. Both runners use the same [compiled Ports preset](../../../crates/rc-engine/src/ports_play.rs) as interactive handheld play. The local runner uses native math by default, matching the Port release. Use `--exact-math` for PS2 arithmetic diagnostics. The local runner uses the read-only data mount. Evidence is available under `work/handheld/` in the host checkout.
 
 ## H700 console
 

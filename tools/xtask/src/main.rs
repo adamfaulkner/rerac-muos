@@ -15,7 +15,7 @@ const HELP: &str = "\
 cargo xtask <command> [options]    dev chores, one command each (tools/xtask/README.md)
 
 commands:
-  build-handheld [--vertex-data-textures] [--thin-lto] [--pgo-profile PATH]
+  build-handheld [--vertex-data-textures] [--native-math] [--thin-lto] [--pgo-profile PATH]
       Cross-build an explicit Cortex-A53 release graph and freeze a new candidate with symbols/assets.
   handheld-image --image PATH [--partition NUMBER]
       Inspect/hash a GPT image; optionally extract an ext rootfs with userspace tools inside a container.

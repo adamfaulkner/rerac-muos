@@ -21,7 +21,7 @@ from suite_report import FIXED_SUITE_CAPABILITY, PROFILES, compare, make_script
 
 LAB = REPO / 'work/handheld'
 CONFIG = LAB / 'workflow.json'
-PRODUCTION_FLAGS = ['--vertex-data-textures', '--thin-lto']
+PRODUCTION_FLAGS = ['--vertex-data-textures', '--native-math', '--thin-lto']
 # Use independent processes to keep transition peaks out of trainer memory.
 TRAINING_PASSES = ((1,), (7,), (5,), (11,))
 
@@ -220,16 +220,15 @@ def check_suite_candidate(stage):
         raise ValueError('Build a candidate containing the fixed Ports suite first')
 
 
-def production(device, run, native_math=False):
+def production(device, run):
     environment = device.env
-    build_flags = [*PRODUCTION_FLAGS, '--native-math'] if native_math else PRODUCTION_FLAGS
     target = subprocess.check_output(['rustc', '--print', 'host-tuple'], text=True, timeout=10).strip()
     sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, timeout=10).strip()
     profdata = Path(sysroot) / 'lib/rustlib' / target / 'bin/llvm-profdata'
     if not profdata.is_file():
         raise ValueError('Builder requires its pinned Rust llvm-tools component')
     device.state(run / 'preflight.json')
-    generate = lane(run, 'build-pass-instrumented', build_flags,
+    generate = lane(run, 'build-pass-instrumented', PRODUCTION_FLAGS,
                     environment={**environment, 'RERAC_HANDHELD_PGO_GENERATE': '1'})
     stage = generate / 'candidate'
     check_suite_candidate(stage)
@@ -249,7 +248,7 @@ def production(device, run, native_math=False):
     previous_source = read(generate / 'source.json')['source_sha256']
     if source_state()['source_sha256'] != previous_source:
         raise ValueError('The source changed while collecting training profiles')
-    final = lane(run, 'build-pass-production', [*build_flags, '--pgo-profile', merged],
+    final = lane(run, 'build-pass-production', [*PRODUCTION_FLAGS, '--pgo-profile', merged],
                  environment=environment)
     if read(final / 'source.json')['source_sha256'] != previous_source:
         raise ValueError('The source changed between instrumented and optimized builds')
@@ -367,7 +366,8 @@ def main():
     pair.add_argument('baseline', type=Path)
     pair.add_argument('candidate', type=Path)
     release = sub.add_parser('production', help='Build, train on the handheld, merge and build with PGO')
-    release.add_argument('--native-math', action='store_true', help='Train the experimental native floating-point build')
+    # Older invocations can still name the now-standard production backend.
+    release.add_argument('--native-math', action='store_true', help=argparse.SUPPRESS)
     installer = sub.add_parser('install', help='Publish, run an isolated smoke, then switch the existing Ports entry')
     installer.add_argument('production_run', type=Path)
     args = parser.parse_args()
@@ -389,7 +389,7 @@ def main():
         run = new_run('workflow-' + args.action)
         print(f'Workflow evidence · {run.relative_to(REPO)}', flush=True)
         if args.action == 'production':
-            production(device, run, native_math=args.native_math)
+            production(device, run)
         elif args.action == 'install':
             install(device, run, args.production_run)
         else:

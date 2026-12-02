@@ -9,7 +9,7 @@ Build with the current checkout and idle enrolled handheld.
 podman exec -e RC_HANDHELD_PASSWORD rerac-handheld-device python3 -B tools/handheld/workflow.py production
 ```
 
-The command builds an instrumented ARM candidate, trains on four planets at the fixed Ports preset, retrieves and merges their profiles with Rust's LLVM tools, then builds and checks the final candidate. Keep the printed production run path. When installation is requested, run
+The command builds an instrumented ARM candidate, trains on four planets at the fixed Ports preset, retrieves and merges their profiles with Rust's LLVM tools, then builds and checks the final candidate. Both builds use native math. Keep the printed production run path. When installation is requested, run
 
 ```sh
 podman exec -e RC_HANDHELD_PASSWORD rerac-handheld-device python3 -B tools/handheld/workflow.py install PRODUCTION_RUN

@@ -90,7 +90,8 @@ def run_suite(run, args, script, first_level, timeout):
                RUST_LOG='info,wgpu=warn,wgpu_hal::gles::egl=info,naga=warn')
     argv = ['bash', str(REPO / '.devcontainer/with-validation-display.sh'), str(binary)]
     write_json(run / 'request.json', {'argv': argv, 'program': script, 'binary_sha256': sha256(binary),
-                                     'cargo_profile': profile, 'timeout_seconds': timeout})
+                                     'cargo_profile': profile, 'native_math': args.native_math,
+                                     'timeout_seconds': timeout})
     client_log = run / 'client.log'
     with tempfile.TemporaryDirectory(prefix='rerac-suite-') as runtime:
         env['XDG_RUNTIME_DIR'] = runtime
@@ -123,7 +124,11 @@ def main(argv):
         test.add_argument('--seconds', type=int, default=6 if mode == 'render' else 4)
         test.add_argument('--instrumentation', choices=PROFILES, default='light')
         test.add_argument('--release', action='store_true', help='Build in release mode for local timing comparisons')
-        test.add_argument('--native-math', action='store_true', help='Use the experimental native floating-point build')
+        backend = test.add_mutually_exclusive_group()
+        backend.add_argument('--native-math', action='store_true', help=argparse.SUPPRESS)
+        backend.add_argument('--exact-math', dest='native_math', action='store_false',
+                             help='Use PS2 arithmetic for diagnostic comparisons')
+        test.set_defaults(native_math=True)
     args = parser.parse_args(argv)
     levels = [args.level] if args.mode == 'traverse' else args.levels
     try:

@@ -378,7 +378,7 @@ def main(argv=None, *, result_runs=None):
     parser.add_argument('--threads', type=int, choices=range(5), default=0, help='Native capture or performance: task-pool count, zero keeps Bevy default')
     parser.add_argument("--vertex-data-textures", action="store_true", help="Build the optional zero-vertex-SSBO renderer (build lane only)")
     parser.add_argument("--thin-lto", action="store_true", help="Build lane only: explicit Thin LTO and one code-generation unit; recorded in candidate provenance")
-    parser.add_argument("--native-math", action="store_true", help="Build lane only: use experimental native floating-point arithmetic")
+    parser.add_argument("--native-math", action="store_true", help="Build lane only: use the Port's native floating-point backend")
     parser.add_argument("--pgo-profile", type=Path, help="Build lane only: require and use this explicit PGO profile")
     parser.add_argument("--hud-demo", action="store_true", help="Native HUD-only visual QA: draw the deterministic demo with live game logic disabled")
     parser.add_argument('--hud-text-demo', action='store_true', help='Native --hud-demo only: fixed regular-font text for resolution/readability checks')
