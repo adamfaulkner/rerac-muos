@@ -15,6 +15,19 @@ pub const K1024: F = 0x4480_0000;
 /// 2^-10 (0x3a800000): x1024 space -> world units on output.
 pub const INV1024: F = 0x3a80_0000;
 
+/// Convert a hardware calculation to the f32 just inside its magnitude.
+/// Used where a rounded-up boundary would select a different cell or byte.
+#[cfg(feature = "native-math")]
+#[inline]
+pub(crate) fn f32_toward_zero(value: f64) -> f32 {
+    let nearest = value as f32;
+    if f64::from(nearest).abs() > value.abs() {
+        f32::from_bits(nearest.to_bits() - 1)
+    } else {
+        nearest
+    }
+}
+
 /// Sign bit set (what the kernels test with `bltz`/`bgez` after `qmfc2`/`dsll32`). `-0.0` counts
 /// as negative, exactly like the hardware test.
 #[inline]

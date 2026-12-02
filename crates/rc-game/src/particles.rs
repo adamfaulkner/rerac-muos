@@ -302,6 +302,25 @@ pub fn fast_dec_timer_u8(r: &mut Record, o: usize) -> i32 {
 /// `FastTweenColor(f, a, b)` 0x2221a8 on VU0: per byte (R low) `ftoi0(itof0(a)·(1 − f) + itof0(b)·f)` (`vsubx.w`
 /// 1 − f, `vmulaw` then `vmaddx`), packed back with `ppach`/`ppacb` (the low byte of each lane).
 pub fn tween_color(f: F, a: u32, b: u32) -> u32 {
+    #[cfg(feature = "native-math")]
+    {
+        let phase = f32::from_bits(f);
+        if (0.0..=1.0).contains(&phase) {
+            // Below 0.5 the complement uses a Q24 phase before subtraction.
+            // Above it, the difference of the two f32 values is exact.
+            let weight = if phase < 0.5 {
+                (phase * 16_777_216.0) as u32 as f32 / 16_777_216.0
+            } else { phase };
+            let (left, right) = (f64::from(1.0 - weight), f64::from(phase));
+            let a = a.to_le_bytes();
+            let b = b.to_le_bytes();
+            return u32::from_le_bytes(std::array::from_fn(|k| {
+                let p = ps2v::f32_toward_zero(f64::from(a[k]) * left);
+                let q = ps2v::f32_toward_zero(f64::from(b[k]) * right);
+                (f64::from(p) + f64::from(q)) as u8
+            }));
+        }
+    }
     let g = ps2v::sub(ps2v::ONE, f);
     (0..4).fold(0u32, |out, k| {
         let (ca, cb) = (ps2v::itof0((a >> (8 * k) & 0xff) as i32), ps2v::itof0((b >> (8 * k) & 0xff) as i32));

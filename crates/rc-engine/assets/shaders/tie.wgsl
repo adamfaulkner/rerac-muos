@@ -231,12 +231,11 @@ struct TieVertexOutput {
 }
 
 #ifdef RERAC_NATIVE_MATH
-fn vu_mul(a: u32, b: u32) -> u32 {
-    return bitcast<u32>(bitcast<f32>(a) * bitcast<f32>(b));
-}
-
-fn vu_add(a: u32, b: u32) -> u32 {
-    return bitcast<u32>(bitcast<f32>(a) + bitcast<f32>(b));
+// Q24 weights sum to exactly one. The weighted sum fits in u32 even when
+// both source colors are 255, so the low color byte never wraps.
+fn fixed_fat_lane(c0: u32, c1: u32, c2: u32, phase: u32) -> u32 {
+    let average = (c1 + c2) >> 1u;
+    return (c0 * (16777216u - phase) + average * phase) >> 24u;
 }
 #else
 // VU FMAC product of two non-negative floats, truncated (rc_formats ps2::mul; tie_lod::vu_mul).
@@ -286,13 +285,12 @@ fn vu_add(a: u32, b: u32) -> u32 {
     if (s >= 0x1000000u) { return (u32(eh + 1) << 23u) | ((s >> 1u) & 0x7fffffu); }
     return (u32(eh) << 23u) | (s & 0x7fffffu);
 }
-#endif
-
 // One colour lane of a fat vertex (tie_lod::vu_fat_color): bytes c0, c1, c2, weights w, z (f32 bits).
 fn vu_fat_lane(c0: u32, c1: u32, c2: u32, w: u32, z: u32) -> u32 {
     let avg = vu_add(vu_mul(0x4b000000u | c1, 0x3f000000u), vu_mul(0x4b000000u | c2, 0x3f000000u));
     return vu_add(vu_mul(avg, w), vu_mul(0x4b000000u | c0, z)) & 0xffu;
 }
+#endif
 
 @vertex
 fn vertex(v: TieVertex) -> TieVertexOutput {
@@ -393,8 +391,15 @@ fn vertex(v: TieVertex) -> TieVertexOutput {
         baked_color = floor(mix(baked_color, average, k));
 #else
         rgba = 0u;
+#ifdef RERAC_NATIVE_MATH
+        let phase = u32(clamp(k, 0.0, 1.0) * 16777216.0);
+#endif
         for (var i = 0u; i < 32u; i += 8u) {
+#ifdef RERAC_NATIVE_MATH
+            let lane = fixed_fat_lane((c0 >> i) & 0xffu, (c1 >> i) & 0xffu, (c2 >> i) & 0xffu, phase);
+#else
             let lane = vu_fat_lane((c0 >> i) & 0xffu, (c1 >> i) & 0xffu, (c2 >> i) & 0xffu, lod.z, lod.w);
+#endif
             rgba |= lane << i;
         }
 #endif

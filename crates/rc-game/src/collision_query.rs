@@ -272,18 +272,34 @@ fn line_cell_list(a1024: V3, b1024: V3) -> Option<Vec<(F, [i32; 3])>> {
         if ia == ib { return None; }
         return Some(vec![(0, s)]);
     }
+    #[cfg(not(feature = "native-math"))]
     let d = vsub(b1024, a1024);
     let mut lists: [Vec<F>; 3] = Default::default();
     let mut dir = [0i32; 3];
     for k in 0..3 {
+        if s[k] == e[k] { continue; }
+        #[cfg(not(feature = "native-math"))]
         let q = div(ONE, d[k]); // vdiv Q, vf0w, vf1x
+        #[cfg(feature = "native-math")]
+        let q = {
+            let distance = f64::from(f32::from_bits(b1024[k])) - f64::from(f32::from_bits(a1024[k]));
+            f32_toward_zero(1.0 / f64::from(f32_toward_zero(distance)))
+        };
         let (mut at, end, step) = if e[k] - s[k] >= 0 { (s[k], e[k], 1) } else { (s[k] + 1, e[k] + 1, -1) };
         dir[k] = step;
         while at != end {
             at += step;
             // Plane k*4 in x1024 units, t = (plane - a) * (1/d), float bits clamped to [0, 1.0]
             // as signed integers (pminw/pmaxw): negatives -> +0.
+            #[cfg(not(feature = "native-math"))]
             let t = mul(sub(itof0(at << 12), a1024[k]), q);
+            #[cfg(feature = "native-math")]
+            let t = {
+                // Keep the reciprocal and product rounded toward zero. A
+                // rounded-up 1.0 ends the walk before it tests this cell.
+                let distance = f64::from(at << 12) - f64::from(f32::from_bits(a1024[k]));
+                f32_toward_zero(f64::from(f32_toward_zero(distance)) * f64::from(q)).to_bits()
+            };
             lists[k].push((t as i32).min(ONE as i32).max(0) as u32);
         }
     }
@@ -775,6 +791,11 @@ impl Volume {
     /// sphere: `pushed = ((c - hit) * Q) / 1024 + hit / 1024`; capsule: the same with the axis point
     /// at height `k = clamp(hit.z - c.z, 0, h)` and `k` subtracted again after scaling.
     fn pushed(&self, b: &Best, best: F, capsule: bool) -> V3 {
+        // A coincident contact has no outward displacement. The game's finite
+        // saturated reciprocal kept the zero offset at zero.
+        if cfg!(feature = "native-math") && best & !SIGN == 0 {
+            return vmuls(self.c1024, INV1024);
+        }
         let q = div(self.r1024, sqrt(best));
         let mut v = vsub(self.c1024, b.point);
         let mut k = 0;
@@ -1060,6 +1081,9 @@ pub fn coll_sphere_hero_groups(mesh: &Collision, centre: [f32; 3], radius: f32) 
         }
     }
     let b = best?;
+    if cfg!(feature = "native-math") && best_d & !SIGN == 0 {
+        return Some(output_scaled(b, best_d, Some(vmuls(c64, INV64)), INV64));
+    }
     let q = div(r64, sqrt(best_d)); // vrsqrt Q, vf30.x, vf24.x
     let v = vmuls(vmuls(vsub(c64, b.point), q), INV64);
     let pushed = vadd(v, vmuls(b.point, INV64));

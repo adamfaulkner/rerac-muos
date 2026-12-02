@@ -22,7 +22,7 @@
 //! job holds when none is in range.
 
 use crate::moby::MobySubmesh;
-use crate::tfrag_light::{ps2, DirLightSet, LightBank, NormalTable};
+use crate::tfrag_light::{add_palette_light, ps2, DirLightSet, LightBank, NormalTable};
 
 /// Four VU lanes as raw f32 bits.
 pub type V4 = [u32; 4];
@@ -45,6 +45,12 @@ fn is_zero(x: u32) -> bool {
 
 /// `L4` of VU0 28259: (sin a, cos a) as the VU computes them (`vf01.x`, `vf02.x`).
 pub fn vu0_sin_cos(a: u32) -> (u32, u32) {
+    #[cfg(feature = "native-math")]
+    let a = {
+        let angle = f32::from_bits(a);
+        if !angle.is_finite() { return (0, ps2::ONE); }
+        if angle.abs() > std::f32::consts::TAU { (angle % std::f32::consts::TAU).to_bits() } else { a }
+    };
     // I-register values reach the upper instruction one pair after their LOI (`:i`) load.
     let b = ps2::add(a, PI_2); // addi.x vf11, vf01, I
     let (pi, npi) = (ps2::add(0, PI), ps2::add(0, NEG_PI)); // addi.x vf05/vf06, vf00, I
@@ -240,7 +246,7 @@ pub fn light_vertex_m(l: &MobyLights, table: &NormalTable, m: &[V4; 3], azimuth:
     let f = lanes(|k| ps2::max(d[k], ps2::mul(d[k], l.neg_k[k])));
     // vf20 = C0*f.x + C1*f.y + C2*f.z; mula ACC = vf20 * Q; maddw vf11 = ACC + A * 1.
     let s = mat3(l.colors[0], l.colors[1], l.colors[2], [f[0], f[1], f[2]]);
-    let c = lanes(|k| ps2::add(ps2::mul(s[k], q), ps2::mul(l.ambient[k], ps2::ONE)));
+    let c = lanes(|k| add_palette_light(l.ambient[k], [ps2::mul(s[k], q)]));
     pack(c, multiplier)
 }
 

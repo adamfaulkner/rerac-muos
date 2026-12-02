@@ -491,6 +491,8 @@ fn record_measurement(suite: &mut Suite, play: &Play) -> anyhow::Result<()> {
     anyhow::ensure!(ticks > 0 && timing.frames >= 2, "gameplay or rendering ceased during measurement");
     let at = suite.stops[suite.stop].at.to_array();
     let movement = suite.origin.distance(Vec3::from_array(play.game.hero.position()));
+    anyhow::ensure!(movement.is_finite(),
+        "planet {} scene {} recorded non-finite movement", suite.config.levels[suite.planet], suite.stop);
     let sorted = {
         let mut sorted = timing.ms.clone();
         sorted.sort_unstable_by(f64::total_cmp);

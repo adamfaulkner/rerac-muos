@@ -252,6 +252,14 @@ fn ring_hit(w: &mut World, it: MobyId, ring: MobyId) {
 
 /// `0x30dcf0` for the ring `id` (module doc).
 pub fn ring_quads(table: &MobyTable, svc: &Services, id: MobyId) -> Option<FxQuads> {
+    // The original twenty sector angles from -0.9*pi through pi. Comparing an
+    // accumulated float against pi can end the ring one sector early.
+    const ANGLES: [u32; 20] = [
+        0xc034_f4ac, 0xc020_d97c, 0xc00c_be4c, 0xbff1_4639, 0xbfc9_0fda,
+        0xbfa0_d97b, 0xbf71_4638, 0xbf20_d97a, 0xbea0_d978, 0x3400_0000,
+        0x3ea0_d980, 0x3f20_d97e, 0x3f71_463c, 0x3fa0_d97d, 0x3fc9_0fdc,
+        0x3ff1_463b, 0x400c_be4d, 0x4020_d97c, 0x4034_f4ab, 0x4049_0fda,
+    ];
     let m = table.mobys.get(id)?;
     if m.pvars.len() < 0x20 { return None; }
     let pvf = |o: usize| crate::moby_update::services::pvar::ff(&m.pvars, o);
@@ -276,11 +284,8 @@ pub fn ring_quads(table: &MobyTable, svc: &Services, id: MobyId) -> Option<FxQua
         let inner_k = 0.96 - band * 0.03;
         let mut in_prev = [p[0] - rb * inner_k, p[1], top];
         let mut out_prev = [p[0] - rb, p[1], p[2]];
-        // The angle steps in the PS2's `add.s` (round toward zero): IEEE rounding lands the 19th step on π and the loop
-        // ends one sector short, leaving a gap in the ring.
-        let mut ap = Pf::b(0xc034_f4ac);
-        while ap < Pf::b(0x4049_0fdb) {
-            let a = ap.to_f32();
+        for angle in ANGLES {
+            let a = f32::from_bits(angle);
             let (cs, sn) = (a.cos(), a.sin());
             let inner = [p[0] + rb * inner_k * cs, p[1] + rb * inner_k * sn, top];
             let outer = [p[0] + rb * cs, p[1] + rb * sn, p[2]];
@@ -288,7 +293,6 @@ pub fn ring_quads(table: &MobyTable, svc: &Services, id: MobyId) -> Option<FxQua
             quads.push(FxQuad { corners: [[in_prev[0], in_prev[1], p[2] - 5.0], [inner[0], inner[1], p[2] - 5.0], out_prev, outer], st, rgba: [rgba; 4] });
             in_prev = inner;
             out_prev = outer;
-            ap += Pf::b(0x3ea0_d97c);
         }
         band += 0.1;
         grey = (grey.wrapping_sub(0xb)) & 0xff;

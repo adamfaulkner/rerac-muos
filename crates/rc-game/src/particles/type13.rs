@@ -12,12 +12,16 @@
 //! factor per tick, +0x30 z step per tick, +0x34 RGB (alpha byte rebuilt every tick).
 
 use super::{fast_dec_timer, rec, Particles};
-use crate::ps2v::{self, F};
+use crate::ps2v;
 use crate::rng::Rng;
 
-/// 96.0 and 127.0.
-const K96: F = 0x42c0_0000;
-const K127: F = 0x42fe_0000;
+/// Quantize the rate before multiplying by elapsed ticks. For example, the
+/// fifth NTSC fade-in tick adds 47, since the rate is just below 9.6.
+fn fade_alpha(span: i32, ticks: i32, duration: i32) -> i32 {
+    const ONE: i64 = 1 << 24;
+    let rate = i64::from(span) * ONE / i64::from(duration.max(1));
+    (i64::from(ticks) * rate / ONE) as i32
+}
 
 /// Update 0x280818 (no RNG): byte8 += byte 0x28; z += g; size *= growth; then
 /// * phase 0: `FastDecTimer`; when it fires, phase 1, timer `ticks(30)`, RGBA = 0x7f << 24 | RGB; else
@@ -39,16 +43,14 @@ pub fn update(sys: &mut Particles, i: usize, _rng: &mut Rng) {
             return;
         }
         let t10 = time.ticks(10);
-        let k = ps2v::div(K96, ps2v::itof0(time.ticks(10)));
         let d = t10.wrapping_sub(rec::i16(r, 0xa) as i32);
-        ps2v::ftoi0(ps2v::mul(ps2v::itof0(d), k)).wrapping_add(0x20)
+        fade_alpha(96, d, t10).wrapping_add(0x20)
     } else {
         if fast_dec_timer(r, 0xa) != 0 {
             sys.kill_part(i);
             return;
         }
-        let k = ps2v::div(K127, ps2v::itof0(time.ticks(0x1e)));
-        ps2v::ftoi0(ps2v::mul(ps2v::itof0(rec::i16(r, 0xa) as i32), k))
+        fade_alpha(127, rec::i16(r, 0xa) as i32, time.ticks(0x1e))
     };
     rec::set_u32(r, 4, (a as u32) << 24 | rec::u32(r, 0x34));
 }

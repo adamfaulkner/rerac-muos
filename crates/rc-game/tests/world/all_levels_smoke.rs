@@ -226,10 +226,13 @@ pub fn run_level(level: u32, ticks: u32) -> Option<Outcome> {
         let mut hits = CellHits { svc: &svc_cell, classes: &classes, coll: &mesh };
         let r = game.tick_with_hits(Some(&input(t).bytes()), &mesh, &mut anim.ctl(&ratchet), &mut hooks, &mut hits);
         ran = t + 1;
+        let hero = game.hero.position();
+        let cam = game.camera.out.pos_f32();
+        assert!(hero.into_iter().all(f32::is_finite), "level {level:02} tick {t}: non-finite hero position {hero:?}");
+        assert!(cam.into_iter().all(f32::is_finite), "level {level:02} tick {t}: non-finite camera position {cam:?}");
         if r.hero == rc_game::hero::HeroTick::OutOfBounds { break; }
         game.hero.damage.events.clear();
         // MobyProc's +0x31 stand-in (drawn: live, not hidden, within its draw distance of the camera).
-        let cam = game.camera.out.pos_f32();
         for m in game.mobys.mobys.iter_mut() {
             if m.state == rc_game::moby_runtime::state::END { break; }
             let d = ((m.position[0] - cam[0]).powi(2) + (m.position[1] - cam[1]).powi(2) + (m.position[2] - cam[2]).powi(2)).sqrt();

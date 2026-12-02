@@ -32,6 +32,7 @@
 //! when `f ≥ 1 − 0.1`, and with the FPU's truncating adds `1 − 0.1` = 0x3f666667 while the accumulator
 //! (0.1, then + 0.1 per tick) reaches only 0x3f666664 on the eighth lerp tick, so the period is **9 ticks**
 //! (IEEE round-to-nearest would give 8).
+//! An integer phase preserves the nine-tick cadence and indexes the original blend weights.
 //!
 //! **RNG**: the game draws the random drops from its single `rand` stream in moby-update order, so
 //! [`RippleSim::new`] (751's load-pass init) and [`RippleSim::tick`] (its update) take the caller's stream
@@ -178,6 +179,18 @@ pub type Heights = [Pf; G * G];
 /// Vertex grid side (17×17, `0x2b8c08`).
 pub const VG: usize = 17;
 
+// Original (previous, current) blend weights for the eight interpolation ticks.
+const RIPPLE_BLEND_WEIGHTS: [(u32, u32); 8] = [
+    (0x3f4c_cccd, 0x3e4c_cccd),
+    (0x3f33_3334, 0x3e99_9999),
+    (0x3f19_999a, 0x3ecc_cccc),
+    (0x3f00_0001, 0x3eff_ffff),
+    (0x3ecc_ccce, 0x3f19_9999),
+    (0x3e99_999c, 0x3f33_3332),
+    (0x3e4c_ccd4, 0x3f4c_cccb),
+    (0x3dcc_cce0, 0x3f66_6664),
+];
+
 /// 751 init values of the module constants 0x1cad00.. (`0x2fd0e8`).
 #[derive(Clone, Copy, Debug)]
 pub struct RippleConsts {
@@ -189,8 +202,6 @@ pub struct RippleConsts {
     pub refl: Pf,
     /// 0x1cad1c: damping threshold (0.16, not written by the init: the disc value).
     pub damp: Pf,
-    /// 0x1cad20: clock step 0.1.
-    pub step: Pf,
 }
 
 /// One patch at run time.
@@ -268,11 +279,12 @@ pub struct RippleTickInfo {
 pub struct RippleSim {
     pub patches: Vec<Patch>,
     pub consts: RippleConsts,
-    /// 0x161218 (newest), 0x16121c (previous), 0x161220 (drawn) buffer indices, 0x161224 the clock.
+    /// 0x161218 (newest), 0x16121c (previous), 0x161220 (drawn) buffer indices.
     pub cur: usize,
     pub prev: usize,
     pub render: usize,
-    pub clock: Pf,
+    /// Index into the blend weights. The sentinel phase advances the simulation.
+    clock_phase: usize,
     /// 0x1cad30: the light direction `(cos a, sin a, −1)·0.57735`.
     pub light: [Pf; 3],
     pub zones: Vec<rc_formats::water::RippleZone>,
@@ -357,7 +369,6 @@ impl RippleSim {
             cell: [ONE; 2],
             refl: Pf::b(0x3f66_6666),
             damp: Pf::f(m.consts[7]),
-            step: Pf::b(0x3dcc_cccd),
         };
         let patches = records
             .iter()
@@ -389,7 +400,7 @@ impl RippleSim {
             cur: 0,
             prev: 1,
             render: 2,
-            clock: Pf::b(0x3f8c_cccd),
+            clock_phase: RIPPLE_BLEND_WEIGHTS.len(),
             light,
             zones: Vec::new(),
             zone_masks: Vec::new(),
@@ -520,28 +531,26 @@ impl RippleSim {
         std::mem::swap(&mut self.cur, &mut self.prev);
     }
 
-    /// `0x2b7fe0`: step when `f ≥ 1 − 0.1` (then f = 0.1 and the drawn buffer is prev), else draw buffer 2 =
-    /// `lerp(prev, cur, f)` for every patch with a mask; then `f += 0.1`. Returns whether it stepped.
+    pub fn clock_phase(&self) -> usize { self.clock_phase }
+
+    /// `0x2b7fe0`: draw the previous buffer on the simulation step, then interpolate for eight ticks.
     pub fn clock(&mut self) -> bool {
-        let step = self.consts.step;
-        let stepped = ONE - step <= self.clock;
-        if stepped {
-            self.clock = step;
-            self.step();
-            self.render = self.prev;
-        } else {
+        if let Some(&(w, f)) = RIPPLE_BLEND_WEIGHTS.get(self.clock_phase) {
             self.render = 2;
-            let f = self.clock;
-            let w = ONE - f;
             let (pb, cb) = (self.prev, self.cur);
             for p in self.patches.iter_mut().filter(|p| p.mask != 0) {
                 for i in 0..G * G {
-                    p.buf[2][i] = Pf(ps2::add(ps2::mul(p.buf[pb][i].0, w.0), ps2::mul(p.buf[cb][i].0, f.0)));
+                    p.buf[2][i] = Pf(ps2::add(ps2::mul(p.buf[pb][i].0, w), ps2::mul(p.buf[cb][i].0, f)));
                 }
             }
+            self.clock_phase += 1;
+            false
+        } else {
+            self.clock_phase = 0;
+            self.step();
+            self.render = self.prev;
+            true
         }
-        self.clock += step;
-        stepped
     }
 
     /// One tick of the 751 update, state 1 (`0x2fd0e8`), with the camera position 0x167240 and the level
@@ -946,7 +955,7 @@ mod tests {
         let (prev, cur) = (s.prev, s.cur);
         let mut fs = Vec::new();
         for _ in 1..9 {
-            let f = s.clock.to_f32();
+            let f = f32::from_bits(RIPPLE_BLEND_WEIGHTS[s.clock_phase].1);
             assert!(!s.clock(), "lerp tick");
             assert_eq!(s.render, 2);
             let v = s.patches[0].buf[2][gi(5, 5)].to_f32();

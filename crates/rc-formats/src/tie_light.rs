@@ -16,7 +16,7 @@
 //!
 //! All arithmetic runs on PS2 float bit patterns ([`crate::tfrag_light::ps2`]).
 
-use crate::tfrag_light::{ps2, LightBank, PointLight, POINT_LIGHT_SLOTS};
+use crate::tfrag_light::{add_palette_light, light_reciprocal, ps2, LightBank, PointLight, POINT_LIGHT_SLOTS};
 use crate::tie::{TieClass, TieInstance};
 
 type V4 = [u32; 4];
@@ -72,7 +72,7 @@ pub fn column_lengths(inst: &TieInstance) -> [u32; 3] {
 fn unit_columns(inst: &TieInstance) -> [V4; 3] {
     let lens = column_lengths(inst);
     std::array::from_fn(|i| {
-        let inv = ps2::div(ps2::ONE, lens[i]);
+        let inv = light_reciprocal(lens[i]);
         let c = bits(inst.matrix[i]);
         [ps2::mul(c[0], inv), ps2::mul(c[1], inv), ps2::mul(c[2], inv), inv]
     })
@@ -139,14 +139,14 @@ pub fn light_regs(class: &TieClass, inst: &TieInstance, bank: &LightBank, points
             let pl = &p.bank[(list & 0xf) as usize % POINT_LIGHT_SLOTS];
             list >>= 4;
             let (col, pos) = (bits(pl.color), bits(pl.pos));
-            let inv_r = ps2::div(ps2::ONE, pos[3]);
+            let inv_r = light_reciprocal(pos[3]);
             let d: V4 = [ps2::sub(centre[0], pos[0]), ps2::sub(centre[1], pos[1]), ps2::sub(centre[2], pos[2]), pos[3]];
             let dist2 = len2(d);
             // vsubx.w vf0, vf4, vf4 (r*r - dist^2), cfc2 MAC flag 0x10 (sign of w): out of range.
             if ps2::sub(ps2::mul(pos[3], pos[3]), dist2) & ps2::SIGN != 0 { continue; }
             let dist = ps2::sqrt(dist2);
             let a = ps2::sub(ps2::ONE, ps2::mul(ps2::mul(ps2::ONE, inv_r), dist));
-            let inv_d = ps2::div(ps2::ONE, ps2::mul(ps2::ONE, dist));
+            let inv_d = light_reciprocal(ps2::mul(ps2::ONE, dist));
             for k in 0..3 { dp[k] = ps2::add(ps2::mul(d[k], inv_d), ps2::mul(dp[k], ps2::ONE)); }
             cp = vadd(cp, vmuls(col, a));
             n_in += 1;
@@ -193,8 +193,7 @@ pub fn light_slot(regs: &TieLightRegs, normal: [i16; 4], ambient: u16) -> [u8; 4
     let base = color_float(pext5(ambient));
     let mut out = [0u8; 4];
     for (c, o) in out.iter_mut().enumerate() {
-        let mut acc = ps2::mul(base[c], ps2::ONE);
-        for (l, fl) in f.iter().enumerate() { acc = ps2::add(acc, ps2::mul(regs.colors[l][c], *fl)); }
+        let mut acc = add_palette_light(base[c], [0, 1, 2].map(|i| ps2::mul(regs.colors[i][c], f[i])));
         if c < 3 { acc = ps2::min(acc, COLOR_CLAMP); }
         *o = acc as u8;
     }
@@ -288,7 +287,8 @@ mod tests {
         // The class-space light vectors: L_A = -N^T (0, 0, -1) = (+1, 0, 0) in class space (lane 0 of vf24),
         // but through the PS2 unit column: 3 * trunc(1/3) = 0x3f7fffff, one ULP below 1.0.
         let regs = light_regs(&class, &inst, &sun_bank(), None);
-        assert_eq!(regs.rows[0][0], 0x3f7f_ffff);
+        let unit = if cfg!(feature = "native-math") { f(1.0) } else { 0x3f7f_ffff };
+        assert_eq!(regs.rows[0][0], unit);
         assert_eq!(regs.back, [0, f(-0.5), 0]);
     }
 

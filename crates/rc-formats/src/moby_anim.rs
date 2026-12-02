@@ -435,9 +435,8 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
     let (sp, r) = (s.speed.to_bits(), s.rate.to_bits());
     s.flags = 0;
     if r == 0 { return false; }
-    // A zero-tick blend uses a positive infinite rate with native division.
-    // Land it explicitly before the forward step could evaluate Inf / Inf.
-    let mut instant = cfg!(feature = "native-math") && r == f32::INFINITY.to_bits();
+    // A zero-tick blend advances by one tick of the target key's rate.
+    let mut instant = cfg!(feature = "native-math") && r == INSTANT_BLEND_RATE;
     // Same sequence: adda.s ACC = 0 + t; madd.s t' = ACC + s·r. Transition: add.s t' = t + r.
     let mut t = if instant { ONE }
         else if s.seq_a == s.seq_b { ps2::add(ps2::add(0, s.t.to_bits()), ps2::mul(sp, r)) }
@@ -555,6 +554,10 @@ pub fn set_sequence(s: &mut AnimState, class: &MobyAnimClass, seq: u8, frame: i3
     set_sequence_ex(s, class, seq, frame, blend_ticks, snapshot_frame, false)
 }
 
+// The original rate slot stores the saturated quotient. Native builds use a
+// finite marker and handle the landing directly in advance().
+pub(crate) const INSTANT_BLEND_RATE: u32 = if cfg!(feature = "native-math") { f32::MAX.to_bits() } else { ps2::MAX };
+
 /// `MobyAnimBlendEx` 0x26c7a8 (boot `0x2130d8`): [`set_sequence`] whose snapshot is also taken when no blend runs
 /// with `force` (its flag 4). Its flags 1 / 2 (the snapshot's 0x100 / 0x200: skip the pose-layer lists) change nothing
 /// here (the port's snapshots carry no layers). [L] The frame is clamped as the plain blend does (the game passes it
@@ -578,7 +581,11 @@ pub fn set_sequence_ex(s: &mut AnimState, class: &MobyAnimClass, seq: u8, frame:
     s.speed = 1.0;
     s.t = 0.0;
     s.flags &= !2;
-    s.rate = f32::from_bits(ps2::div(ONE, (blend_ticks as f32).to_bits()));
+    s.rate = f32::from_bits(if blend_ticks == 0 {
+        INSTANT_BLEND_RATE
+    } else {
+        ps2::div(ONE, (blend_ticks as f32).to_bits())
+    });
     true
 }
 
@@ -1460,7 +1467,7 @@ mod tests {
         assert!(set_sequence(&mut s, &c, 1, 0, 0, &mut snap));
         assert!(snap.is_none(), "t = 0: no snapshot, key A kept");
         assert_eq!((s.seq_a, s.frame_a, s.seq_b, s.frame_b, s.t, s.speed), (0, 0, 1, 0, 0.0, 1.0));
-        assert_eq!(s.rate.to_bits(), ps2::MAX, "1 / 0 on the FPU");
+        assert_eq!(s.rate.to_bits(), INSTANT_BLEND_RATE);
         advance(&mut s, &c);
         assert_eq!((s.seq_a, s.frame_a, s.seq_b, s.frame_b, s.t, s.rate), (1, 0, 1, 1, 0.5, 0.5));
         // Five ticks: rate 1/5, t reaches 1 after five advances (then the target's own rate).

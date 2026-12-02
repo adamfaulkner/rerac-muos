@@ -279,7 +279,6 @@ fn vmul(a: V4, b: V4) -> V4 { [0, 1, 2, 3].map(|k| ps2::mul(a[k], b[k])) }
 /// `vmulbc`: every lane times one scalar.
 fn vmuls(a: V4, s: u32) -> V4 { a.map(|x| ps2::mul(x, s)) }
 /// `vadda / vmadd` step: `acc + a * s` per lane.
-fn vmadds(acc: V4, a: V4, s: u32) -> V4 { [0, 1, 2, 3].map(|k| ps2::add(acc[k], ps2::mul(a[k], s))) }
 /// `vmul.xyz t, a, b; vadday.x ACC, t, t; vmaddz.x r, vf21(1.0), t`: `(ax*bx + ay*by) + 1.0*(az*bz)`.
 fn dot3(a: V4, b: V4) -> u32 {
     let p = vmul(a, b);
@@ -287,6 +286,38 @@ fn dot3(a: V4, b: V4) -> u32 {
 }
 /// Colour byte -> float `65536 + c / 128` (`pextlb/pextlh` to words, `padduw` with 0x47800000).
 fn color_float(c: [u8; 4]) -> V4 { c.map(|b| 0x4780_0000 + b as u32) }
+
+/// The lighting palettes encode a byte step as 1/128 above a bias of 65536.
+/// Accumulate in quarter-byte units so rounding a small light contribution
+/// against the large bias cannot round a color up to the next byte.
+#[inline]
+pub(crate) fn add_palette_light<const N: usize>(base: u32, terms: [u32; N]) -> u32 {
+    if !cfg!(feature = "native-math") {
+        return terms.into_iter().fold(base, ps2::add);
+    }
+    const BIAS: f32 = 65536.0;
+    let mut quarters = ((f32::from_bits(base) - BIAS) * 512.0) as i32;
+    for term in terms {
+        let light = f32::from_bits(term);
+        // The encoded value has twice the precision just below the bias.
+        let contribution = if quarters < 0 {
+            (light * 512.0) as i32
+        } else {
+            ((light * 256.0) as i32).saturating_mul(2)
+        };
+        quarters = quarters.saturating_add(contribution);
+        quarters &= if quarters < 0 { !1 } else { !3 };
+    }
+    (BIAS + quarters as f32 / 512.0).to_bits()
+}
+
+/// A zero-length vector has no direction. The light falloff at zero radius
+/// or distance still has a zero product with distance.
+#[inline]
+pub(crate) fn light_reciprocal(length: u32) -> u32 {
+    if cfg!(feature = "native-math") && length & !ps2::SIGN == 0 { 0 } else { ps2::div(ps2::ONE, length) }
+}
+
 /// `vminibcx.xyz` with 0x478000ff, then `ppach/ppacb`: the low byte of each lane.
 fn pack_color(v: V4) -> [u8; 4] {
     let clamp = 0x4780_00ff;
@@ -353,28 +384,27 @@ fn light_vertex_n(bank: &LightBank, n: &V4, l: &VertexLight) -> [u8; 4] {
     let db = dot3(*n, s.db);
     let da = ps2::max(da, ps2::mul(da, s.wa));
     let db = ps2::max(db, ps2::mul(db, s.wb));
-    let acc = vmuls(color_float(pext5(l.color)), ps2::ONE);
-    let acc = vmadds(acc, s.ca, da);
-    pack_color(vmadds(acc, s.cb, db))
+    let base = color_float(pext5(l.color));
+    pack_color(std::array::from_fn(|k| add_palette_light(base[k], [ps2::mul(s.ca[k], da), ps2::mul(s.cb[k], db)])))
 }
 
 /// Point-light pass for one vertex (only when `r^2 - |p - L|^2` is not negative).
 fn point_light_vertex(pl: &PointLight, base: [u32; 3], pos: [i16; 3], n: &V4, rgba: [u8; 4]) -> Option<[u8; 4]> {
     let (c, lp) = (bits(pl.color), bits(pl.pos));
     let p = [0, 1, 2].map(|k| ps2::add(ps2::itof12((pos[k] as i32) << 2), base[k]));
-    let inv_r = ps2::div(ps2::ONE, lp[3]);
+    let inv_r = light_reciprocal(lp[3]);
     let dv: V4 = [ps2::sub(p[0], lp[0]), ps2::sub(p[1], lp[1]), ps2::sub(p[2], lp[2]), 0];
     let dist2 = dot3(dv, dv);
     // `vsubx.w vf0, r2, dist2` only sets flags; `cfc2` MAC flag 0x10 (sign of w) skips the vertex.
     if ps2::sub(ps2::mul(lp[3], lp[3]), dist2) & ps2::SIGN != 0 { return None; }
     let dist = ps2::sqrt(dist2);
     let falloff = ps2::sub(ps2::ONE, ps2::mul(inv_r, dist));
-    let scale = ps2::mul(falloff, ps2::div(ps2::ONE, dist));
+    let scale = ps2::mul(falloff, light_reciprocal(dist));
     let v = [ps2::mul(dv[0], scale), ps2::mul(dv[1], scale), ps2::mul(dv[2], scale), 0];
     let d = dot3(*n, v);
     let d = ps2::max(d, ps2::mul(d, c[3]));
-    let acc = vmuls(color_float(rgba), ps2::ONE);
-    Some(pack_color(vmadds(acc, c, d)))
+    let base = color_float(rgba);
+    Some(pack_color(std::array::from_fn(|k| add_palette_light(base[k], [ps2::mul(c[k], d)]))))
 }
 
 /// Runs `LightTfrags` for one tfrag and returns its new RGBA array (the game writes it back over
@@ -431,6 +461,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "native-math"))]
     fn ps2_arithmetic_truncates() {
         assert_eq!(ps2::add(f(65536.0), f(0.5 / 128.0 * 1.999)), f(65536.0)); // below the 1/128 grid
         assert_eq!(ps2::add(f(65536.0), f(1.0)), f(65537.0));
@@ -450,6 +481,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "native-math"))]
     fn ps2_narrow_arithmetic_matches_wide_reference() {
         // Freeze the former wide integer implementation as an independent
         // oracle. In particular, IEEE round-to-zero addition is NOT this

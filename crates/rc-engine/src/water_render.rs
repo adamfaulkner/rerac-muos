@@ -697,7 +697,7 @@ fn draw_ripples(
         crate::asset_write::set_buffer(&mut *buffers, &st.ripple_buf, &st.ripple_bytes);
     }
     if st.stats && st.ticks.is_multiple_of(60) {
-        if let Some(s) = sim.as_deref() { println!("water: tick {} active patches {active} clock {:?} render buffer {}", st.ticks, s.clock, s.render); }
+        if let Some(s) = sim.as_deref() { println!("water: tick {} active patches {active} phase {} render buffer {}", st.ticks, s.clock_phase(), s.render); }
     }
 }
 

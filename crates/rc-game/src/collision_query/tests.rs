@@ -362,6 +362,19 @@ fn sphere_takes_the_closest_face() {
 }
 
 #[test]
+fn coincident_contacts_keep_the_centre() {
+    let mesh = floor(10.0, 3);
+    let centre = [9.0, 9.0, 10.0];
+    let sphere = coll_sphere(&mesh, centre, 0.5, QueryFlags::NONE).unwrap();
+    let capsule = coll_capsule(&mesh, centre, 1.5, 0.5, QueryFlags::NONE).unwrap();
+    for hit in [sphere, capsule] {
+        assert_eq!(hit.best, 0.0);
+        assert_eq!(hit.point, centre);
+        assert_eq!(hit.pushed_centre, Some(centre));
+    }
+}
+
+#[test]
 fn capsule_floor_wall_and_height() {
     let m = floor(10.0, 1);
     // Base 0.3 above the floor, radius 0.5: pushed up to touch.

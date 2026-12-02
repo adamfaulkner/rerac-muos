@@ -20,7 +20,7 @@
 //! All arithmetic runs on PS2 float bit patterns ([`crate::tfrag_light::ps2`]).
 
 use crate::shrub::{ShrubClass, ShrubInstance};
-use crate::tfrag_light::{ps2, LightBank, PointLight, POINT_LIGHT_SLOTS};
+use crate::tfrag_light::{add_palette_light, light_reciprocal, ps2, LightBank, PointLight, POINT_LIGHT_SLOTS};
 
 type V4 = [u32; 4];
 
@@ -150,7 +150,7 @@ pub fn light_regs(class: &ShrubClass, inst: &ShrubInstance, bank: &LightBank, po
             list >>= 4;
             let (col, pos) = (bits(pl.color), bits(pl.pos));
             // vdiv Q, vf0w, r; vsub.xyz v = centre - pos (w stays r); |v|² with vf21.
-            let inv_r = ps2::div(ps2::ONE, pos[3]);
+            let inv_r = light_reciprocal(pos[3]);
             let v: V4 = [ps2::sub(centre[0], pos[0]), ps2::sub(centre[1], pos[1]), ps2::sub(centre[2], pos[2]), pos[3]];
             let dist2 = len2(v);
             // vsubx.w vf0, vf4, vf4 = r*r - |v|²; cfc2 MAC flag 0x10 (sign of w): out of range.
@@ -158,7 +158,7 @@ pub fn light_regs(class: &ShrubClass, inst: &ShrubInstance, bank: &LightBank, po
             let dist = ps2::sqrt(dist2);
             // vmulq.w vf11 = (1.0 * 1/r) * dist; vsubw.w vf11 = 1 - that; vdiv Q = 1 / (1.0 * dist).
             let a = ps2::sub(ps2::ONE, ps2::mul(ps2::mul(ps2::ONE, inv_r), dist));
-            let inv_d = ps2::div(ps2::ONE, ps2::mul(ps2::ONE, dist));
+            let inv_d = light_reciprocal(ps2::mul(ps2::ONE, dist));
             // vmulaq.xyz ACC = v * Q; vmaddw.xyz dir = ACC + dir * 1.0; vadd.xyzw colour += col * a.
             for k in 0..3 { dp[k] = ps2::add(ps2::mul(v[k], inv_d), ps2::mul(dp[k], ps2::ONE)); }
             let c = vmuls(col, a);
@@ -205,8 +205,7 @@ pub fn light_normal(regs: &ShrubLightRegs, normal: [i16; 4]) -> [u8; 4] {
     }
     let mut out = [0u8; 4];
     for (c, o) in out.iter_mut().enumerate() {
-        let mut acc = ps2::mul(regs.ambient[c], ps2::ONE);
-        for (l, fl) in f.iter().enumerate() { acc = ps2::add(acc, ps2::mul(regs.colors[l][c], *fl)); }
+        let mut acc = add_palette_light(regs.ambient[c], [0, 1, 2].map(|i| ps2::mul(regs.colors[i][c], f[i])));
         if c < 3 { acc = ps2::min(acc, COLOR_CLAMP); }
         *o = acc as u8;
     }
@@ -395,7 +394,8 @@ mod tests {
         assert_eq!(p[0], [127, 63, 31, 0x80]);
         // vrsqrt: 3 * (1 / sqrt(9)) = 3 * 0.33333331 = 0x3f7fffff, one ULP below 1.0 (the class-space light).
         let regs = light_regs(&class, &instance(m, 2, [0, 0, 0]), &sun_bank(), None);
-        assert_eq!(regs.rows[0][0], 0x3f7f_ffff);
+        let unit = if cfg!(feature = "native-math") { f(1.0) } else { 0x3f7f_ffff };
+        assert_eq!(regs.rows[0][0], unit);
         // Mirrored instance (column 0 negated): class +X now faces world -Z, away from the sun.
         let mut mm = m;
         mm[0] = [0.0, 0.0, -3.0, 0.0];

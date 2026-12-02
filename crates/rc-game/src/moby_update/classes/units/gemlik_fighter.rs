@@ -178,10 +178,11 @@ fn advance(w: &mut World, id: MobyId, p: usize) -> bool {
     let s = c::pf(w, id, o::SPEED);
     let mut wrapped = false;
     let keep = if 0.0 <= l - a && s > l - a { false } else { s <= l };
-    // `div.s` (a fighter appears on its node, the last node the same: 0 / 0 is +MAX on the EE, so t clamps to 1 where an
-    // `f32` 0 / 0 made its position NaN for good).
-    let mut t = if keep { (Pf::f(a) / Pf::f(l)).to_f32() } else { 0.0 };
-    if !keep {
+    let t = if keep {
+        // On spawn the previous and current path nodes coincide. The game's
+        // saturated quotient selected the end of that zero-length segment.
+        if l == 0.0 { 1.0 } else { (Pf::f(a) / Pf::f(l)).to_f32() }
+    } else {
         let cur = c::pi16(w, id, o::NODE);
         c::set_pi16(w, id, o::LAST, cur);
         let mut nx = cur + c::pu8(w, id, o::WAY) as i8 as i16;
@@ -191,8 +192,8 @@ fn advance(w: &mut World, id: MobyId, p: usize) -> bool {
         if under { nx = (n - 1) as i16; }
         c::set_pi16(w, id, o::NODE, nx);
         wrapped = over || under;
-        t = 0.0;
-    }
+        0.0
+    };
     let t = t.clamp(0.05, 1.0);
     let target = get(c::pi16(w, id, o::NODE));
     let mut vel = c::scale(c::pv4(w, id, o::VEL), 1.0 - t);

@@ -27,12 +27,17 @@ pub fn div(a: u32, b: u32) -> u32 {
 
 #[inline]
 pub fn sqrt(x: u32) -> u32 {
-    f32::from_bits(x).sqrt().to_bits()
+    // The game's square-root instruction takes the magnitude of its operand.
+    f32::from_bits(x).abs().sqrt().to_bits()
 }
 
 #[inline]
 pub fn rsqrt(a: u32, b: u32) -> u32 {
-    (f32::from_bits(a) / f32::from_bits(b).sqrt()).to_bits()
+    let numerator = f32::from_bits(a);
+    let length = f32::from_bits(b).abs().sqrt();
+    // Normalizing an empty light or an all-zero pose must leave its lanes zero.
+    if length == 0.0 { return f32::MAX.copysign(numerator).to_bits(); }
+    (numerator / length).to_bits()
 }
 
 #[inline]

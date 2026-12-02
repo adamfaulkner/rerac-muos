@@ -122,8 +122,8 @@ pub fn fog_value(depth: f32, fog: &LevelFog) -> u32 {
 #[cfg_attr(not(test), allow(dead_code))] // CPU reference for tie.wgsl, exercised by the tests
 pub fn vu_fat_color(c0: u8, c1: u8, c2: u8, w: u32, z: u32) -> u8 {
     let pal = |c: u8| 0x4b00_0000 | c as u32;
-    let avg = ps2::add(ps2::mul(pal(c1), 0x3f00_0000), ps2::mul(pal(c2), 0x3f00_0000));
-    ps2::add(ps2::mul(avg, w), ps2::mul(pal(c0), z)) as u8
+    let avg = vu_add(vu_mul(pal(c1), 0x3f00_0000), vu_mul(pal(c2), 0x3f00_0000));
+    vu_add(vu_mul(avg, w), vu_mul(pal(c0), z)) as u8
 }
 
 /// `ps2::mul` for non-negative operands in 32-bit integer arithmetic (the WGSL `vu_mul`, line for line).
@@ -800,6 +800,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "native-math"))]
     fn integer_vu_ops_match_the_float_model() {
         let mut s = 0x1234_5678u32;
         let mut rnd = || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
@@ -825,6 +826,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "native-math"))]
     fn fat_colour_blend() {
         let at = |depth: f32| { let p = tie_lod(depth, D); (p.w.to_bits(), p.z.to_bits()) };
         // k = 0 (static LOD) gives the first slot exactly; k = 1 the truncated average of the other two.
@@ -849,6 +851,23 @@ mod tests {
             // The truncated products can cost one step: white may dim to 254 while morphing.
             assert!(matches!(vu_fat_color(255, 255, 255, w, z), 254 | 255));
         }
+    }
+
+    #[test]
+    #[cfg(feature = "native-math")]
+    fn fixed_colour_blend_never_wraps() {
+        const ONE: u32 = 1 << 24;
+        let fixed = |c0: u32, c1: u32, c2: u32, phase: u32| {
+            (c0 * (ONE - phase) + ((c1 + c2) >> 1) * phase) >> 24
+        };
+        for i in 0..=10_000 {
+            let phase = (u64::from(ONE) * i / 10_000) as u32;
+            assert_eq!(fixed(0u32, 0, 0, phase), 0);
+            assert_eq!(fixed(255, 255, 255, phase), 255);
+            assert!((40..=200).contains(&fixed(40, 255, 145, phase)));
+        }
+        assert_eq!(fixed(7, 201, 14, 0), 7);
+        assert_eq!(fixed(7, 201, 14, ONE), 107);
     }
 
     #[test]

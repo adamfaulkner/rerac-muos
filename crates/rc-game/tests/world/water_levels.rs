@@ -249,10 +249,10 @@ fn managers_run_on_their_levels() {
         assert!(n.is_some(), "level {level:02}: the load pass initialised the ripple module");
         let (mut steps, mut active_max) = (0, 0);
         for _ in 0..400 {
-            let clock0 = s.svc.water.sim.as_ref().unwrap().clock;
+            let phase0 = s.svc.water.sim.as_ref().unwrap().clock_phase();
             s.tick(PadInput::neutral());
             let sim = s.svc.water.sim.as_ref().unwrap();
-            if sim.clock < clock0 { steps += 1; }
+            if sim.clock_phase() < phase0 { steps += 1; }
             active_max = active_max.max(sim.patches.iter().filter(|p| p.mask != 0).count());
         }
         let registered = s.svc.draw_callbacks.list1.iter().any(|(c, _)| *c == rc_game::moby_update::classes::draw_callbacks::Callback::RipplePatches);
@@ -311,7 +311,7 @@ fn novalis_751_port_is_the_ripple_module() {
         if table.mobys.iter().any(|m| m.o_class == 787) { break; }
         let port = svc.water.sim.as_ref().unwrap();
         assert_eq!(rng.state, rng2.state, "tick {k}: the stream");
-        assert_eq!(port.clock, direct.clock, "tick {k}");
+        assert_eq!(port.clock_phase(), direct.clock_phase(), "tick {k}");
         for (a, b) in port.patches.iter().zip(&direct.patches) {
             assert_eq!(a.buf, b.buf, "tick {k}");
             assert_eq!(a.mask, b.mask, "tick {k}");

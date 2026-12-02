@@ -646,7 +646,8 @@ pub fn is_active(m: &Moby, cam: V4) -> bool {
     if acc.sign() { return false; }
     let dz = p[2] - cam[2];
     let v = acc - Pf::ONE * (dz * dz); // vmsubz.x vf2, vf4, vf2
-    !v.sign() // qmfc2, dsll32, bltz
+    // A hidden actor with invalid native coordinates cannot pass the radius test.
+    !v.sign() && (!cfg!(feature = "native-math") || v.to_f32().is_finite())
 }
 
 /// `fun_0020def8` 0x265bd8: rows from the Euler angles (unless mode 0x100, which keeps the stored rows),
@@ -1058,7 +1059,7 @@ mod root_tests {
             let sq = d.map(|x| x * x);
             let r = Pf::from_i32(m.update_dist as i32);
             let acc = ((r * r - Pf::ONE * sq[0]) - Pf::ONE * sq[1]) - Pf::ONE * sq[2];
-            !acc.sign()
+            !acc.sign() && (!cfg!(feature = "native-math") || acc.to_f32().is_finite())
         }
         let mut seed = 0x8e17_34cdu32;
         let mut next = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed };

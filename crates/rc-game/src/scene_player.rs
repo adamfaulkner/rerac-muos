@@ -62,6 +62,8 @@ pub const AUDIO_LEAD: u32 = 3;
 pub const END_FADE_FRAMES: u32 = 12;
 /// Fade decrement per tick (0x2aca80: 1.0 → 0.66 → 0.32 → 0).
 pub const FADE_STEP: Pf = Pf::b(0x3eae_147b);
+// The game draws these exact coverage values on the first two scene ticks.
+const SCENE_FADE: [f32; 3] = [1.0, f32::from_bits(0x3f28_f5c3), f32::from_bits(0x3ea3_d70b)];
 /// Skip is possible from this scene tick on (`ticks(0x12)`).
 pub const SKIP_MIN_TICKS: i32 = 18;
 /// `FUN_0027a460(ticks(30))`: music resume delay after the end.
@@ -229,8 +231,6 @@ pub struct ScenePlayer {
     tick: i32,
     chunk: usize,
     chunk_tick: u32,
-    /// 0x15f3fc.
-    fade: Pf,
     skipped: bool,
     /// Black coverage accumulated by the running `FadeToBlack`.
     black: f32,
@@ -328,7 +328,6 @@ impl ScenePlayer {
             tick: 0,
             chunk: 0,
             chunk_tick: 0,
-            fade: Pf::ONE,
             skipped: false,
             black: 0.0,
             from_black: false,
@@ -366,7 +365,9 @@ impl ScenePlayer {
             camera: self.last_camera,
             actors: self.last_actors.clone(),
             black,
-            fade: self.fade.to_f32(),
+            fade: if frame == Frame::Finished { 0.0 } else {
+                SCENE_FADE.get(self.tick as usize).copied().unwrap_or(0.0)
+            },
             subtitle: self.last_subtitle.clone(),
             audio: Vec::new(),
             hud_hidden: true,
@@ -402,7 +403,6 @@ impl ScenePlayer {
             Phase::Finished | Phase::Done => {
                 let first = self.phase == Phase::Finished;
                 self.phase = Phase::Done;
-                self.fade = Pf::ZERO;
                 let mut o = self.out(Frame::Finished, false, 1.0);
                 o.subtitle = None;
                 if first {
@@ -424,12 +424,10 @@ impl ScenePlayer {
 
     /// `CutsceneModeUpdate` (0x2aca80).
     fn play(&mut self, pad: &PadState) -> SceneTick {
-        self.fade -= FADE_STEP;
         self.tick += 1;
         self.chunk_tick += 1;
-        if self.fade < Pf::ZERO { self.fade = Pf::ZERO; }
         let mut end = self.scene.end_tick() <= self.tick;
-        if SKIP_MIN_TICKS <= self.tick && self.fade == Pf::ZERO {
+        if SKIP_MIN_TICKS <= self.tick {
             let start = pad.pressed & button::START != 0;
             let all_shoulders = pad.held & 0xf == 0xf;
             let skip = if !self.ctx.start_alone_skips() || !start { start && all_shoulders } else { true };
@@ -471,7 +469,7 @@ impl ScenePlayer {
         } else {
             None
         };
-        let fade = self.fade.to_f32();
+        let fade = SCENE_FADE.get(self.tick as usize).copied().unwrap_or(0.0);
         self.out(Frame::Playing, true, fade)
     }
 }
@@ -639,7 +637,7 @@ mod tests {
         assert!(v[10].world_runs && !v[9].world_runs);
         let t1 = &v[11];
         assert_eq!((t1.scene_tick, t1.camera.unwrap().eye[0]), (1, 1.0));
-        assert_eq!(t1.fade, (Pf::ONE - FADE_STEP).to_f32());
+        assert_eq!(t1.fade.to_bits(), 0x3f28_f5c3);
     }
 
     #[test]
