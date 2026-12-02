@@ -554,17 +554,19 @@ fn vol_prim(p: &MobyCollPrim, m: &CollMoby, pos: V3, joints: &[[F; 4]], c: V3, c
             let e = vsub(b, a);
             let w = vsub(c, a);
             if !capsule {
-                let t = min(max(add(0, div(dot_x(w, e), dot_x(e, e))), 0), ONE);
+                let ee = dot_x(e, e);
+                if ee & !SIGN == 0 { return (a, r); }
+                let t = min(max(add(0, div(dot_x(w, e), ee)), 0), ONE);
                 return (vadd(a, vmuls(e, t)), r);
             }
             // Capsule: 2-D closest point, or the base z clamped to the segment when |e.xy|² <= 1.
             let wd = add(mul(w[0], e[0]), mul(w[1], e[1]));
             let ee = add(mul(e[0], e[0]), mul(e[1], e[1]));
-            let q = div(wd, ee);
             if !neg(sub(ONE, ee & !SIGN)) {
                 let b = vadd(e, a);
                 (vec_z(a, min(b[2], max(a[2], c[2]))), r)
             } else {
+                let q = div(wd, ee);
                 let t = min(max(add(0, q), 0), ONE);
                 (vmadds(a, e, t), r)
             }
@@ -584,6 +586,8 @@ fn vol_prim_test(c: V3, r: F, cc: V3, rad: F, best: F) -> Option<(V3, V3, F)> {
     let d2 = dot_x(e, e);
     let s = sub(rr2, d2);
     if neg(s) { return None; }
+    // On the centreline there is no contact direction or outward offset.
+    if d2 & !SIGN == 0 { return (!neg(sub(best, 0))).then_some((cc, [0; 3], 0)); }
     let dist = add(0, sqrt(d2)); // vsqrt Q; vaddq.x vf2, vf0, Q
     let q = add(0, div(ONE, dist)); // vdiv Q, vf0w, vf2x
     let k = min(mul(dist, ONE), rad); // vminibcw.x

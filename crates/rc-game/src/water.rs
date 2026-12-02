@@ -624,8 +624,8 @@ impl RippleSim {
     /// The last part of the 751 tick (zone 5's waterfall foam), after the drip.
     pub fn tick_mist(&mut self, info: &mut RippleTickInfo, rng: &mut Rng, counter: u64, mut parts: Option<&mut crate::particles::Particles>) {
         // Zone 5: the waterfall foam at the foot of the fall (0x2fd750..0x2fd944): one flat foam ring (type 57) on the
-        // row 0x1fa6a0[counter % 20], then up to 20 mist puffs (type 56) down the fall, each with odds 1/32. Standard
-        // f32 for the positions; the row loop's 0.05 steps keep the PS2 sum (the loop count).
+        // row 0x1fa6a0[counter % 20], then one mist trial per row, each with odds 1/32. The original
+        // accumulated 0.05 rounds down and takes 21 trials. Keep the shared RNG's trial count integer.
         if info.zone == 5 {
             use crate::particles::{type56, type57};
             let row = self.mist_rows.get((counter % 20) as usize).copied().unwrap_or(0) as f32 / 20.0;
@@ -637,11 +637,11 @@ impl RippleSim {
                 Some(p) => { type57::spawn(p, rng, 1.0, spin, pos, [0.02, 0.0, 0.0, 0.0]); }
                 None => { rng.randi(0x10); rng.randf(0.0, 256.0); }
             }
-            let (mut t, dt) = (Pf::ZERO, Pf::b(0x3d4c_cccd));
-            while t < ONE {
+            for row in 0..=20 {
                 if rng.randi(0x20) == 0 {
                     let x = rng.randf(-0.6, 0.6) + 178.0;
-                    let y = (t.to_f32() * -11.0 + 176.0) + rng.randf(-0.1, 0.1);
+                    let t = row as f32 * 0.05;
+                    let y = (t * -11.0 + 176.0) + rng.randf(-0.1, 0.1);
                     let z = rng.randf(-0.2, 0.0) + 39.0;
                     let size = rng.randf(4.0, 10.0);
                     match parts.as_deref_mut() {
@@ -650,7 +650,6 @@ impl RippleSim {
                     }
                     info.mist += 1;
                 }
-                t += dt;
             }
         }
         self.last = *info;
@@ -871,6 +870,16 @@ mod tests {
         assert!((bob(16).to_f32()).abs() < 1e-5);
         assert_eq!(bob(5), bob(69));
         assert!((blend_z(10.0, 20.0, Pf::f(0.25)) - 17.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn native_math_waterfall_consumes_the_gameplay_rng_trials() {
+        let mut sim = one_patch();
+        let mut info = RippleTickInfo { zone: 5, ..Default::default() };
+        let mut rng = Rng { state: 1234 };
+        sim.tick_mist(&mut info, &mut rng, 0, None);
+        assert_eq!(info.mist, 0);
+        assert_eq!(rng.state, 0x92c2_eee8, "five ring draws and all 21 mist trials advance the shared stream");
     }
 
     #[test]

@@ -867,6 +867,7 @@ pub(crate) fn sphere_tri(fl: u32, c_rel: V3, v0: V3, v1: V3, v2: V3, best_d: F) 
     let n = cross(e2, e1);
     let s = dot_x(w, n);
     let nn = dot_x(n, n);
+    if nn & !SIGN == 0 { return None; } // A zero-area face has no plane to project onto.
     let q = div(s, nn);
     if fl & 0x10 == 0 && neg(s) { return None; }
     let nq = vmuls(n, q);
@@ -890,6 +891,7 @@ pub(crate) fn capsule_tri(fl: u32, c_rel: V3, h: F, v0: V3, v1: V3, v2: V3, best
     let st = dot_x(top, n);
     if fl & 0x10 == 0 && neg(sb & st) { return None; }
     let nn = dot_x(n, n);
+    if nn & !SIGN == 0 { return None; }
     // Axis point (vf13) and its plane offset N*Q (vf8).
     let axis_from = |pz: F| {
         // 0x213bd8: k = clamp(pz - base.z, 0, h); axis = (base.x, base.y, k + base.z).

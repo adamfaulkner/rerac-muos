@@ -166,6 +166,7 @@ pub fn clamp_len(v: &mut V4, max: Pf) {
 pub fn reflect(vel: V4, n: V4) -> V4 {
     let a = [Pf::ZERO - vel[0], Pf::ZERO - vel[1], Pf::ZERO - vel[2], vel[3]];
     let nn = (n[0] * n[0] + n[1] * n[1]) + Pf::ONE * (n[2] * n[2]);
+    if nn.is_zero() { return vel; }
     let q = Pf::ONE / nn.sqrt();
     let nh = [n[0] * q, n[1] * q, n[2] * q];
     let d = (a[0] * nh[0] + a[1] * nh[1]) + Pf::ONE * (a[2] * nh[2]);

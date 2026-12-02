@@ -693,6 +693,43 @@ fn moby_sphere_primitive_line_sphere_capsule() {
 }
 
 #[test]
+fn native_math_centered_actor_contacts_still_hit() {
+    let w = World::new();
+    scene!(w, src, sc);
+    let none = Collision::default();
+    let flags = QueryFlags::NONE;
+    let centre = [40.0, 40.0, 22.0];
+    let base = [40.0, 40.0, 21.5];
+    let sphere = coll_sphere_m(&none, Some(&sc), centre, 0.5, flags, None).expect("centered sphere hit");
+    let capsule = coll_capsule_m(&none, Some(&sc), base, 1.0, 0.5, flags, None).expect("centered capsule hit");
+    for (hit, pushed) in [(sphere, centre), (capsule, base)] {
+        assert_eq!((hit.moby, hit.primitive), (Some(1), Some(0)));
+        assert_eq!(hit.best, 0.0);
+        assert_eq!(hit.point, centre);
+        assert_eq!(hit.normal, [0.0; 3]);
+        assert_eq!(hit.pushed_centre, Some(pushed));
+    }
+    assert_eq!(coll_sphere_mobys(&sc, centre, 0.5, flags, None), vec![1], "area hit lists the actor");
+}
+
+#[test]
+fn native_math_degenerate_actor_faces_do_not_make_contacts() {
+    let mut w = World::new();
+    w.classes.insert(500, MobyCollision {
+        vertices: vec![[-512, 0, 1024, 0], [512, 0, 1024, 0], [0, 0, 1024, 0]],
+        faces: vec![[0, 1, 1, 0xe9], [0, 1, 2, 0xe9]],
+        ..Default::default()
+    });
+    scene!(w, src, sc);
+    let none = Collision::default();
+    let centre = [9.0, 9.0, 5.0];
+    let flags = QueryFlags(0x24);
+    assert!(coll_sphere_m(&none, Some(&sc), centre, 0.5, flags, None).is_none());
+    assert!(coll_capsule_m(&none, Some(&sc), centre, 1.0, 0.5, flags, None).is_none());
+    assert!(coll_sphere_mobys(&sc, centre, 0.5, flags, None).is_empty());
+}
+
+#[test]
 fn moby_joint_capsule_and_pose_cache() {
     let w = World::new();
     scene!(w, src, sc);

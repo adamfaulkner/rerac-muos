@@ -89,6 +89,41 @@ fn loaded(lv: &Level, with_mobys: bool, ticks: u64) -> (Game, Services, ClassTab
 const CRATE_344: usize = 344;
 const CRATE_342: usize = 342;
 
+#[test]
+fn native_math_hoven_power_beam_blocks_until_its_link_is_destroyed() {
+    use rc_game::moby_update::classes::units::hoven_beam;
+    let Some(lv) = load_level(12) else { eprintln!("skipped: no extracted/"); return };
+    let (mut game, mut svc, classes) = loaded(&lv, true, 0);
+    let blob = &lv.blobs.iter().find(|(id, _)| *id == 1345).expect("Hoven beam collision").1;
+    let beam = game.mobys.mobys.iter().position(|m| m.o_class == 1345 && m.has_collision).expect("active beam");
+    let link = rc_game::moby_update::services::pvar::i32(&game.mobys.mobys[beam].pvars, 0) as usize;
+    let first = blob.faces[0];
+    assert_eq!(blob.vertices[first[1] as usize][..3], blob.vertices[first[2] as usize][..3], "retail zero-area face");
+    for (i, m) in game.mobys.mobys.iter_mut().enumerate() {
+        if i != beam { m.has_collision = false; }
+    }
+    let hero = game.hero.clone();
+    let mut w = World::new(&mut game.mobys, &hero, &mut game.rng, &classes, &mut svc, 1);
+    hoven_beam::update(&mut w, beam);
+    assert_eq!(w.m(beam).state, 1);
+    let flags = 0x24;
+    // Just above the first placed beam's top face, with its collapsed sides
+    // inside the volume too. Only the top face can supply a contact plane.
+    let centre = [207.02205, 308.938, 42.407715];
+    let probe = |w: &World| [w.coll_sphere(ph::from_f32x3(centre), Pf::f(0.5), flags, None), w.coll_capsule(centre, 0.4, 0.5, flags, None)];
+    for hit in probe(&w) {
+        let h = hit.expect("an intact face blocks the query");
+        assert_eq!(h.moby, Some(beam));
+        assert!(h.best.is_finite() && h.point.into_iter().chain(h.normal).all(f32::is_finite));
+        assert_ne!(h.normal, [0.0; 3], "contact comes from a real face");
+        assert!(h.pushed_centre.unwrap().into_iter().all(f32::is_finite));
+    }
+    w.mm(link).state = 7;
+    hoven_beam::update(&mut w, beam);
+    assert_eq!(w.m(beam).state, 2);
+    assert!(probe(&w).into_iter().all(|hit| hit.is_none()));
+}
+
 /// Kerwan's train: a mine seeking from a car deck does not detonate on the deck it rides [L: the 0.35 sphere is
 /// tangent to the car's mesh; the port skips the carrier it rides] and moves toward its target. Before the skip it
 /// exploded on the first seek tick, usually outside the target's blast range.
