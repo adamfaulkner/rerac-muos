@@ -230,6 +230,15 @@ struct TieVertexOutput {
 #endif
 }
 
+#ifdef RERAC_NATIVE_MATH
+fn vu_mul(a: u32, b: u32) -> u32 {
+    return bitcast<u32>(bitcast<f32>(a) * bitcast<f32>(b));
+}
+
+fn vu_add(a: u32, b: u32) -> u32 {
+    return bitcast<u32>(bitcast<f32>(a) + bitcast<f32>(b));
+}
+#else
 // VU FMAC product of two non-negative floats, truncated (rc_formats ps2::mul; tie_lod::vu_mul).
 fn vu_mul(a: u32, b: u32) -> u32 {
     let ea = i32((a >> 23u) & 0xffu);
@@ -277,6 +286,7 @@ fn vu_add(a: u32, b: u32) -> u32 {
     if (s >= 0x1000000u) { return (u32(eh + 1) << 23u) | ((s >> 1u) & 0x7fffffu); }
     return (u32(eh) << 23u) | (s & 0x7fffffu);
 }
+#endif
 
 // One colour lane of a fat vertex (tie_lod::vu_fat_color): bytes c0, c1, c2, weights w, z (f32 bits).
 fn vu_fat_lane(c0: u32, c1: u32, c2: u32, w: u32, z: u32) -> u32 {

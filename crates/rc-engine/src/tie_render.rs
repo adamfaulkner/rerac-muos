@@ -224,6 +224,8 @@ impl Material for TieMaterial {
         crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize_world(descriptor);
+        #[cfg(feature = "native-math")]
+        descriptor.vertex.shader_defs.push("RERAC_NATIVE_MATH".into());
         #[cfg(not(feature = "vertex-data-textures"))]
         let attributes = vec![
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),

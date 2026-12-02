@@ -151,12 +151,17 @@ impl VertexLight {
     }
 }
 
+#[cfg(feature = "native-math")]
+#[path = "tfrag_light/native_math.rs"]
+pub mod ps2;
+
 /// PS2 FPU/VU float arithmetic on raw bit patterns. Behaviour modelled (see the spec for sources):
 /// no NaN/Inf/denormals (exponent 0 = zero, exponent 255 is an ordinary value, overflow clamps to
 /// ±0x7fffffff, underflow flushes to ±0); every result rounds toward zero; the adder first
 /// discards the bits of the smaller operand that lie more than one bit below the larger operand's
 /// LSB, and returns the larger operand unchanged when the exponents differ by 25 or more.
 /// Not modelled: the multiplier's rare last-bit deviations from a truncated exact product.
+#[cfg(not(feature = "native-math"))]
 pub mod ps2 {
     pub const SIGN: u32 = 0x8000_0000;
     pub const MAX: u32 = 0x7fff_ffff;

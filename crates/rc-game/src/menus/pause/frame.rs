@@ -143,14 +143,7 @@ impl MenuProjection {
 }
 
 /// EE `cvt.w.s`: truncation toward zero, saturating (the FPU has no other rounding mode).
-pub fn cvt_w(x: u32) -> i32 {
-    let e = ((x >> 23) & 0xff) as i32;
-    if e < 127 { return 0; }
-    if e >= 127 + 31 { return if x & ps2::SIGN != 0 { i32::MIN } else { i32::MAX }; }
-    let m = ((x & 0x7f_ffff) | 0x80_0000) as i64;
-    let v = if e >= 150 { m << (e - 150) } else { m >> (150 - e) };
-    (if x & ps2::SIGN != 0 { -v } else { v }) as i32
-}
+pub fn cvt_w(x: u32) -> i32 { crate::ps2v::ftoi0(x) }
 
 /// The 14 frame mobys (`0x1ba310[14]`, None when freed or never spawned) and the class they use.
 #[derive(Clone, Debug)]

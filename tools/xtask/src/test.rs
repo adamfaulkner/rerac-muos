@@ -118,6 +118,8 @@ struct Opts {
     cargo_test: bool,
     /// Match the handheld test graph instead of alternating Bevy feature sets.
     vertex_data_textures: bool,
+    /// Run with native floating-point arithmetic for comparison with the PS2 model.
+    native_math: bool,
     /// The positional arguments (the crate of `test-quick`, the areas of `test-job`).
     names: Vec<String>,
     /// `--test <binary>` (repeatable, `test-job` only): integration binaries to run on their own.
@@ -142,6 +144,7 @@ fn parse(argv: &[OsString]) -> Result<Opts, String> {
             Some("--") => { o.extra = it.cloned().collect(); break; }
             Some("--cargo-test") => o.cargo_test = true,
             Some("--vertex-data-textures") => o.vertex_data_textures = true,
+            Some("--native-math") => o.native_math = true,
             Some("--test") => o.tests.push(value("--test")?),
             Some("--filter") => o.sel.filters.push(value("--filter")?),
             Some("--exact") => o.sel.exact = true,
@@ -334,11 +337,12 @@ fn run_all(steps: &[Step], extra: &[OsString]) -> bool {
     ok
 }
 
-fn engine_graph(mut steps: Vec<Step>, vertex_data_textures: bool) -> Vec<Step> {
-    if vertex_data_textures {
+fn engine_graph(mut steps: Vec<Step>, options: &Opts) -> Vec<Step> {
+    if options.vertex_data_textures || options.native_math {
         for step in &mut steps {
             let index = step.args.iter().position(|arg| arg == "--features").expect("test steps declare their feature graph");
-            step.args[index + 1].push_str(",rc-engine/vertex-data-textures");
+            if options.vertex_data_textures { step.args[index + 1].push_str(",rc-engine/vertex-data-textures"); }
+            if options.native_math { step.args[index + 1].push_str(",rc-engine/native-math"); }
         }
     }
     steps
@@ -357,7 +361,7 @@ pub fn quick(argv: &[OsString]) -> ExitCode {
     if !o.tests.is_empty() { eprintln!("error: --test is an option of test-job (`cargo xtask test-job --test <binary>`)"); return ExitCode::from(2); }
     let r = runner(&o);
     if r == Runner::CargoTest && !o.names.is_empty() { eprintln!("xtask: no nextest: running every crate's unit tests (a single crate would rebuild)"); }
-    let steps = engine_graph(quick_steps(r, o.names.first().map(String::as_str), &o.sel), o.vertex_data_textures);
+    let steps = engine_graph(quick_steps(r, o.names.first().map(String::as_str), &o.sel), &o);
     let ok = run_all(&steps, &o.extra);
     done(ok)
 }
@@ -378,23 +382,23 @@ pub fn job(argv: &[OsString]) -> ExitCode {
         }
     }
     let r = runner(&o);
-    let steps = engine_graph(job_steps(r, &areas, &o.tests, &o.sel), o.vertex_data_textures);
+    let steps = engine_graph(job_steps(r, &areas, &o.tests, &o.sel), &o);
     let mut ok = run_all(&steps, &o.extra);
     // A targeted run (a name filter, only the ignored tests) is not the guard set: the digest runs only in a plain job.
     if areas.iter().any(|a| a.name == "shared") && o.sel.filters.is_empty() && !o.sel.ignored {
-        ok = digest_check(o.vertex_data_textures) && ok;
+        ok = digest_check(&o) && ok;
     }
     done(ok)
 }
 
 /// Runs the digest into `work/test-results/digest_job.txt` and compares it with the baseline.
-fn digest_check(vertex_data_textures: bool) -> bool {
+fn digest_check(options: &Opts) -> bool {
     let (base, now) = (baseline_path(), job_digest_path());
     if !base.exists() {
         eprintln!("xtask: no digest baseline at {}: take one before the first edit with `cargo xtask digest-baseline`", base.display());
         return false;
     }
-    let steps = engine_graph(vec![digest_step(&now)], vertex_data_textures);
+    let steps = engine_graph(vec![digest_step(&now)], options);
     if std::fs::create_dir_all(results_dir()).is_err() || !run_step(&steps[0], &[]) { return false; }
     let same = matches!((std::fs::read(&base), std::fs::read(&now)), (Ok(a), Ok(b)) if a == b);
     if same { eprintln!("xtask: hero digest identical to the baseline"); } else { eprintln!("xtask: HERO DIGEST DIFFERS: {} vs {}", now.display(), base.display()); }
@@ -439,9 +443,9 @@ pub fn full(argv: &[OsString]) -> ExitCode {
     let o = match opts(argv) { Ok(o) => o, Err(c) => return c };
     if !o.names.is_empty() { eprintln!("error: test-full takes no areas"); return ExitCode::from(2); }
     if !o.tests.is_empty() || !o.sel.is_empty() { eprintln!("error: test-full runs everything; for a targeted run use test-job / test-quick"); return ExitCode::from(2); }
-    let steps = engine_graph(full_steps(runner(&o)), o.vertex_data_textures);
+    let steps = engine_graph(full_steps(runner(&o)), &o);
     let ok = run_all(&steps, &o.extra);
-    let digest = digest_check(o.vertex_data_textures);
+    let digest = digest_check(&o);
     // Keep target/ under the limit; a refused or failed sweep never fails the test run.
     if !crate::sweep::run(&crate::sweep::Opts::default()) { eprintln!("xtask: warning: the target/ sweep did not run (above); the test result stands"); }
     done(ok && digest)
@@ -460,13 +464,14 @@ mod tests {
         assert!(parse(&os(&["--vertex-data-textures"])).unwrap().vertex_data_textures);
         for runner in [Runner::CargoTest, Runner::Nextest] {
             let base = quick_steps(runner, None, &Sel::default());
-            assert_eq!(engine_graph(quick_steps(runner, None, &Sel::default()), false), base);
+            assert_eq!(engine_graph(quick_steps(runner, None, &Sel::default()), &Opts::default()), base);
             let mut steps = base;
             steps.extend(full_steps(runner));
             steps.push(digest_step(std::path::Path::new("/synthetic/digest")));
-            for step in engine_graph(steps, true) {
+            let opts = parse(&os(&["--vertex-data-textures", "--native-math"])).unwrap();
+            for step in engine_graph(steps, &opts) {
                 let index = step.args.iter().position(|arg| arg == "--features").unwrap();
-                assert_eq!(step.args[index + 1], "rc-engine/dev,rc-engine/vertex-data-textures");
+                assert_eq!(step.args[index + 1], "rc-engine/dev,rc-engine/vertex-data-textures,rc-engine/native-math");
             }
         }
     }

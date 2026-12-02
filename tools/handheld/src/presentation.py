@@ -1003,7 +1003,8 @@ def device_workload(run, profile, candidate, runtime_candidate, ssh_argv, *, wor
         return ['Class-sized dense dynamic palette requires a supporting game candidate; no device writes attempted']
     if performance is not None and performance.get('dense_dynamic_palette_variable_auto') and 'dense-dynamic-palette-variable-auto-v1' not in info.get('capabilities', []):
         return ['Automatic class-sized dynamic palette requires a supporting game candidate; no device writes attempted']
-    if workload == 'game' and (info.get('features') != ['rc-engine/vertex-data-textures'] or 'global-egl-loader-v1' not in info.get('capabilities', []) or not {GAME_CAPABILITY, MEMORY_CAPABILITY, CLEANUP_CAPABILITY, MOUNT_NET_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
+    game_features = (['rc-engine/vertex-data-textures'], ['rc-engine/vertex-data-textures', 'rc-engine/native-math'])
+    if workload == 'game' and (info.get('features') not in game_features or 'global-egl-loader-v1' not in info.get('capabilities', []) or not {GAME_CAPABILITY, MEMORY_CAPABILITY, CLEANUP_CAPABILITY, MOUNT_NET_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
         return ['Game requires the texture renderer, global EGL, read-only capture and memory-capable runtime; no device writes attempted']
     if probe_kind == 'surface' and ('x11-selection-v1' not in info.get('capabilities', []) or not {X11_CAPABILITY, SURFACE_CAPABILITY}.issubset(runtime_info.get('capabilities', []))):
         return ['Device surface requires rebuilt X11-capable probe and runtime candidates']

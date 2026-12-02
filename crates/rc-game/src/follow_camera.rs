@@ -944,7 +944,11 @@ impl Camera {
         g.delta_v = v;
         g.move_dir = vsub(g.delta, v);
         g.h_speed = len(g.move_dir);
-        g.move_dir = vscale(g.move_dir, Pf::ONE / g.h_speed);
+        if cfg!(feature = "native-math") && g.h_speed.is_zero() {
+            g.move_dir[..3].fill(Pf::ZERO);
+        } else {
+            g.move_dir = vscale(g.move_dir, Pf::ONE / g.h_speed);
+        }
         g.prev_hero = h.pos;
         g.hero_s[0] = h.pos[0];
         g.hero_s[1] = h.pos[1];
@@ -1721,7 +1725,12 @@ impl Camera {
         let oh = vsub(d.off, vscale(up_s, e1));
         let ph = vsub(d.placed, vscale(up_s, e2));
         let m = len(oh) * len(ph);
-        let a = HALF_PI - asin(dot(oh, ph) / m);
+        let mut cosine = dot(oh, ph) / m;
+        // The normalized dot product can round beyond either endpoint.
+        if cfg!(feature = "native-math") && cosine.to_f32().is_finite() {
+            cosine = cosine.max(-Pf::ONE).min(Pf::ONE);
+        }
+        let a = HALF_PI - asin(cosine);
         let mut ys = ang_interp(Pf::ZERO, a, Pf::b(0x3c75_c28f), Pf::b(0x3e4c_cccd), Pf::ZERO, &mut d.yaw_v);
         let s = dot(cross(ph, up_s), oh);
         ys = ys * if Pf::ZERO <= s { Pf::ONE } else { Pf::b(0xbf80_0000) };

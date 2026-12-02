@@ -378,6 +378,7 @@ def main(argv=None, *, result_runs=None):
     parser.add_argument('--threads', type=int, choices=range(5), default=0, help='Native capture or performance: task-pool count, zero keeps Bevy default')
     parser.add_argument("--vertex-data-textures", action="store_true", help="Build the optional zero-vertex-SSBO renderer (build lane only)")
     parser.add_argument("--thin-lto", action="store_true", help="Build lane only: explicit Thin LTO and one code-generation unit; recorded in candidate provenance")
+    parser.add_argument("--native-math", action="store_true", help="Build lane only: use experimental native floating-point arithmetic")
     parser.add_argument("--pgo-profile", type=Path, help="Build lane only: require and use this explicit PGO profile")
     parser.add_argument("--hud-demo", action="store_true", help="Native HUD-only visual QA: draw the deterministic demo with live game logic disabled")
     parser.add_argument('--hud-text-demo', action='store_true', help='Native --hud-demo only: fixed regular-font text for resolution/readability checks')
@@ -484,6 +485,8 @@ def main(argv=None, *, result_runs=None):
         parser.error("--vertex-data-textures is only for build")
     if args.thin_lto and args.lane != "build":
         parser.error("--thin-lto is only for build")
+    if args.native_math and args.lane != "build":
+        parser.error("--native-math is only for build")
     if args.pgo_profile and args.lane != "build":
         parser.error("--pgo-profile is only for build")
     if (args.window_updates or args.world_lods or args.baked_terrain_lod is not None or args.palette_updates or args.pose_executor or args.transfer_resets or args.gfx_detail or args.hud_demo or args.capture_frame != 180 or args.no_sway or args.keep_storage or args.omit or args.legacy_alpha or args.stable_mask is not None or args.trace_mask) and args.lane not in ("vertex-data-render", "storage-render"):
@@ -664,7 +667,8 @@ def main(argv=None, *, result_runs=None):
         elif args.lane == "device-platform":
             errors = hardware_device.platform(run, profile, ssh_argv)
         elif args.lane == "build":
-            errors = build.build(run, profile, args.vertex_data_textures, args.thin_lto, args.pgo_profile)
+            errors = build.build(run, profile, args.vertex_data_textures, args.thin_lto, args.pgo_profile,
+                                 native_math=args.native_math)
         elif args.lane == "build-probe":
             errors = probe.build(run, profile)
         elif args.lane == "probe-abi":

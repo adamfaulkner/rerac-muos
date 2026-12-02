@@ -435,9 +435,15 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
     let (sp, r) = (s.speed.to_bits(), s.rate.to_bits());
     s.flags = 0;
     if r == 0 { return false; }
+    // A zero-tick blend uses a positive infinite rate with native division.
+    // Land it explicitly before the forward step could evaluate Inf / Inf.
+    let mut instant = cfg!(feature = "native-math") && r == f32::INFINITY.to_bits();
     // Same sequence: adda.s ACC = 0 + t; madd.s t' = ACC + s·r. Transition: add.s t' = t + r.
-    let mut t = if s.seq_a == s.seq_b { ps2::add(ps2::add(0, s.t.to_bits()), ps2::mul(sp, r)) } else { ps2::add(s.t.to_bits(), r) };
+    let mut t = if instant { ONE }
+        else if s.seq_a == s.seq_b { ps2::add(ps2::add(0, s.t.to_bits()), ps2::mul(sp, r)) }
+        else { ps2::add(s.t.to_bits(), r) };
     if sp == 0 { return false; }
+    if cfg!(feature = "native-math") && !f32::from_bits(t).is_finite() { return false; }
     let ti = t as i32;
     // Snap window: 0x3f7f0000 ≤ bits ≤ 0x3f808000 (signed compare; negatives never snap).
     let snap = (0x3f7f_0000..=0x3f80_8000).contains(&ti);
@@ -462,7 +468,8 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
                 s.trigger_count = seq.header.trigger_count;
                 s.seq_a = s.seq_b;
             }
-            t = ps2::div(t, r);
+            t = if instant { ONE } else { ps2::div(t, r) };
+            instant = false;
             flags |= 1;
             if fc - new_b <= 0 { new_b = 0; flags |= 2; }
             // Rate: the sequence override, else the new key A's own rate (= the old B frame).
@@ -470,6 +477,7 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
                 match seq.frames.get(new_a as usize) { Some(f) => f.header.rate.to_bits(), None => return false }
             };
             t = ps2::mul(t, r);
+            if cfg!(feature = "native-math") && !f32::from_bits(t).is_finite() { return false; }
             s.frame_a = new_a;
             s.frame_b = new_b as u8;
             s.rate = f32::from_bits(r);
@@ -488,9 +496,10 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
                 match seq.frames.get(new_a as usize) { Some(f) => f.header.rate.to_bits(), None => return false }
             };
             t = ps2::mul(t, r);
+            t = ps2::add(t, ONE);
+            if cfg!(feature = "native-math") && !f32::from_bits(t).is_finite() { return false; }
             s.frame_a = new_a as u8;
             s.frame_b = new_b;
-            t = ps2::add(t, ONE);
             s.rate = f32::from_bits(r);
             s.t = f32::from_bits(t);
             if t & ps2::SIGN == 0 { break; }
@@ -602,6 +611,7 @@ pub fn loop_sound_of(class: &MobyAnimClass, seq: u8) -> u8 { class.sequence(seq)
 /// VU `ftoiN`: `x · 2^n` truncated toward zero, saturated to the s32 range (exponent 0 = 0; the PS2's
 /// exponent-255 values are ordinary huge numbers and saturate).
 fn ftoi(x: u32, n: i32) -> i32 {
+    if cfg!(feature = "native-math") { return (f32::from_bits(x) * 2.0_f32.powi(n)) as i32; }
     let e = ((x >> 23) & 0xff) as i32;
     if e == 0 { return 0; }
     let neg = x & ps2::SIGN != 0;

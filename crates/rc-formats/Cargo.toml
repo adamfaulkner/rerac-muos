@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "Readers for the Ratchet & Clank (PS2) disc and level formats. Specs in docs/formats/."
 
+[features]
+native-math = []
+
 [dependencies]
 blake3 = "=1.8.7"
 thiserror.workspace = true

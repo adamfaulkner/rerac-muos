@@ -418,7 +418,8 @@ def execute_locked(request, helpers, releases, read_state, datasets, execution_s
         raise ValueError('Presentation requires the exact window probe and shared runtime kinds')
     if compressed and 'compressed-game-image-v1' not in runtime_info.get('capabilities', []):
         raise ValueError('Compressed game requires the owned image lifecycle runtime')
-    if mode == 'game' and (probe_info.get('features') != ['rc-engine/vertex-data-textures'] or 'global-egl-loader-v1' not in probe_info.get('capabilities', []) or not {'readonly-game-capture-v1', 'owned-memory-limit-v1', 'crusty-native-cleanup-v1', 'mount-net-lifecycle-v1'}.issubset(runtime_info.get('capabilities', []))):
+    game_features = (['rc-engine/vertex-data-textures'], ['rc-engine/vertex-data-textures', 'rc-engine/native-math'])
+    if mode == 'game' and (probe_info.get('features') not in game_features or 'global-egl-loader-v1' not in probe_info.get('capabilities', []) or not {'readonly-game-capture-v1', 'owned-memory-limit-v1', 'crusty-native-cleanup-v1', 'mount-net-lifecycle-v1'}.issubset(runtime_info.get('capabilities', []))):
         raise ValueError('Game requires the texture renderer, global EGL, read-only capture and memory-capable runtime')
     if mode == 'surface' and ('x11-selection-v1' not in probe_info.get('capabilities', []) or not {'x11-client-environment-v1', 'managed-surface-v1'}.issubset(runtime_info.get('capabilities', []))):
         raise ValueError('Device surface requires rebuilt X11-capable probe and runtime candidates')

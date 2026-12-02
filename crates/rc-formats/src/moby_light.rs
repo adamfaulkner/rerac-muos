@@ -39,7 +39,9 @@ fn lanes(f: impl Fn(usize) -> u32) -> V4 { [f(0), f(1), f(2), f(3)] }
 fn mat3(a: V4, b: V4, c: V4, v: [u32; 3]) -> V4 {
     lanes(|k| ps2::add(ps2::add(ps2::mul(a[k], v[0]), ps2::mul(b[k], v[1])), ps2::mul(c[k], v[2])))
 }
-fn is_zero(x: u32) -> bool { x & 0x7f80_0000 == 0 }
+fn is_zero(x: u32) -> bool {
+    if cfg!(feature = "native-math") { f32::from_bits(x) == 0.0 } else { x & 0x7f80_0000 == 0 }
+}
 
 /// `L4` of VU0 28259: (sin a, cos a) as the VU computes them (`vf01.x`, `vf02.x`).
 pub fn vu0_sin_cos(a: u32) -> (u32, u32) {

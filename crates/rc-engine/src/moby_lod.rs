@@ -111,7 +111,9 @@ pub enum Cull {
 }
 
 /// `ftoi0`: truncation toward zero, saturating like the VU.
-fn ftoi0(x: f32) -> i32 { x.clamp(-2147483648.0, 2147483520.0) as i32 }
+fn ftoi0(x: f32) -> i32 {
+    if cfg!(feature = "native-math") { x as i32 } else { x.clamp(-2147483648.0, 2147483520.0) as i32 }
+}
 
 /// The sequence sphere `fun_0020def8` starts from (packed model units): key A's sequence, or while
 /// blending (seq A ≠ seq B) `(B·t + A) − A·t` (`vmulax / vmaddaw / vmsubx`). A snapshot key A (0xff, the

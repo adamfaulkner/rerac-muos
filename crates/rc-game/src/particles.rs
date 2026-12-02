@@ -313,9 +313,13 @@ pub fn tween_color(f: F, a: u32, b: u32) -> u32 {
 /// Signed-magnitude order of PS2 floats, as `c.lt.s`/`c.le.s` see them (−0 = +0, exponent 255 finite).
 fn key(x: F) -> i64 { if x & ps2v::SIGN != 0 { -((x & ps2v::MAX) as i64) } else { x as i64 } }
 /// `c.lt.s a, b`.
-pub fn lt(a: F, b: F) -> bool { key(a) < key(b) }
+pub fn lt(a: F, b: F) -> bool {
+    if cfg!(feature = "native-math") { f32::from_bits(a) < f32::from_bits(b) } else { key(a) < key(b) }
+}
 /// `c.le.s a, b`.
-pub fn le(a: F, b: F) -> bool { key(a) <= key(b) }
+pub fn le(a: F, b: F) -> bool {
+    if cfg!(feature = "native-math") { f32::from_bits(a) <= f32::from_bits(b) } else { key(a) <= key(b) }
+}
 
 /// An owner of type-6 particles: a class-27 emitter moby (the fields its update reads).
 #[derive(Clone, Debug)]

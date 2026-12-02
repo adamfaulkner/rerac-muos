@@ -89,7 +89,7 @@ def freeze_source(run):
     write_json(run / "source-archive.json", {"path": str(archive_path), "sha256": sha256(archive_path), "files": len(source["source_sha256"]), "source_manifest_sha256": sha256(run / "source.json")})
 
 
-def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=None):
+def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=None, native_math=False):
     validate_lab(profile)
     # Resolve the explicitly requested mode before source freezing, metadata,
     # and compilation, so a missing or conflicting profile fails immediately.
@@ -99,6 +99,8 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=
     freeze_source(run)
     cargo = os.environ.get("CARGO", "cargo")
     features = ["rc-engine/vertex-data-textures"] if vertex_data_textures else []
+    if native_math:
+        features.append("rc-engine/native-math")
     feature_args = ["--features", ",".join(features)] if features else []
     commands = {
         "metadata.log": [cargo, "metadata", "--locked", "--format-version=1", "--filter-platform", TARGET, *feature_args],
@@ -117,6 +119,8 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=
         return ["Engine metadata accidentally enables dev/dynamic linking"]
     if ("vertex-data-textures" in selected["features"]) != vertex_data_textures:
         return ["Engine metadata differs from the requested vertex-data renderer"]
+    if ("native-math" in selected["features"]) != native_math:
+        return ["Engine metadata differs from the requested float backend"]
     argv = [cargo, "build", "--release", "--locked", "--target", TARGET, "-p", "rc-engine", "--bin", "rerac", "--message-format=json", "--config", "profile.release.debug=1", *feature_args]
     optimization = {"lto": "default", "codegen_units": "default"}
     if thin_lto:
@@ -144,6 +148,8 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=
                 return ["Runtime artifact enables dev"]
             if ("vertex-data-textures" in record["features"]) != vertex_data_textures:
                 return ["Runtime artifact differs from the requested vertex-data renderer"]
+            if ("native-math" in record["features"]) != native_math:
+                return ["Runtime artifact differs from the requested float backend"]
             binary = Path(record["executable"])
     if binary is None:
         return ["Build produced no rerac executable"]

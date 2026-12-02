@@ -48,9 +48,10 @@ def renderer_audit(log):
             'startup_probes': probes, 'error_lines': bad, 'errors': errors}
 
 
-def build(run, release):
+def build(run, release, native_math):
+    features = 'vertex-data-textures,native-math' if native_math else 'vertex-data-textures'
     argv = [os.environ.get('CARGO', 'cargo'), 'build', '--locked', '-p', 'rc-engine',
-            '--bin', 'rerac', '--features', 'vertex-data-textures', '--message-format=json']
+            '--bin', 'rerac', '--features', features, '--message-format=json']
     if release:
         argv.append('--release')
     log = run / 'build.log'
@@ -63,6 +64,8 @@ def build(run, release):
             continue
         if (record.get('reason') == 'compiler-artifact' and record['target']['name'] == 'rerac'
                 and record.get('executable') and 'vertex-data-textures' in record['features']):
+            if ('native-math' in record['features']) != native_math:
+                raise ValueError('Native suite artifact differs from the requested float backend')
             return Path(record['executable'])
     raise ValueError('Native suite build did not report its executable')
 
@@ -70,7 +73,7 @@ def build(run, release):
 def run_suite(run, args, script, first_level, timeout):
     if not readonly_mount('/game-data'):
         raise ValueError('Mount the existing extracted data read-only at /game-data in rerac-dev')
-    binary = build(run, args.release)
+    binary = build(run, args.release, args.native_math)
     profile = 'release' if args.release else 'dev'
     full = args.instrumentation == 'full'
     # Own the display and clear experimental overrides to keep repeat runs comparable.
@@ -120,6 +123,7 @@ def main(argv):
         test.add_argument('--seconds', type=int, default=6 if mode == 'render' else 4)
         test.add_argument('--instrumentation', choices=PROFILES, default='light')
         test.add_argument('--release', action='store_true', help='Build in release mode for local timing comparisons')
+        test.add_argument('--native-math', action='store_true', help='Use the experimental native floating-point build')
     args = parser.parse_args(argv)
     levels = [args.level] if args.mode == 'traverse' else args.levels
     try:

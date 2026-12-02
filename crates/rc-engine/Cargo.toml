@@ -19,6 +19,8 @@ gles = ["wgpu/gles"]
 # Exact integer data textures for GLES drivers without vertex SSBOs. The
 # ordinary desktop graph keeps its existing storage-buffer materials.
 vertex-data-textures = ["dep:bevy_utils"]
+# Experimental IEEE arithmetic for both gameplay and rendering.
+native-math = ["rc-formats/native-math", "rc-game/native-math"]
 # `cargo run -p rc-engine --features dev` links Bevy as a dynamic library: seconds, not minutes, per rebuild.
 dev = ["bevy/dynamic_linking"]
 
