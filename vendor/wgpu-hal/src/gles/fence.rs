@@ -44,7 +44,7 @@ impl Fence {
             return Ok(());
         }
 
-        let sync = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }
+        let sync = unsafe { profile_gl!(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)) }
             .map_err(|_| crate::DeviceError::OutOfMemory)?;
         self.pending.push(GLFence { sync, value });
 
@@ -67,7 +67,7 @@ impl Fence {
                 // We already know this was good, no need to check again
                 continue;
             }
-            let status = unsafe { gl.get_sync_status(gl_fence.sync) };
+            let status = unsafe { profile_gl!(gl.get_sync_status(gl_fence.sync)) };
             if status == glow::SIGNALED {
                 max_value = gl_fence.value;
             } else {
@@ -91,7 +91,7 @@ impl Fence {
         for &gl_fence in self.pending.iter() {
             if gl_fence.value <= latest {
                 unsafe {
-                    gl.delete_sync(gl_fence.sync);
+                    profile_gl!(gl.delete_sync(gl_fence.sync));
                 }
             }
         }
@@ -131,11 +131,11 @@ impl Fence {
         debug_assert_eq!(gl_fence.value, wait_value);
 
         let status = unsafe {
-            gl.client_wait_sync(
+            profile_gl!(gl.client_wait_sync(
                 gl_fence.sync,
                 glow::SYNC_FLUSH_COMMANDS_BIT,
                 timeout_ns.min(i32::MAX as u32) as i32,
-            )
+            ))
         };
 
         let signalled = match status {
@@ -161,7 +161,7 @@ impl Fence {
 
         for gl_fence in self.pending {
             unsafe {
-                gl.delete_sync(gl_fence.sync);
+                profile_gl!(gl.delete_sync(gl_fence.sync));
             }
         }
     }

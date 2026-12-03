@@ -128,7 +128,7 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=
         env.update(CARGO_PROFILE_RELEASE_LTO="thin", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1", CARGO_PROFILE_RELEASE_OPT_LEVEL="3")
         optimization = {"lto": "thin", "codegen_units": 1, "opt_level": 3}
     variables = ["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CC_aarch64_unknown_linux_gnu", "CXX_aarch64_unknown_linux_gnu", "AR_aarch64_unknown_linux_gnu", "CFLAGS_aarch64_unknown_linux_gnu", "CXXFLAGS_aarch64_unknown_linux_gnu", "PKG_CONFIG_aarch64_unknown_linux_gnu", "PKG_CONFIG_SYSROOT_DIR_aarch64_unknown_linux_gnu"]
-    variables += ["CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_OPT_LEVEL"]
+    variables += ["CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "RERAC_BUILD_GLES_CALL_PROFILE"]
     optimization["pgo"] = pgo
     write_json(run / "build-command.json", {"argv": argv, "environment": {key: env.get(key) for key in variables}, "features": features, "optimization": optimization, "configuration": "Default engine graph plus explicitly requested features; no dev; release with separate line-table symbols"})
     if run_logged(argv, run / "build.log", timeout=7200, env=env):

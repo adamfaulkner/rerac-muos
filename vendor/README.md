@@ -58,6 +58,17 @@ On native GL it also records five-second aggregates of actual submitted draw
 calls, instances and vertex/index elements, plus wall time inside each GL
 command category, context acquisition/release and fence/flush work. These
 CPU-side durations include driver waits and do not measure GPU execution time.
+
+For a call-level EGL diagnostic, build with `RERAC_BUILD_GLES_CALL_PROFILE=1`
+and launch an isolated replay with `WGPU_GLES_CALL_PROFILE=1`. Each
+`GLES call profile v1` line gives the interval between presents and, per
+GL or EGL call site on the presenting thread, the call count, total wall time
+and maximum individual call time in nanoseconds. The probes cover queue
+replay, fences and EGL presentation, and leave GPU synchronization unchanged.
+Use the same binary with the runtime switch off to check profiling overhead.
+Normal builds compile out these probes. For a normal-clock replay log, run
+`python3 -B tools/handheld/gles_call_profile.py last-game.log` to compare
+typical frames with the slowest 5% and 10%.
 With `WGPU_GLES_FRAMEBUFFER_CACHE=1`, native GLES caches immutable attachment sets within a
 single queue submission (up to64 sets). Keys include image/target, attachment,
 mip/layers, format/aspects, depth slice and sample count. All cached framebuffer

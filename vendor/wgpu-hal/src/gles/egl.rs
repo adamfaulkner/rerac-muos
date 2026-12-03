@@ -184,15 +184,17 @@ struct EglContext {
 
 impl EglContext {
     fn make_current(&self) {
-        self.instance
-            .make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
-            .unwrap();
+        profile_gl_call!(
+            "eglMakeCurrent",
+            self.instance.make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
+        ).unwrap();
     }
 
     fn unmake_current(&self) {
-        self.instance
-            .make_current(self.display, None, None, None)
-            .unwrap();
+        profile_gl_call!(
+            "eglMakeCurrent",
+            self.instance.make_current(self.display, None, None, None)
+        ).unwrap();
     }
 }
 
@@ -287,7 +289,10 @@ impl<'a> core::ops::Deref for AdapterContextLock<'a> {
 impl<'a> Drop for AdapterContextLock<'a> {
     fn drop(&mut self) {
         if let Some(egl) = self.egl.take() {
-            if let Err(err) = egl.instance.make_current(egl.display, None, None, None) {
+            if let Err(err) = profile_gl_call!(
+                "eglMakeCurrent",
+                egl.instance.make_current(egl.display, None, None, None)
+            ) {
                 log::error!("Failed to make EGL context current: {err:?}");
             }
         }
@@ -1163,14 +1168,12 @@ impl Surface {
             "Surface has no swap-chain configured",
         ))?;
 
-        self.egl
-            .instance
-            .make_current(
+        profile_gl_call!("eglMakeCurrent", self.egl.instance.make_current(
                 self.egl.display,
                 Some(sc.surface),
                 Some(sc.surface),
                 Some(self.egl.raw),
-            )
+            ))
             .map_err(|e| {
                 log::error!("make_current(surface) failed: {e}");
                 crate::SurfaceError::Lost
@@ -1195,23 +1198,23 @@ impl Surface {
             log::info!("EGL surface swap interval: {}", sc.swap_interval);
         }
 
-        unsafe { gl.disable(glow::SCISSOR_TEST) };
-        unsafe { gl.color_mask(true, true, true, true) };
+        unsafe { profile_gl!(gl.disable(glow::SCISSOR_TEST)) };
+        unsafe { profile_gl!(gl.color_mask(true, true, true, true)) };
 
-        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer)) };
+        unsafe { profile_gl!(gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None)) };
+        unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer))) };
 
         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
             // Disable sRGB conversions for `glBlitFramebuffer` as behavior does diverge between
             // drivers and formats otherwise and we want to ensure no sRGB conversions happen.
-            unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
+            unsafe { profile_gl!(gl.disable(glow::FRAMEBUFFER_SRGB)) };
         }
 
         // Note the Y-flipping here. GL's presentation is not flipped,
         // but main rendering is. Therefore, we Y-flip the output positions
         // in the shader, and also this blit.
         unsafe {
-            gl.blit_framebuffer(
+            profile_gl!(gl.blit_framebuffer(
                 0,
                 sc.extent.height as i32,
                 sc.extent.width as i32,
@@ -1222,19 +1225,17 @@ impl Surface {
                 sc.extent.height as i32,
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
-            )
+            ))
         };
 
         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
-            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
+            unsafe { profile_gl!(gl.enable(glow::FRAMEBUFFER_SRGB)) };
         }
 
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+        unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None)) };
 
         let swap_start = sc.timings.as_ref().map(|_| Instant::now());
-        self.egl
-            .instance
-            .swap_buffers(self.egl.display, sc.surface)
+        profile_gl_call!("eglSwapBuffers", self.egl.instance.swap_buffers(self.egl.display, sc.surface))
             .map_err(|e| {
                 log::error!("swap_buffers failed: {e}");
                 if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
@@ -1243,9 +1244,7 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
         let swap_elapsed = swap_start.map(|start| start.elapsed());
-        self.egl
-            .instance
-            .make_current(self.egl.display, None, None, None)
+        profile_gl_call!("eglMakeCurrent", self.egl.instance.make_current(self.egl.display, None, None, None))
             .map_err(|e| {
                 log::error!("make_current(null) failed: {e}");
                 crate::SurfaceError::Lost
@@ -1254,6 +1253,8 @@ impl Surface {
             timings.lock().record(elapsed);
         }
 
+        #[cfg(gles_with_std)]
+        super::call_profile::presented();
         Ok(())
     }
 

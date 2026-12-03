@@ -256,293 +256,6 @@ diff --git a/vendor/wgpu-hal/src/gles/device.rs b/vendor/wgpu-hal/src/gles/devic
 
                      super::RawBinding::Texture {
                          raw,
-diff --git a/vendor/wgpu-hal/src/gles/egl.rs b/vendor/wgpu-hal/src/gles/egl.rs
---- a/vendor/wgpu-hal/src/gles/egl.rs
-+++ b/vendor/wgpu-hal/src/gles/egl.rs
-@@ -1,6 +1,11 @@
- use alloc::{string::String, sync::Arc, vec::Vec};
--use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
-+use core::{
-+    ffi, mem::ManuallyDrop, ptr,
-+    sync::atomic::{AtomicBool, Ordering},
-+    time::Duration,
-+};
- use std::sync::LazyLock;
-+use std::time::Instant;
-
- use glow::HasContext;
- use hashbrown::HashMap;
-@@ -735,7 +740,25 @@
-                 )
-             }
-         } else {
--            unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
-+            // A scoped EGL interposer may supplement a platform bridge's
-+            // entry points. Opening libEGL directly bypasses that interposer.
-+            // Opt in only when the launcher owns the complete process scope.
-+            #[cfg(unix)]
-+            if std::env::var_os("WGPU_GLES_USE_GLOBAL_EGL").as_deref()
-+                == Some(std::ffi::OsStr::new("1"))
-+            {
-+                unsafe {
-+                    khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required_from(
-+                        libloading::os::unix::Library::this().into(),
-+                    )
-+                }
-+            } else {
-+                unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
-+            }
-+            #[cfg(not(unix))]
-+            unsafe {
-+                khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required()
-+            }
-         };
-         let egl = egl_result
-             .map(Arc::new)
-@@ -1082,6 +1105,36 @@
-     format_desc: super::TextureFormatDesc,
-     #[allow(unused)]
-     sample_type: wgt::TextureSampleType,
-+    swap_interval: i32,
-+    swap_interval_applied: AtomicBool,
-+    timings: Option<Mutex<PresentTimings>>,
-+}
-+
-+#[derive(Debug)]
-+struct PresentTimings {
-+    start: Instant,
-+    count: u32,
-+    swap_time: Duration,
-+}
-+
-+impl PresentTimings {
-+    fn new() -> Self {
-+        Self { start: Instant::now(), count: 0, swap_time: Duration::ZERO }
-+    }
-+
-+    fn record(&mut self, swap_time: Duration) {
-+        self.count += 1;
-+        self.swap_time += swap_time;
-+        let elapsed = self.start.elapsed();
-+        if elapsed >= Duration::from_secs(5) {
-+            log::info!(
-+                "GLES completed presents: {:.1}/s; {} in {:.3}s; mean eglSwapBuffers {:.3}ms",
-+                self.count as f64 / elapsed.as_secs_f64(), self.count,
-+                elapsed.as_secs_f64(), self.swap_time.as_secs_f64() * 1000.0 / self.count as f64,
-+            );
-+            *self = Self::new();
-+        }
-+    }
- }
-
- #[derive(Debug)]
-@@ -1122,6 +1175,25 @@
-                 log::error!("make_current(surface) failed: {e}");
-                 crate::SurfaceError::Lost
-             })?;
-+
-+        // ReRAC patch: EGL defaults to interval 1 independently of wgpu's
-+        // present mode. The interval belongs to the current draw surface;
-+        // apply it after make_current, once for each (re)configuration, including
-+        // when a previously immediate surface is changed back to FIFO.
-+        if !sc.swap_interval_applied.load(Ordering::Relaxed) {
-+            self.egl
-+                .instance
-+                .swap_interval(self.egl.display, sc.swap_interval)
-+                .map_err(|e| {
-+                    log::error!("swap_interval({}) failed: {e}", sc.swap_interval);
-+                    if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
-+                        log::error!("make_current(null) after swap interval failure: {e}");
-+                    }
-+                    crate::SurfaceError::Lost
-+                })?;
-+            sc.swap_interval_applied.store(true, Ordering::Relaxed);
-+            log::info!("EGL surface swap interval: {}", sc.swap_interval);
-+        }
-
-         unsafe { gl.disable(glow::SCISSOR_TEST) };
-         unsafe { gl.color_mask(true, true, true, true) };
-@@ -1159,14 +1231,18 @@
-
-         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
-
-+        let swap_start = sc.timings.as_ref().map(|_| Instant::now());
-         self.egl
-             .instance
-             .swap_buffers(self.egl.display, sc.surface)
-             .map_err(|e| {
-                 log::error!("swap_buffers failed: {e}");
-+                if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
-+                    log::error!("make_current(null) after swap failure: {e}");
-+                }
-                 crate::SurfaceError::Lost
--                // TODO: should we unset the current context here?
-             })?;
-+        let swap_elapsed = swap_start.map(|start| start.elapsed());
-         self.egl
-             .instance
-             .make_current(self.egl.display, None, None, None)
-@@ -1174,6 +1250,9 @@
-                 log::error!("make_current(null) failed: {e}");
-                 crate::SurfaceError::Lost
-             })?;
-+        if let (Some(timings), Some(elapsed)) = (&sc.timings, swap_elapsed) {
-+            timings.lock().record(elapsed);
-+        }
-
-         Ok(())
-     }
-@@ -1201,6 +1280,22 @@
-             SrgbFrameBufferKind::None => false,
-             _ => true,
-         }
-+    }
-+
-+    pub(super) fn supports_immediate(&self) -> bool {
-+        // EGL silently clamps eglSwapInterval to the config's supported range.
-+        // Advertising Immediate just because the call succeeds is insufficient.
-+        let min = self.egl.instance.get_config_attrib(
-+            self.egl.display,
-+            self.config,
-+            khronos_egl::MIN_SWAP_INTERVAL,
-+        );
-+        let max = self.egl.instance.get_config_attrib(
-+            self.egl.display,
-+            self.config,
-+            khronos_egl::MAX_SWAP_INTERVAL,
-+        );
-+        matches!((min, max), (Ok(0), Ok(max)) if max >= 1)
-     }
- }
-
-@@ -1291,23 +1386,10 @@
-                     }
-                 };
-
--                let mut attributes = vec![
--                    khronos_egl::RENDER_BUFFER,
--                    // We don't want any of the buffering done by the driver, because we
--                    // manage a swapchain on our side.
--                    // Some drivers just fail on surface creation seeing `EGL_SINGLE_BUFFER`.
--                    if cfg!(any(
--                        target_os = "android",
--                        target_os = "macos",
--                        target_env = "ohos"
--                    )) || cfg!(windows)
--                        || self.wsi.kind == WindowKind::AngleX11
--                    {
--                        khronos_egl::BACK_BUFFER
--                    } else {
--                        khronos_egl::SINGLE_BUFFER
--                    },
--                ];
-+                // The rendered image is blitted from our internal renderbuffer
-+                // before swapping. EGL_SINGLE_BUFFER makes eglSwapBuffers a
-+                // no-op by specification, so request real back-buffer swaps.
-+                let mut attributes = vec![khronos_egl::RENDER_BUFFER, khronos_egl::BACK_BUFFER];
-                 if config.format.is_srgb() {
-                     match self.srgb_kind {
-                         SrgbFrameBufferKind::None => {}
-@@ -1364,6 +1446,30 @@
-                 }
-             }
-         };
-+
-+        let render_buffer = self.egl.instance.query_surface(
-+            self.egl.display, surface, khronos_egl::RENDER_BUFFER,
-+        );
-+        let min_interval = self.egl.instance.get_config_attrib(
-+            self.egl.display, self.config, khronos_egl::MIN_SWAP_INTERVAL,
-+        );
-+        let max_interval = self.egl.instance.get_config_attrib(
-+            self.egl.display, self.config, khronos_egl::MAX_SWAP_INTERVAL,
-+        );
-+        log::info!(
-+            "EGL surface: present mode {:?}, render buffer {:?} (BACK_BUFFER={}), swap interval range {:?}..{:?}",
-+            config.present_mode, render_buffer, khronos_egl::BACK_BUFFER, min_interval, max_interval,
-+        );
-+        if render_buffer != Ok(khronos_egl::BACK_BUFFER) {
-+            log::error!("EGL window surface is not back buffered; cannot honor swap-based presentation");
-+            let _ = self.egl.instance.destroy_surface(self.egl.display, surface);
-+            if let Some(window) = wl_window {
-+                wayland_sys::ffi_dispatch!(
-+                    wayland_sys::egl::wayland_egl_handle(), wl_egl_window_destroy, window,
-+                );
-+            }
-+            return Err(crate::SurfaceError::Other("EGL window surface must be back buffered"));
-+        }
-
-         let format_desc = device.shared.describe_texture_format(config.format);
-         let gl = &device.shared.context.lock();
-@@ -1406,6 +1512,13 @@
-             format: config.format,
-             format_desc,
-             sample_type: wgt::TextureSampleType::Float { filterable: false },
-+            swap_interval: match config.present_mode {
-+                wgt::PresentMode::Immediate => 0,
-+                _ => 1,
-+            },
-+            swap_interval_applied: AtomicBool::new(false),
-+            timings: std::env::var_os("WGPU_GLES_TIMINGS")
-+                .map(|_| Mutex::new(PresentTimings::new())),
-         });
-
-         Ok(())
-diff --git a/vendor/wgpu-hal/src/gles/mod.rs b/vendor/wgpu-hal/src/gles/mod.rs
---- a/vendor/wgpu-hal/src/gles/mod.rs
-+++ b/vendor/wgpu-hal/src/gles/mod.rs
-@@ -93,8 +93,13 @@
- mod command;
- mod conv;
- mod device;
-+#[cfg(native)]
-+mod program_binary;
- mod fence;
- mod queue;
-+
-+#[cfg(gles_with_std)]
-+pub use queue::request_draw_finish_profile;
-
- pub use fence::Fence;
-
-@@ -250,6 +255,9 @@
-         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
-         /// Buffer map must emulated because it is not supported natively
-         const EMULATE_BUFFER_MAP = 1 << 1;
-+        /// Use CPU memory for pure write staging, avoiding EGL context migration
-+        /// and driver allocations/maps for each queue upload.
-+        const CPU_WRITE_STAGING = 1 << 2;
-     }
- }
-
-@@ -449,6 +457,11 @@
-
-     /// Returns the `target`, whether the image is 3d and whether the image is a cubemap.
-     fn get_info_from_desc(desc: &TextureDescriptor) -> u32 {
-+        // Sampled multisample textures use their own target, rather than the
-+        // ordinary 2D target used by single-sample textures and cube heuristics.
-+        if desc.sample_count > 1 {
-+            return glow::TEXTURE_2D_MULTISAMPLE;
-+        }
-         match desc.dimension {
-             // WebGL (1 and 2) as well as some GLES versions do not have 1D textures, so we are
-             // doing `TEXTURE_2D` instead
-@@ -467,9 +480,14 @@
-     }
-
-     /// More information can be found in issues #1614 and #1574
--    fn log_failing_target_heuristics(view_dimension: wgt::TextureViewDimension, target: u32) {
-+    fn log_failing_target_heuristics(
-+        view_dimension: wgt::TextureViewDimension,
-+        target: u32,
-+        multisampled: bool,
-+    ) {
-         let expected_target = match view_dimension {
-             wgt::TextureViewDimension::D1 => glow::TEXTURE_2D,
-+            wgt::TextureViewDimension::D2 if multisampled => glow::TEXTURE_2D_MULTISAMPLE,
-             wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
-             wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
-             wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
 diff --git a/vendor/wgpu-hal/src/gles/program_binary.rs b/vendor/wgpu-hal/src/gles/program_binary.rs
 new file mode 100644
 --- /dev/null
@@ -655,14 +368,455 @@ new file mode 100644
 +        }
 +    }
 +}
+diff --git a/vendor/wgpu-hal/src/gles/egl.rs b/vendor/wgpu-hal/src/gles/egl.rs
+--- a/vendor/wgpu-hal/src/gles/egl.rs
++++ b/vendor/wgpu-hal/src/gles/egl.rs
+@@ -1,6 +1,11 @@
+ use alloc::{string::String, sync::Arc, vec::Vec};
+-use core::{ffi, mem::ManuallyDrop, ptr, time::Duration};
++use core::{
++    ffi, mem::ManuallyDrop, ptr,
++    sync::atomic::{AtomicBool, Ordering},
++    time::Duration,
++};
+ use std::sync::LazyLock;
++use std::time::Instant;
+
+ use glow::HasContext;
+ use hashbrown::HashMap;
+@@ -179,15 +184,17 @@
+
+ impl EglContext {
+     fn make_current(&self) {
+-        self.instance
+-            .make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
+-            .unwrap();
++        profile_gl_call!(
++            "eglMakeCurrent",
++            self.instance.make_current(self.display, self.pbuffer, self.pbuffer, Some(self.raw))
++        ).unwrap();
+     }
+
+     fn unmake_current(&self) {
+-        self.instance
+-            .make_current(self.display, None, None, None)
+-            .unwrap();
++        profile_gl_call!(
++            "eglMakeCurrent",
++            self.instance.make_current(self.display, None, None, None)
++        ).unwrap();
+     }
+ }
+
+@@ -282,7 +289,10 @@
+ impl<'a> Drop for AdapterContextLock<'a> {
+     fn drop(&mut self) {
+         if let Some(egl) = self.egl.take() {
+-            if let Err(err) = egl.instance.make_current(egl.display, None, None, None) {
++            if let Err(err) = profile_gl_call!(
++                "eglMakeCurrent",
++                egl.instance.make_current(egl.display, None, None, None)
++            ) {
+                 log::error!("Failed to make EGL context current: {err:?}");
+             }
+         }
+@@ -735,7 +745,25 @@
+                 )
+             }
+         } else {
+-            unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
++            // A scoped EGL interposer may supplement a platform bridge's
++            // entry points. Opening libEGL directly bypasses that interposer.
++            // Opt in only when the launcher owns the complete process scope.
++            #[cfg(unix)]
++            if std::env::var_os("WGPU_GLES_USE_GLOBAL_EGL").as_deref()
++                == Some(std::ffi::OsStr::new("1"))
++            {
++                unsafe {
++                    khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required_from(
++                        libloading::os::unix::Library::this().into(),
++                    )
++                }
++            } else {
++                unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
++            }
++            #[cfg(not(unix))]
++            unsafe {
++                khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required()
++            }
+         };
+         let egl = egl_result
+             .map(Arc::new)
+@@ -1082,6 +1110,36 @@
+     format_desc: super::TextureFormatDesc,
+     #[allow(unused)]
+     sample_type: wgt::TextureSampleType,
++    swap_interval: i32,
++    swap_interval_applied: AtomicBool,
++    timings: Option<Mutex<PresentTimings>>,
++}
++
++#[derive(Debug)]
++struct PresentTimings {
++    start: Instant,
++    count: u32,
++    swap_time: Duration,
++}
++
++impl PresentTimings {
++    fn new() -> Self {
++        Self { start: Instant::now(), count: 0, swap_time: Duration::ZERO }
++    }
++
++    fn record(&mut self, swap_time: Duration) {
++        self.count += 1;
++        self.swap_time += swap_time;
++        let elapsed = self.start.elapsed();
++        if elapsed >= Duration::from_secs(5) {
++            log::info!(
++                "GLES completed presents: {:.1}/s; {} in {:.3}s; mean eglSwapBuffers {:.3}ms",
++                self.count as f64 / elapsed.as_secs_f64(), self.count,
++                elapsed.as_secs_f64(), self.swap_time.as_secs_f64() * 1000.0 / self.count as f64,
++            );
++            *self = Self::new();
++        }
++    }
+ }
+
+ #[derive(Debug)]
+@@ -1110,36 +1168,53 @@
+             "Surface has no swap-chain configured",
+         ))?;
+
+-        self.egl
+-            .instance
+-            .make_current(
++        profile_gl_call!("eglMakeCurrent", self.egl.instance.make_current(
+                 self.egl.display,
+                 Some(sc.surface),
+                 Some(sc.surface),
+                 Some(self.egl.raw),
+-            )
++            ))
+             .map_err(|e| {
+                 log::error!("make_current(surface) failed: {e}");
+                 crate::SurfaceError::Lost
+             })?;
+
+-        unsafe { gl.disable(glow::SCISSOR_TEST) };
+-        unsafe { gl.color_mask(true, true, true, true) };
++        // ReRAC patch: EGL defaults to interval 1 independently of wgpu's
++        // present mode. The interval belongs to the current draw surface;
++        // apply it after make_current, once for each (re)configuration, including
++        // when a previously immediate surface is changed back to FIFO.
++        if !sc.swap_interval_applied.load(Ordering::Relaxed) {
++            self.egl
++                .instance
++                .swap_interval(self.egl.display, sc.swap_interval)
++                .map_err(|e| {
++                    log::error!("swap_interval({}) failed: {e}", sc.swap_interval);
++                    if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
++                        log::error!("make_current(null) after swap interval failure: {e}");
++                    }
++                    crate::SurfaceError::Lost
++                })?;
++            sc.swap_interval_applied.store(true, Ordering::Relaxed);
++            log::info!("EGL surface swap interval: {}", sc.swap_interval);
++        }
++
++        unsafe { profile_gl!(gl.disable(glow::SCISSOR_TEST)) };
++        unsafe { profile_gl!(gl.color_mask(true, true, true, true)) };
+
+-        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
+-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer)) };
++        unsafe { profile_gl!(gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None)) };
++        unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer))) };
+
+         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+             // Disable sRGB conversions for `glBlitFramebuffer` as behavior does diverge between
+             // drivers and formats otherwise and we want to ensure no sRGB conversions happen.
+-            unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
++            unsafe { profile_gl!(gl.disable(glow::FRAMEBUFFER_SRGB)) };
+         }
+
+         // Note the Y-flipping here. GL's presentation is not flipped,
+         // but main rendering is. Therefore, we Y-flip the output positions
+         // in the shader, and also this blit.
+         unsafe {
+-            gl.blit_framebuffer(
++            profile_gl!(gl.blit_framebuffer(
+                 0,
+                 sc.extent.height as i32,
+                 sc.extent.width as i32,
+@@ -1150,31 +1225,36 @@
+                 sc.extent.height as i32,
+                 glow::COLOR_BUFFER_BIT,
+                 glow::NEAREST,
+-            )
++            ))
+         };
+
+         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+-            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
++            unsafe { profile_gl!(gl.enable(glow::FRAMEBUFFER_SRGB)) };
+         }
+
+-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
++        unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None)) };
+
+-        self.egl
+-            .instance
+-            .swap_buffers(self.egl.display, sc.surface)
++        let swap_start = sc.timings.as_ref().map(|_| Instant::now());
++        profile_gl_call!("eglSwapBuffers", self.egl.instance.swap_buffers(self.egl.display, sc.surface))
+             .map_err(|e| {
+                 log::error!("swap_buffers failed: {e}");
++                if let Err(e) = self.egl.instance.make_current(self.egl.display, None, None, None) {
++                    log::error!("make_current(null) after swap failure: {e}");
++                }
+                 crate::SurfaceError::Lost
+-                // TODO: should we unset the current context here?
+             })?;
+-        self.egl
+-            .instance
+-            .make_current(self.egl.display, None, None, None)
++        let swap_elapsed = swap_start.map(|start| start.elapsed());
++        profile_gl_call!("eglMakeCurrent", self.egl.instance.make_current(self.egl.display, None, None, None))
+             .map_err(|e| {
+                 log::error!("make_current(null) failed: {e}");
+                 crate::SurfaceError::Lost
+             })?;
++        if let (Some(timings), Some(elapsed)) = (&sc.timings, swap_elapsed) {
++            timings.lock().record(elapsed);
++        }
+
++        #[cfg(gles_with_std)]
++        super::call_profile::presented();
+         Ok(())
+     }
+
+@@ -1202,6 +1282,22 @@
+             _ => true,
+         }
+     }
++
++    pub(super) fn supports_immediate(&self) -> bool {
++        // EGL silently clamps eglSwapInterval to the config's supported range.
++        // Advertising Immediate just because the call succeeds is insufficient.
++        let min = self.egl.instance.get_config_attrib(
++            self.egl.display,
++            self.config,
++            khronos_egl::MIN_SWAP_INTERVAL,
++        );
++        let max = self.egl.instance.get_config_attrib(
++            self.egl.display,
++            self.config,
++            khronos_egl::MAX_SWAP_INTERVAL,
++        );
++        matches!((min, max), (Ok(0), Ok(max)) if max >= 1)
++    }
+ }
+
+ impl crate::Surface for Surface {
+@@ -1291,23 +1387,10 @@
+                     }
+                 };
+
+-                let mut attributes = vec![
+-                    khronos_egl::RENDER_BUFFER,
+-                    // We don't want any of the buffering done by the driver, because we
+-                    // manage a swapchain on our side.
+-                    // Some drivers just fail on surface creation seeing `EGL_SINGLE_BUFFER`.
+-                    if cfg!(any(
+-                        target_os = "android",
+-                        target_os = "macos",
+-                        target_env = "ohos"
+-                    )) || cfg!(windows)
+-                        || self.wsi.kind == WindowKind::AngleX11
+-                    {
+-                        khronos_egl::BACK_BUFFER
+-                    } else {
+-                        khronos_egl::SINGLE_BUFFER
+-                    },
+-                ];
++                // The rendered image is blitted from our internal renderbuffer
++                // before swapping. EGL_SINGLE_BUFFER makes eglSwapBuffers a
++                // no-op by specification, so request real back-buffer swaps.
++                let mut attributes = vec![khronos_egl::RENDER_BUFFER, khronos_egl::BACK_BUFFER];
+                 if config.format.is_srgb() {
+                     match self.srgb_kind {
+                         SrgbFrameBufferKind::None => {}
+@@ -1365,6 +1448,30 @@
+             }
+         };
+
++        let render_buffer = self.egl.instance.query_surface(
++            self.egl.display, surface, khronos_egl::RENDER_BUFFER,
++        );
++        let min_interval = self.egl.instance.get_config_attrib(
++            self.egl.display, self.config, khronos_egl::MIN_SWAP_INTERVAL,
++        );
++        let max_interval = self.egl.instance.get_config_attrib(
++            self.egl.display, self.config, khronos_egl::MAX_SWAP_INTERVAL,
++        );
++        log::info!(
++            "EGL surface: present mode {:?}, render buffer {:?} (BACK_BUFFER={}), swap interval range {:?}..{:?}",
++            config.present_mode, render_buffer, khronos_egl::BACK_BUFFER, min_interval, max_interval,
++        );
++        if render_buffer != Ok(khronos_egl::BACK_BUFFER) {
++            log::error!("EGL window surface is not back buffered; cannot honor swap-based presentation");
++            let _ = self.egl.instance.destroy_surface(self.egl.display, surface);
++            if let Some(window) = wl_window {
++                wayland_sys::ffi_dispatch!(
++                    wayland_sys::egl::wayland_egl_handle(), wl_egl_window_destroy, window,
++                );
++            }
++            return Err(crate::SurfaceError::Other("EGL window surface must be back buffered"));
++        }
++
+         let format_desc = device.shared.describe_texture_format(config.format);
+         let gl = &device.shared.context.lock();
+         let renderbuffer = unsafe { gl.create_renderbuffer() }.map_err(|error| {
+@@ -1406,6 +1513,13 @@
+             format: config.format,
+             format_desc,
+             sample_type: wgt::TextureSampleType::Float { filterable: false },
++            swap_interval: match config.present_mode {
++                wgt::PresentMode::Immediate => 0,
++                _ => 1,
++            },
++            swap_interval_applied: AtomicBool::new(false),
++            timings: std::env::var_os("WGPU_GLES_TIMINGS")
++                .map(|_| Mutex::new(PresentTimings::new())),
+         });
+
+         Ok(())
+diff --git a/vendor/wgpu-hal/src/gles/fence.rs b/vendor/wgpu-hal/src/gles/fence.rs
+--- a/vendor/wgpu-hal/src/gles/fence.rs
++++ b/vendor/wgpu-hal/src/gles/fence.rs
+@@ -44,7 +44,7 @@
+             return Ok(());
+         }
+
+-        let sync = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }
++        let sync = unsafe { profile_gl!(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)) }
+             .map_err(|_| crate::DeviceError::OutOfMemory)?;
+         self.pending.push(GLFence { sync, value });
+
+@@ -67,7 +67,7 @@
+                 // We already know this was good, no need to check again
+                 continue;
+             }
+-            let status = unsafe { gl.get_sync_status(gl_fence.sync) };
++            let status = unsafe { profile_gl!(gl.get_sync_status(gl_fence.sync)) };
+             if status == glow::SIGNALED {
+                 max_value = gl_fence.value;
+             } else {
+@@ -91,7 +91,7 @@
+         for &gl_fence in self.pending.iter() {
+             if gl_fence.value <= latest {
+                 unsafe {
+-                    gl.delete_sync(gl_fence.sync);
++                    profile_gl!(gl.delete_sync(gl_fence.sync));
+                 }
+             }
+         }
+@@ -131,11 +131,11 @@
+         debug_assert_eq!(gl_fence.value, wait_value);
+
+         let status = unsafe {
+-            gl.client_wait_sync(
++            profile_gl!(gl.client_wait_sync(
+                 gl_fence.sync,
+                 glow::SYNC_FLUSH_COMMANDS_BIT,
+                 timeout_ns.min(i32::MAX as u32) as i32,
+-            )
++            ))
+         };
+
+         let signalled = match status {
+@@ -161,7 +161,7 @@
+
+         for gl_fence in self.pending {
+             unsafe {
+-                gl.delete_sync(gl_fence.sync);
++                profile_gl!(gl.delete_sync(gl_fence.sync));
+             }
+         }
+     }
+diff --git a/vendor/wgpu-hal/src/gles/mod.rs b/vendor/wgpu-hal/src/gles/mod.rs
+--- a/vendor/wgpu-hal/src/gles/mod.rs
++++ b/vendor/wgpu-hal/src/gles/mod.rs
+@@ -79,6 +79,9 @@
+
+ */
+
++#[macro_use]
++mod call_profile;
++
+ ///cbindgen:ignore
+ #[cfg(not(any(windows, webgl)))]
+ mod egl;
+@@ -93,9 +96,14 @@
+ mod command;
+ mod conv;
+ mod device;
++#[cfg(native)]
++mod program_binary;
+ mod fence;
+ mod queue;
+
++#[cfg(gles_with_std)]
++pub use queue::request_draw_finish_profile;
++
+ pub use fence::Fence;
+
+ #[cfg(not(any(windows, webgl)))]
+@@ -250,6 +258,9 @@
+         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
+         /// Buffer map must emulated because it is not supported natively
+         const EMULATE_BUFFER_MAP = 1 << 1;
++        /// Use CPU memory for pure write staging, avoiding EGL context migration
++        /// and driver allocations/maps for each queue upload.
++        const CPU_WRITE_STAGING = 1 << 2;
+     }
+ }
+
+@@ -449,6 +460,11 @@
+
+     /// Returns the `target`, whether the image is 3d and whether the image is a cubemap.
+     fn get_info_from_desc(desc: &TextureDescriptor) -> u32 {
++        // Sampled multisample textures use their own target, rather than the
++        // ordinary 2D target used by single-sample textures and cube heuristics.
++        if desc.sample_count > 1 {
++            return glow::TEXTURE_2D_MULTISAMPLE;
++        }
+         match desc.dimension {
+             // WebGL (1 and 2) as well as some GLES versions do not have 1D textures, so we are
+             // doing `TEXTURE_2D` instead
+@@ -467,9 +483,14 @@
+     }
+
+     /// More information can be found in issues #1614 and #1574
+-    fn log_failing_target_heuristics(view_dimension: wgt::TextureViewDimension, target: u32) {
++    fn log_failing_target_heuristics(
++        view_dimension: wgt::TextureViewDimension,
++        target: u32,
++        multisampled: bool,
++    ) {
+         let expected_target = match view_dimension {
+             wgt::TextureViewDimension::D1 => glow::TEXTURE_2D,
++            wgt::TextureViewDimension::D2 if multisampled => glow::TEXTURE_2D_MULTISAMPLE,
+             wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
+             wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
+             wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
 diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.rs
 --- a/vendor/wgpu-hal/src/gles/queue.rs
 +++ b/vendor/wgpu-hal/src/gles/queue.rs
-@@ -8,6 +8,340 @@
- use super::{conv::is_layered_target, lock, Command as C, PrivateCapabilities};
+@@ -9,6 +9,340 @@
 
  const DEBUG_ID: u32 = 0;
-+
+
 +#[cfg(all(gles_with_std, not(target_arch = "wasm32")))]
 +fn skip_empty_reset(gl: &glow::Context, commands: &[C]) -> bool {
 +    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("WGPU_GLES_SKIP_EMPTY").as_deref() != Ok("0"));
@@ -762,8 +916,8 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 +            }
 +            // A bounded per-submit cache; oversized graphs use the original path.
 +            if self.entries.len() >= 64 { return None; }
-+            let framebuffer = unsafe { self.gl.create_framebuffer() }.ok()?;
-+            unsafe { self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer)) };
++            let framebuffer = unsafe { profile_gl!(self.gl.create_framebuffer()) }.ok()?;
++            unsafe { profile_gl!(self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer))) };
 +            for command in &following[..count] {
 +                if let C::BindAttachment { attachment, view, depth_slice, sample_count } = command {
 +                    unsafe { self.queue.set_attachment(self.gl, glow::DRAW_FRAMEBUFFER, *attachment, view, *depth_slice, *sample_count) };
@@ -776,7 +930,7 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 +
 +    impl Drop for Cache<'_> {
 +        fn drop(&mut self) {
-+            for entry in &self.entries { unsafe { self.gl.delete_framebuffer(entry.framebuffer) }; }
++            for entry in &self.entries { unsafe { profile_gl!(self.gl.delete_framebuffer(entry.framebuffer)) }; }
 +            if !*TIMINGS || (self.entries.is_empty() && self.hits == 0) { return; }
 +            let mut total = TOTAL.lock();
 +            total.1 += self.hits;
@@ -835,7 +989,7 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 +                self.active = true;
 +                log::info!(target: "wgpu_hal::gles::egl", "GLES blocking draw profile begin: after normal FPS window; glFinish serializes draws, not GPU timestamps");
 +                let start = Instant::now();
-+                unsafe { gl.finish() };
++                unsafe { profile_gl!(gl.finish()) };
 +                self.initial_ms = start.elapsed().as_secs_f64() * 1000.0;
 +            }
 +            let mut label = String::new();
@@ -850,7 +1004,7 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 +        pub(super) fn after(&mut self, gl: &glow::Context) {
 +            let Some((key, elements, start)) = self.pending.take() else { return };
 +            let issued = Instant::now();
-+            unsafe { gl.finish() };
++            unsafe { profile_gl!(gl.finish()) };
 +            let row = self.rows.entry(key).or_default();
 +            row.draws += 1;
 +            row.elements += elements;
@@ -996,9 +1150,10 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 +        }
 +    }
 +}
-
++
  fn extract_marker<'a>(data: &'a [u8], range: &core::ops::Range<u32>) -> &'a str {
      core::str::from_utf8(&data[range.start as usize..range.end as usize]).unwrap()
+ }
 @@ -36,7 +370,7 @@
      ];
 
@@ -1008,30 +1163,169 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
          glow::TEXTURE_CUBE_MAP => CUBEMAP_FACES[array_layer as usize],
          _ => unreachable!(),
      }
-@@ -85,9 +419,12 @@
+@@ -57,23 +391,23 @@
+             .shader_clear_program
+             .as_ref()
+             .expect("shader_clear_program should always be set if the workaround is enabled");
+-        unsafe { gl.use_program(Some(shader_clear.program)) };
++        unsafe { profile_gl!(gl.use_program(Some(shader_clear.program))) };
+         unsafe {
+-            gl.uniform_4_f32(
++            profile_gl!(gl.uniform_4_f32(
+                 Some(&shader_clear.color_uniform_location),
+                 color[0],
+                 color[1],
+                 color[2],
+                 color[3],
+-            )
++            ))
+         };
+-        unsafe { gl.disable(glow::DEPTH_TEST) };
+-        unsafe { gl.disable(glow::STENCIL_TEST) };
+-        unsafe { gl.disable(glow::SCISSOR_TEST) };
+-        unsafe { gl.disable(glow::BLEND) };
+-        unsafe { gl.disable(glow::CULL_FACE) };
+-        unsafe { gl.draw_buffers(&[glow::COLOR_ATTACHMENT0 + draw_buffer]) };
+-        unsafe { gl.draw_arrays(glow::TRIANGLES, 0, 3) };
++        unsafe { profile_gl!(gl.disable(glow::DEPTH_TEST)) };
++        unsafe { profile_gl!(gl.disable(glow::STENCIL_TEST)) };
++        unsafe { profile_gl!(gl.disable(glow::SCISSOR_TEST)) };
++        unsafe { profile_gl!(gl.disable(glow::BLEND)) };
++        unsafe { profile_gl!(gl.disable(glow::CULL_FACE)) };
++        unsafe { profile_gl!(gl.draw_buffers(&[glow::COLOR_ATTACHMENT0 + draw_buffer])) };
++        unsafe { profile_gl!(gl.draw_arrays(glow::TRIANGLES, 0, 3)) };
+
+         let draw_buffer_count = self.draw_buffer_count.load(Ordering::Relaxed);
+         if draw_buffer_count != 0 {
+@@ -81,25 +415,28 @@
+             let indices = (0..draw_buffer_count as u32)
+                 .map(|i| glow::COLOR_ATTACHMENT0 + i)
+                 .collect::<ArrayVec<_, { crate::MAX_COLOR_ATTACHMENTS }>>();
+-            unsafe { gl.draw_buffers(&indices) };
++            unsafe { profile_gl!(gl.draw_buffers(&indices)) };
          }
      }
 
 -    unsafe fn reset_state(&self, gl: &glow::Context) {
-+    unsafe fn reset_state(&self, gl: &glow::Context, keep_draw_framebuffer: bool) {
-         unsafe { gl.use_program(None) };
+-        unsafe { gl.use_program(None) };
 -        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+-        unsafe { gl.disable(glow::DEPTH_TEST) };
+-        unsafe { gl.disable(glow::STENCIL_TEST) };
+-        unsafe { gl.disable(glow::SCISSOR_TEST) };
+-        unsafe { gl.disable(glow::BLEND) };
+-        unsafe { gl.disable(glow::CULL_FACE) };
+-        unsafe { gl.disable(glow::POLYGON_OFFSET_FILL) };
+-        unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
++    unsafe fn reset_state(&self, gl: &glow::Context, keep_draw_framebuffer: bool) {
++        unsafe { profile_gl!(gl.use_program(None)) };
 +        // Render passes bind their draw target in ResetFramebuffer; blits bind
 +        // both targets explicitly. Keep DRAW to avoid ending the previous tile
 +        // job merely for a command-buffer boundary. READ still resets here.
-+        unsafe { gl.bind_framebuffer(if keep_draw_framebuffer { glow::READ_FRAMEBUFFER } else { glow::FRAMEBUFFER }, None) };
-         unsafe { gl.disable(glow::DEPTH_TEST) };
-         unsafe { gl.disable(glow::STENCIL_TEST) };
-         unsafe { gl.disable(glow::SCISSOR_TEST) };
-@@ -157,7 +494,7 @@
++        unsafe { profile_gl!(gl.bind_framebuffer(if keep_draw_framebuffer { glow::READ_FRAMEBUFFER } else { glow::FRAMEBUFFER }, None)) };
++        unsafe { profile_gl!(gl.disable(glow::DEPTH_TEST)) };
++        unsafe { profile_gl!(gl.disable(glow::STENCIL_TEST)) };
++        unsafe { profile_gl!(gl.disable(glow::SCISSOR_TEST)) };
++        unsafe { profile_gl!(gl.disable(glow::BLEND)) };
++        unsafe { profile_gl!(gl.disable(glow::CULL_FACE)) };
++        unsafe { profile_gl!(gl.disable(glow::POLYGON_OFFSET_FILL)) };
++        unsafe { profile_gl!(gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE)) };
+         if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
+-            unsafe { gl.disable(glow::DEPTH_CLAMP) };
++            unsafe { profile_gl!(gl.disable(glow::DEPTH_CLAMP)) };
+         }
+
+-        unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None) };
++        unsafe { profile_gl!(gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None)) };
+         let mut current_index_buffer = self.current_index_buffer.lock();
+         *current_index_buffer = None;
+     }
+@@ -116,12 +453,12 @@
+         match view.inner {
+             super::TextureInner::Renderbuffer { raw } => {
+                 unsafe {
+-                    gl.framebuffer_renderbuffer(
++                    profile_gl!(gl.framebuffer_renderbuffer(
+                         fbo_target,
+                         attachment,
+                         glow::RENDERBUFFER,
+                         Some(raw),
+-                    )
++                    ))
+                 };
+             }
+             super::TextureInner::DefaultRenderbuffer => panic!("Unexpected default RBO"),
+@@ -130,14 +467,14 @@
+                 if num_layers > 1 {
+                     #[cfg(webgl)]
+                     unsafe {
+-                        gl.framebuffer_texture_multiview_ovr(
++                        profile_gl!(gl.framebuffer_texture_multiview_ovr(
+                             fbo_target,
+                             attachment,
+                             Some(raw),
+                             view.mip_levels.start as i32,
+                             view.array_layers.start as i32,
+                             num_layers as i32,
+-                        )
++                        ))
+                     };
+                 } else if is_layered_target(target) {
+                     let layer = if target == glow::TEXTURE_3D {
+@@ -146,45 +483,45 @@
+                         view.array_layers.start as i32
+                     };
+                     unsafe {
+-                        gl.framebuffer_texture_layer(
++                        profile_gl!(gl.framebuffer_texture_layer(
+                             fbo_target,
+                             attachment,
+                             Some(raw),
+                             view.mip_levels.start as i32,
+                             layer,
+-                        )
++                        ))
+                     };
                  } else {
                      unsafe {
                          assert_eq!(view.mip_levels.len(), 1);
 -                        if sample_count != 1 {
+-                            gl.framebuffer_texture_2d_multisample(
 +                        if sample_count != 1 && target != glow::TEXTURE_2D_MULTISAMPLE {
-                             gl.framebuffer_texture_2d_multisample(
++                            profile_gl!(gl.framebuffer_texture_2d_multisample(
                                  fbo_target,
                                  attachment,
+                                 get_2d_target(target, view.array_layers.start),
+                                 Some(raw),
+                                 view.mip_levels.start as i32,
+                                 sample_count as i32,
+-                            )
++                            ))
+                         } else {
+-                            gl.framebuffer_texture_2d(
++                            profile_gl!(gl.framebuffer_texture_2d(
+                                 fbo_target,
+                                 attachment,
+                                 get_2d_target(target, view.array_layers.start),
+                                 Some(raw),
+                                 view.mip_levels.start as i32,
+-                            )
++                            ))
+                         }
+                     };
+                 }
+             }
+             #[cfg(webgl)]
+             super::TextureInner::ExternalFramebuffer { ref inner } => unsafe {
+-                gl.bind_external_framebuffer(glow::FRAMEBUFFER, inner);
++                profile_gl!(gl.bind_external_framebuffer(glow::FRAMEBUFFER, inner));
+             },
+             #[cfg(native)]
+             super::TextureInner::ExternalNativeFramebuffer { ref inner } => unsafe {
+-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(*inner));
++                profile_gl!(gl.bind_framebuffer(glow::FRAMEBUFFER, Some(*inner)));
+             },
+         }
+     }
 @@ -195,7 +532,9 @@
          command: &C,
          #[cfg_attr(target_arch = "wasm32", allow(unused))] data_bytes: &[u8],
@@ -1042,9 +1336,788 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
          match *command {
              C::Draw {
                  topology,
-@@ -1097,27 +1436,29 @@
+@@ -212,29 +551,29 @@
+
+                 if supports_full_instancing {
+                     unsafe {
+-                        gl.draw_arrays_instanced_base_instance(
++                        profile_gl!(gl.draw_arrays_instanced_base_instance(
+                             topology,
+                             first_vertex as i32,
+                             vertex_count as i32,
+                             instance_count as i32,
+                             first_instance,
+-                        )
++                        ))
+                     }
+                 } else {
+                     unsafe {
+-                        gl.uniform_1_u32(first_instance_location.as_ref(), first_instance);
++                        profile_gl!(gl.uniform_1_u32(first_instance_location.as_ref(), first_instance));
+                     }
+
+                     // Don't use `gl.draw_arrays` for `instance_count == 1`.
+                     // Angle has a bug where it doesn't consider the instance divisor when `DYNAMIC_DRAW` is used in `draw_arrays`.
+                     // See https://github.com/gfx-rs/wgpu/issues/3578
+                     unsafe {
+-                        gl.draw_arrays_instanced(
++                        profile_gl!(gl.draw_arrays_instanced(
+                             topology,
+                             first_vertex as i32,
+                             vertex_count as i32,
+                             instance_count as i32,
+-                        )
++                        ))
+                     }
+                 };
+             }
+@@ -255,7 +594,7 @@
+
+                 if supports_full_instancing {
+                     unsafe {
+-                        gl.draw_elements_instanced_base_vertex_base_instance(
++                        profile_gl!(gl.draw_elements_instanced_base_vertex_base_instance(
+                             topology,
+                             index_count as i32,
+                             index_type,
+@@ -263,35 +602,35 @@
+                             instance_count as i32,
+                             base_vertex,
+                             first_instance,
+-                        )
++                        ))
+                     }
+                 } else {
+-                    unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), first_instance) };
++                    unsafe { profile_gl!(gl.uniform_1_u32(first_instance_location.as_ref(), first_instance)) };
+
+                     if base_vertex == 0 {
+                         unsafe {
+                             // Don't use `gl.draw_elements`/`gl.draw_elements_base_vertex` for `instance_count == 1`.
+                             // Angle has a bug where it doesn't consider the instance divisor when `DYNAMIC_DRAW` is used in `gl.draw_elements`/`gl.draw_elements_base_vertex`.
+                             // See https://github.com/gfx-rs/wgpu/issues/3578
+-                            gl.draw_elements_instanced(
++                            profile_gl!(gl.draw_elements_instanced(
+                                 topology,
+                                 index_count as i32,
+                                 index_type,
+                                 index_offset as i32,
+                                 instance_count as i32,
+-                            )
++                            ))
+                         }
+                     } else {
+                         // If we've gotten here, wgpu-core has already validated that this function exists via the DownlevelFlags::BASE_VERTEX feature.
+                         unsafe {
+-                            gl.draw_elements_instanced_base_vertex(
++                            profile_gl!(gl.draw_elements_instanced_base_vertex(
+                                 topology,
+                                 index_count as _,
+                                 index_type,
+                                 index_offset as i32,
+                                 instance_count as i32,
+                                 base_vertex,
+-                            )
++                            ))
+                         }
+                     }
+                 }
+@@ -302,10 +641,10 @@
+                 indirect_offset,
+                 ref first_instance_location,
+             } => {
+-                unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), 0) };
++                unsafe { profile_gl!(gl.uniform_1_u32(first_instance_location.as_ref(), 0)) };
+
+-                unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf)) };
+-                unsafe { gl.draw_arrays_indirect_offset(topology, indirect_offset as i32) };
++                unsafe { profile_gl!(gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf))) };
++                unsafe { profile_gl!(gl.draw_arrays_indirect_offset(topology, indirect_offset as i32)) };
+             }
+             C::DrawIndexedIndirect {
+                 topology,
+@@ -314,22 +653,22 @@
+                 indirect_offset,
+                 ref first_instance_location,
+             } => {
+-                unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), 0) };
++                unsafe { profile_gl!(gl.uniform_1_u32(first_instance_location.as_ref(), 0)) };
+
+-                unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf)) };
++                unsafe { profile_gl!(gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf))) };
+                 unsafe {
+-                    gl.draw_elements_indirect_offset(topology, index_type, indirect_offset as i32)
++                    profile_gl!(gl.draw_elements_indirect_offset(topology, index_type, indirect_offset as i32))
+                 };
+             }
+             C::Dispatch(group_counts) => {
+-                unsafe { gl.dispatch_compute(group_counts[0], group_counts[1], group_counts[2]) };
++                unsafe { profile_gl!(gl.dispatch_compute(group_counts[0], group_counts[1], group_counts[2])) };
+             }
+             C::DispatchIndirect {
+                 indirect_buf,
+                 indirect_offset,
+             } => {
+-                unsafe { gl.bind_buffer(glow::DISPATCH_INDIRECT_BUFFER, Some(indirect_buf)) };
+-                unsafe { gl.dispatch_compute_indirect(indirect_offset as i32) };
++                unsafe { profile_gl!(gl.bind_buffer(glow::DISPATCH_INDIRECT_BUFFER, Some(indirect_buf))) };
++                unsafe { profile_gl!(gl.dispatch_compute_indirect(indirect_offset as i32)) };
+             }
+             C::ClearBuffer {
+                 ref dst,
+@@ -352,27 +691,27 @@
+                         || dst_target != glow::ELEMENT_ARRAY_BUFFER;
+
+                     if can_use_zero_buffer {
+-                        unsafe { gl.bind_buffer(glow::COPY_READ_BUFFER, Some(self.zero_buffer)) };
+-                        unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
++                        unsafe { profile_gl!(gl.bind_buffer(glow::COPY_READ_BUFFER, Some(self.zero_buffer))) };
++                        unsafe { profile_gl!(gl.bind_buffer(dst_target, Some(buffer))) };
+                         let mut dst_offset = range.start;
+                         while dst_offset < range.end {
+                             let size = (range.end - dst_offset).min(super::ZERO_BUFFER_SIZE as u64);
+                             unsafe {
+-                                gl.copy_buffer_sub_data(
++                                profile_gl!(gl.copy_buffer_sub_data(
+                                     glow::COPY_READ_BUFFER,
+                                     dst_target,
+                                     0,
+                                     dst_offset as i32,
+                                     size as i32,
+-                                )
++                                ))
+                             };
+                             dst_offset += size;
+                         }
+                     } else {
+-                        unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
++                        unsafe { profile_gl!(gl.bind_buffer(dst_target, Some(buffer))) };
+                         let zeroes = vec![0u8; (range.end - range.start) as usize];
+                         unsafe {
+-                            gl.buffer_sub_data_u8_slice(dst_target, range.start as i32, &zeroes)
++                            profile_gl!(gl.buffer_sub_data_u8_slice(dst_target, range.start as i32, &zeroes))
+                         };
+                     }
+                 }
+@@ -406,16 +745,16 @@
+                 let size = copy.size.get() as usize;
+                 match (src.raw, dst.raw) {
+                     (Some(ref src), Some(ref dst)) => {
+-                        unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
+-                        unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };
++                        unsafe { profile_gl!(gl.bind_buffer(copy_src_target, Some(*src))) };
++                        unsafe { profile_gl!(gl.bind_buffer(copy_dst_target, Some(*dst))) };
+                         unsafe {
+-                            gl.copy_buffer_sub_data(
++                            profile_gl!(gl.copy_buffer_sub_data(
+                                 copy_src_target,
+                                 copy_dst_target,
+                                 copy.src_offset as _,
+                                 copy.dst_offset as _,
+                                 copy.size.get() as _,
+-                            )
++                            ))
+                         };
+                     }
+                     (Some(src), None) => {
+@@ -423,7 +762,7 @@
+                         let dst_data = &mut data.as_mut_slice()
+                             [copy.dst_offset as usize..copy.dst_offset as usize + size];
+
+-                        unsafe { gl.bind_buffer(copy_src_target, Some(src)) };
++                        unsafe { profile_gl!(gl.bind_buffer(copy_src_target, Some(src))) };
+                         unsafe {
+                             self.shared.get_buffer_sub_data(
+                                 gl,
+@@ -437,29 +776,29 @@
+                         let data = lock(src.data.as_ref().unwrap());
+                         let src_data = &data.as_slice()
+                             [copy.src_offset as usize..copy.src_offset as usize + size];
+-                        unsafe { gl.bind_buffer(copy_dst_target, Some(dst)) };
++                        unsafe { profile_gl!(gl.bind_buffer(copy_dst_target, Some(dst))) };
+                         unsafe {
+-                            gl.buffer_sub_data_u8_slice(
++                            profile_gl!(gl.buffer_sub_data_u8_slice(
+                                 copy_dst_target,
+                                 copy.dst_offset as i32,
+                                 src_data,
+-                            )
++                            ))
+                         };
+                     }
+                     (None, None) => {
+                         todo!()
+                     }
+                 }
+-                unsafe { gl.bind_buffer(copy_src_target, None) };
++                unsafe { profile_gl!(gl.bind_buffer(copy_src_target, None)) };
+                 if is_index_buffer_only_element_dst {
+                     unsafe {
+-                        gl.bind_buffer(
++                        profile_gl!(gl.bind_buffer(
+                             glow::ELEMENT_ARRAY_BUFFER,
+                             *self.current_index_buffer.lock(),
+-                        )
++                        ))
+                     };
+                 } else {
+-                    unsafe { gl.bind_buffer(copy_dst_target, None) };
++                    unsafe { profile_gl!(gl.bind_buffer(copy_dst_target, None)) };
+                 }
+             }
+             #[cfg(webgl)]
+@@ -478,21 +817,21 @@
+
+                 unsafe {
+                     if src.flip_y {
+-                        gl.pixel_store_bool(UNPACK_FLIP_Y_WEBGL, true);
++                        profile_gl!(gl.pixel_store_bool(UNPACK_FLIP_Y_WEBGL, true));
+                     }
+                     if dst_premultiplication {
+-                        gl.pixel_store_bool(UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
++                        profile_gl!(gl.pixel_store_bool(UNPACK_PREMULTIPLY_ALPHA_WEBGL, true));
+                     }
+                 }
+
+-                unsafe { gl.bind_texture(dst_target, Some(dst)) };
++                unsafe { profile_gl!(gl.bind_texture(dst_target, Some(dst))) };
+                 let format_desc = self.shared.describe_texture_format(dst_format);
+                 if is_layered_target(dst_target) {
+                     let z_offset = get_z_offset(dst_target, &copy.dst_base);
+
+                     match src.source {
+                         wgt::ExternalImageSource::ImageBitmap(ref b) => unsafe {
+-                            gl.tex_sub_image_3d_with_image_bitmap(
++                            profile_gl!(gl.tex_sub_image_3d_with_image_bitmap(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -504,10 +843,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 b,
+-                            );
++                            ));
+                         },
+                         wgt::ExternalImageSource::HTMLImageElement(ref i) => unsafe {
+-                            gl.tex_sub_image_3d_with_html_image_element(
++                            profile_gl!(gl.tex_sub_image_3d_with_html_image_element(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -519,10 +858,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 i,
+-                            );
++                            ));
+                         },
+                         wgt::ExternalImageSource::HTMLVideoElement(ref v) => unsafe {
+-                            gl.tex_sub_image_3d_with_html_video_element(
++                            profile_gl!(gl.tex_sub_image_3d_with_html_video_element(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -534,11 +873,11 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 v,
+-                            );
++                            ));
+                         },
+                         #[cfg(web_sys_unstable_apis)]
+                         wgt::ExternalImageSource::VideoFrame(ref v) => unsafe {
+-                            gl.tex_sub_image_3d_with_video_frame(
++                            profile_gl!(gl.tex_sub_image_3d_with_video_frame(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -550,10 +889,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 v,
+-                            )
++                            ))
+                         },
+                         wgt::ExternalImageSource::ImageData(ref i) => unsafe {
+-                            gl.tex_sub_image_3d_with_image_data(
++                            profile_gl!(gl.tex_sub_image_3d_with_image_data(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -565,10 +904,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 i,
+-                            );
++                            ));
+                         },
+                         wgt::ExternalImageSource::HTMLCanvasElement(ref c) => unsafe {
+-                            gl.tex_sub_image_3d_with_html_canvas_element(
++                            profile_gl!(gl.tex_sub_image_3d_with_html_canvas_element(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -580,7 +919,7 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 c,
+-                            );
++                            ));
+                         },
+                         wgt::ExternalImageSource::OffscreenCanvas(_) => unreachable!(),
+                     }
+@@ -589,7 +928,7 @@
+
+                     match src.source {
+                         wgt::ExternalImageSource::ImageBitmap(ref b) => unsafe {
+-                            gl.tex_sub_image_2d_with_image_bitmap_and_width_and_height(
++                            profile_gl!(gl.tex_sub_image_2d_with_image_bitmap_and_width_and_height(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -599,10 +938,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 b,
+-                            );
++                            ));
+                         },
+                         wgt::ExternalImageSource::HTMLImageElement(ref i) => unsafe {
+-                            gl.tex_sub_image_2d_with_html_image_and_width_and_height(
++                            profile_gl!(gl.tex_sub_image_2d_with_html_image_and_width_and_height(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -612,10 +951,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 i,
+-                            )
++                            ))
+                         },
+                         wgt::ExternalImageSource::HTMLVideoElement(ref v) => unsafe {
+-                            gl.tex_sub_image_2d_with_html_video_and_width_and_height(
++                            profile_gl!(gl.tex_sub_image_2d_with_html_video_and_width_and_height(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -625,11 +964,11 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 v,
+-                            )
++                            ))
+                         },
+                         #[cfg(web_sys_unstable_apis)]
+                         wgt::ExternalImageSource::VideoFrame(ref v) => unsafe {
+-                            gl.tex_sub_image_2d_with_video_frame_and_width_and_height(
++                            profile_gl!(gl.tex_sub_image_2d_with_video_frame_and_width_and_height(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -639,10 +978,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 v,
+-                            )
++                            ))
+                         },
+                         wgt::ExternalImageSource::ImageData(ref i) => unsafe {
+-                            gl.tex_sub_image_2d_with_image_data_and_width_and_height(
++                            profile_gl!(gl.tex_sub_image_2d_with_image_data_and_width_and_height(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -652,10 +991,10 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 i,
+-                            );
++                            ));
+                         },
+                         wgt::ExternalImageSource::HTMLCanvasElement(ref c) => unsafe {
+-                            gl.tex_sub_image_2d_with_html_canvas_and_width_and_height(
++                            profile_gl!(gl.tex_sub_image_2d_with_html_canvas_and_width_and_height(
+                                 dst_target,
+                                 copy.dst_base.mip_level as i32,
+                                 copy.dst_base.origin.x as i32,
+@@ -665,7 +1004,7 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 c,
+-                            )
++                            ))
+                         },
+                         wgt::ExternalImageSource::OffscreenCanvas(_) => unreachable!(),
+                     }
+@@ -673,10 +1012,10 @@
+
+                 unsafe {
+                     if src.flip_y {
+-                        gl.pixel_store_bool(UNPACK_FLIP_Y_WEBGL, false);
++                        profile_gl!(gl.pixel_store_bool(UNPACK_FLIP_Y_WEBGL, false));
+                     }
+                     if dst_premultiplication {
+-                        gl.pixel_store_bool(UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
++                        profile_gl!(gl.pixel_store_bool(UNPACK_PREMULTIPLY_ALPHA_WEBGL, false));
+                     }
+                 }
+             }
+@@ -688,34 +1027,34 @@
+                 ref copy,
+             } => {
+                 //TODO: handle 3D copies
+-                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo)) };
++                unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo))) };
+                 if is_layered_target(src_target) {
+                     //TODO: handle GLES without framebuffer_texture_3d
+                     unsafe {
+-                        gl.framebuffer_texture_layer(
++                        profile_gl!(gl.framebuffer_texture_layer(
+                             glow::READ_FRAMEBUFFER,
+                             glow::COLOR_ATTACHMENT0,
+                             Some(src),
+                             copy.src_base.mip_level as i32,
+                             copy.src_base.array_layer as i32,
+-                        )
++                        ))
+                     };
+                 } else {
+                     unsafe {
+-                        gl.framebuffer_texture_2d(
++                        profile_gl!(gl.framebuffer_texture_2d(
+                             glow::READ_FRAMEBUFFER,
+                             glow::COLOR_ATTACHMENT0,
+                             src_target,
+                             Some(src),
+                             copy.src_base.mip_level as i32,
+-                        )
++                        ))
+                     };
+                 }
+
+-                unsafe { gl.bind_texture(dst_target, Some(dst)) };
++                unsafe { profile_gl!(gl.bind_texture(dst_target, Some(dst))) };
+                 if is_layered_target(dst_target) {
+                     unsafe {
+-                        gl.copy_tex_sub_image_3d(
++                        profile_gl!(gl.copy_tex_sub_image_3d(
+                             dst_target,
+                             copy.dst_base.mip_level as i32,
+                             copy.dst_base.origin.x as i32,
+@@ -725,11 +1064,11 @@
+                             copy.src_base.origin.y as i32,
+                             copy.size.width as i32,
+                             copy.size.height as i32,
+-                        )
++                        ))
+                     };
+                 } else {
+                     unsafe {
+-                        gl.copy_tex_sub_image_2d(
++                        profile_gl!(gl.copy_tex_sub_image_2d(
+                             get_2d_target(dst_target, copy.dst_base.array_layer),
+                             copy.dst_base.mip_level as i32,
+                             copy.dst_base.origin.x as i32,
+@@ -738,7 +1077,7 @@
+                             copy.src_base.origin.y as i32,
+                             copy.size.width as i32,
+                             copy.size.height as i32,
+-                        )
++                        ))
+                     };
+                 }
+             }
+@@ -762,15 +1101,15 @@
+                     .rows_per_image
+                     .map_or(0, |rpi| block_height * rpi);
+
+-                unsafe { gl.bind_texture(dst_target, Some(dst)) };
+-                unsafe { gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_texels as i32) };
+-                unsafe { gl.pixel_store_i32(glow::UNPACK_IMAGE_HEIGHT, column_texels as i32) };
++                unsafe { profile_gl!(gl.bind_texture(dst_target, Some(dst))) };
++                unsafe { profile_gl!(gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_texels as i32)) };
++                unsafe { profile_gl!(gl.pixel_store_i32(glow::UNPACK_IMAGE_HEIGHT, column_texels as i32)) };
+                 let mut unbind_unpack_buffer = false;
+                 if !dst_format.is_compressed() {
+                     let buffer_data;
+                     let unpack_data = match src.raw {
+                         Some(buffer) => {
+-                            unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer)) };
++                            unsafe { profile_gl!(gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer))) };
+                             unbind_unpack_buffer = true;
+                             glow::PixelUnpackData::BufferOffset(copy.buffer_layout.offset as u32)
+                         }
+@@ -783,7 +1122,7 @@
+                     };
+                     if is_layered_target(dst_target) {
+                         unsafe {
+-                            gl.tex_sub_image_3d(
++                            profile_gl!(gl.tex_sub_image_3d(
+                                 dst_target,
+                                 copy.texture_base.mip_level as i32,
+                                 copy.texture_base.origin.x as i32,
+@@ -795,11 +1134,11 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 unpack_data,
+-                            )
++                            ))
+                         };
+                     } else {
+                         unsafe {
+-                            gl.tex_sub_image_2d(
++                            profile_gl!(gl.tex_sub_image_2d(
+                                 get_2d_target(dst_target, copy.texture_base.array_layer),
+                                 copy.texture_base.mip_level as i32,
+                                 copy.texture_base.origin.x as i32,
+@@ -809,7 +1148,7 @@
+                                 format_desc.external,
+                                 format_desc.data_type,
+                                 unpack_data,
+-                            )
++                            ))
+                         };
+                     }
+                 } else {
+@@ -832,7 +1171,7 @@
+                     let buffer_data;
+                     let unpack_data = match src.raw {
+                         Some(buffer) => {
+-                            unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer)) };
++                            unsafe { profile_gl!(gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(buffer))) };
+                             unbind_unpack_buffer = true;
+                             glow::CompressedPixelUnpackData::BufferRange(
+                                 offset..offset + bytes_in_upload,
+@@ -848,7 +1187,7 @@
+
+                     if is_layered_target(dst_target) {
+                         unsafe {
+-                            gl.compressed_tex_sub_image_3d(
++                            profile_gl!(gl.compressed_tex_sub_image_3d(
+                                 dst_target,
+                                 copy.texture_base.mip_level as i32,
+                                 copy.texture_base.origin.x as i32,
+@@ -859,11 +1198,11 @@
+                                 copy.size.depth as i32,
+                                 format_desc.internal,
+                                 unpack_data,
+-                            )
++                            ))
+                         };
+                     } else {
+                         unsafe {
+-                            gl.compressed_tex_sub_image_2d(
++                            profile_gl!(gl.compressed_tex_sub_image_2d(
+                                 get_2d_target(dst_target, copy.texture_base.array_layer),
+                                 copy.texture_base.mip_level as i32,
+                                 copy.texture_base.origin.x as i32,
+@@ -872,12 +1211,12 @@
+                                 copy.size.height as i32,
+                                 format_desc.internal,
+                                 unpack_data,
+-                            )
++                            ))
+                         };
+                     }
+                 }
+                 if unbind_unpack_buffer {
+-                    unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None) };
++                    unsafe { profile_gl!(gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None)) };
+                 }
+             }
+             C::CopyTextureToBuffer {
+@@ -909,14 +1248,14 @@
+                     .rows_per_image
+                     .unwrap_or(copy.size.height);
+
+-                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo)) };
++                unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo))) };
+
+                 let read_pixels = |offset| {
+                     let mut buffer_data;
+                     let unpack_data = match dst.raw {
+                         Some(buffer) => {
+-                            unsafe { gl.pixel_store_i32(glow::PACK_ROW_LENGTH, row_texels as i32) };
+-                            unsafe { gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer)) };
++                            unsafe { profile_gl!(gl.pixel_store_i32(glow::PACK_ROW_LENGTH, row_texels as i32)) };
++                            unsafe { profile_gl!(gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer))) };
+                             glow::PixelPackData::BufferOffset(offset as u32)
+                         }
+                         None => {
+@@ -926,7 +1265,7 @@
+                         }
+                     };
+                     unsafe {
+-                        gl.read_pixels(
++                        profile_gl!(gl.read_pixels(
+                             copy.texture_base.origin.x as i32,
+                             copy.texture_base.origin.y as i32,
+                             copy.size.width as i32,
+@@ -934,45 +1273,45 @@
+                             format_desc.external,
+                             format_desc.data_type,
+                             unpack_data,
+-                        )
++                        ))
+                     };
+                 };
+
+                 match src_target {
+                     glow::TEXTURE_2D => {
+                         unsafe {
+-                            gl.framebuffer_texture_2d(
++                            profile_gl!(gl.framebuffer_texture_2d(
+                                 glow::READ_FRAMEBUFFER,
+                                 glow::COLOR_ATTACHMENT0,
+                                 src_target,
+                                 Some(src),
+                                 copy.texture_base.mip_level as i32,
+-                            )
++                            ))
+                         };
+                         read_pixels(copy.buffer_layout.offset);
+                     }
+                     glow::TEXTURE_2D_ARRAY => {
+                         unsafe {
+-                            gl.framebuffer_texture_layer(
++                            profile_gl!(gl.framebuffer_texture_layer(
+                                 glow::READ_FRAMEBUFFER,
+                                 glow::COLOR_ATTACHMENT0,
+                                 Some(src),
+                                 copy.texture_base.mip_level as i32,
+                                 copy.texture_base.array_layer as i32,
+-                            )
++                            ))
+                         };
+                         read_pixels(copy.buffer_layout.offset);
+                     }
+                     glow::TEXTURE_3D => {
+                         for z in copy.texture_base.origin.z..copy.size.depth {
+                             unsafe {
+-                                gl.framebuffer_texture_layer(
++                                profile_gl!(gl.framebuffer_texture_layer(
+                                     glow::READ_FRAMEBUFFER,
+                                     glow::COLOR_ATTACHMENT0,
+                                     Some(src),
+                                     copy.texture_base.mip_level as i32,
+                                     z as i32,
+-                                )
++                                ))
+                             };
+                             let offset = copy.buffer_layout.offset
+                                 + (z * block_size * row_texels * column_texels) as u64;
+@@ -984,18 +1323,18 @@
+                 }
+             }
+             C::SetIndexBuffer(buffer) => {
+-                unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer)) };
++                unsafe { profile_gl!(gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer))) };
+                 let mut current_index_buffer = self.current_index_buffer.lock();
+                 *current_index_buffer = Some(buffer);
+             }
+             C::BeginQuery(query, target) => {
+-                unsafe { gl.begin_query(target, query) };
++                unsafe { profile_gl!(gl.begin_query(target, query)) };
+             }
+             C::EndQuery(target) => {
+-                unsafe { gl.end_query(target) };
++                unsafe { profile_gl!(gl.end_query(target)) };
+             }
+             C::TimestampQuery(query) => {
+-                unsafe { gl.query_counter(query, glow::TIMESTAMP) };
++                unsafe { profile_gl!(gl.query_counter(query, glow::TIMESTAMP)) };
+             }
+             C::CopyQueryResults {
+                 ref query_range,
+@@ -1016,35 +1355,35 @@
+
+                         let query_range_size = query_size * query_range.len();
+
+-                        let buffer = gl.create_buffer().ok();
+-                        gl.bind_buffer(glow::QUERY_BUFFER, buffer);
+-                        gl.buffer_data_size(
++                        let buffer = profile_gl!(gl.create_buffer()).ok();
++                        profile_gl!(gl.bind_buffer(glow::QUERY_BUFFER, buffer));
++                        profile_gl!(gl.buffer_data_size(
+                             glow::QUERY_BUFFER,
+                             query_range_size as _,
+                             glow::STREAM_COPY,
+-                        );
++                        ));
+
+                         for (i, &query) in queries
+                             [query_range.start as usize..query_range.end as usize]
+                             .iter()
+                             .enumerate()
+                         {
+-                            gl.get_query_parameter_u64_with_offset(
++                            profile_gl!(gl.get_query_parameter_u64_with_offset(
+                                 query,
+                                 glow::QUERY_RESULT,
+                                 query_size * i,
+-                            )
++                            ))
+                         }
+-                        gl.bind_buffer(dst_target, dst.raw);
+-                        gl.copy_buffer_sub_data(
++                        profile_gl!(gl.bind_buffer(dst_target, dst.raw));
++                        profile_gl!(gl.copy_buffer_sub_data(
+                             glow::QUERY_BUFFER,
+                             dst_target,
+                             0,
+                             dst_offset as _,
+                             query_range_size as _,
+-                        );
++                        ));
+                         if let Some(buffer) = buffer {
+-                            gl.delete_buffer(buffer)
++                            profile_gl!(gl.delete_buffer(buffer))
+                         }
+                     }
+                 } else {
+@@ -1061,14 +1400,14 @@
+                                 .contains(PrivateCapabilities::QUERY_64BIT)
+                             {
+                                 let result: *mut u64 = &mut result;
+-                                gl.get_query_parameter_u64_with_offset(
++                                profile_gl!(gl.get_query_parameter_u64_with_offset(
+                                     query,
+                                     glow::QUERY_RESULT,
+                                     result as usize,
+-                                )
++                                ))
+                             } else {
+                                 result =
+-                                    gl.get_query_parameter_u32(query, glow::QUERY_RESULT) as u64;
++                                    profile_gl!(gl.get_query_parameter_u32(query, glow::QUERY_RESULT)) as u64;
+                             }
+                         };
+                         temp_query_results.push(result);
+@@ -1076,13 +1415,13 @@
+                     let query_data = bytemuck::cast_slice(&temp_query_results);
+                     match dst.raw {
+                         Some(buffer) => {
+-                            unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
++                            unsafe { profile_gl!(gl.bind_buffer(dst_target, Some(buffer))) };
+                             unsafe {
+-                                gl.buffer_sub_data_u8_slice(
++                                profile_gl!(gl.buffer_sub_data_u8_slice(
+                                     dst_target,
+                                     dst_offset as i32,
+                                     query_data,
+-                                )
++                                ))
+                             };
+                         }
+                         None => {
+@@ -1095,37 +1434,39 @@
+             }
+             C::ResetFramebuffer { is_default } => {
                  if is_default {
-                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
+-                    unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
++                    unsafe { profile_gl!(gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None)) };
                  } else {
 -                    unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
 -                    unsafe {
@@ -1058,34 +2131,50 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 -                    };
 -                    for i in 0..self.shared.limits.max_color_attachments {
 -                        let target = glow::COLOR_ATTACHMENT0 + i;
-+                    unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw_fbo)) };
++                    unsafe { profile_gl!(gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw_fbo))) };
 +                    if !immutable_attachments {
                          unsafe {
-                             gl.framebuffer_texture_2d(
+-                            gl.framebuffer_texture_2d(
++                            profile_gl!(gl.framebuffer_texture_2d(
                                  glow::DRAW_FRAMEBUFFER,
 -                                target,
 +                                glow::DEPTH_STENCIL_ATTACHMENT,
                                  glow::TEXTURE_2D,
                                  None,
                                  0,
-                             )
+-                            )
++                            ))
                          };
 +                        for i in 0..self.shared.limits.max_color_attachments {
 +                            let target = glow::COLOR_ATTACHMENT0 + i;
 +                            unsafe {
-+                                gl.framebuffer_texture_2d(
++                                profile_gl!(gl.framebuffer_texture_2d(
 +                                    glow::DRAW_FRAMEBUFFER,
 +                                    target,
 +                                    glow::TEXTURE_2D,
 +                                    None,
 +                                    0,
-+                                )
++                                ))
 +                            };
 +                        }
                      }
                  }
-                 unsafe { gl.color_mask(true, true, true, true) };
-@@ -1133,23 +1474,18 @@
+-                unsafe { gl.color_mask(true, true, true, true) };
+-                unsafe { gl.depth_mask(true) };
+-                unsafe { gl.stencil_mask(!0) };
+-                unsafe { gl.disable(glow::DEPTH_TEST) };
+-                unsafe { gl.disable(glow::STENCIL_TEST) };
+-                unsafe { gl.disable(glow::SCISSOR_TEST) };
++                unsafe { profile_gl!(gl.color_mask(true, true, true, true)) };
++                unsafe { profile_gl!(gl.depth_mask(true)) };
++                unsafe { profile_gl!(gl.stencil_mask(!0)) };
++                unsafe { profile_gl!(gl.disable(glow::DEPTH_TEST)) };
++                unsafe { profile_gl!(gl.disable(glow::STENCIL_TEST)) };
++                unsafe { profile_gl!(gl.disable(glow::SCISSOR_TEST)) };
+             }
+             C::BindAttachment {
+                 attachment,
+@@ -1133,25 +1474,20 @@
                  depth_slice,
                  sample_count,
              } => {
@@ -1111,22 +2200,474 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
                  ref size,
              } => {
 -                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.draw_fbo)) };
-+                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(draw_fbo)) };
-                 unsafe { gl.read_buffer(attachment) };
-                 unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo)) };
+-                unsafe { gl.read_buffer(attachment) };
+-                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo)) };
++                unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(draw_fbo))) };
++                unsafe { profile_gl!(gl.read_buffer(attachment)) };
++                unsafe { profile_gl!(gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.copy_fbo))) };
                  unsafe {
-@@ -1177,7 +1513,7 @@
+                     self.set_attachment(
+                         gl,
+@@ -1163,7 +1499,7 @@
                      )
                  };
-                 unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+                 unsafe {
+-                    gl.blit_framebuffer(
++                    profile_gl!(gl.blit_framebuffer(
+                         0,
+                         0,
+                         size.width as i32,
+@@ -1174,10 +1510,10 @@
+                         size.height as i32,
+                         glow::COLOR_BUFFER_BIT,
+                         glow::NEAREST,
+-                    )
++                    ))
+                 };
+-                unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 -                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
-+                unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw_fbo)) };
++                unsafe { profile_gl!(gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None)) };
++                unsafe { profile_gl!(gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw_fbo))) };
              }
              C::InvalidateAttachments(ref list) => {
                  if self
-@@ -1569,34 +1905,37 @@
-                 unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
-                 unsafe { gl.bind_texture(target, Some(texture)) };
+@@ -1185,7 +1521,7 @@
+                     .private_caps
+                     .contains(PrivateCapabilities::INVALIDATE_FRAMEBUFFER)
+                 {
+-                    unsafe { gl.invalidate_framebuffer(glow::DRAW_FRAMEBUFFER, list) };
++                    unsafe { profile_gl!(gl.invalidate_framebuffer(glow::DRAW_FRAMEBUFFER, list)) };
+                 }
+             }
+             C::SetDrawColorBuffers(count) => {
+@@ -1193,7 +1529,7 @@
+                 let indices = (0..count as u32)
+                     .map(|i| glow::COLOR_ATTACHMENT0 + i)
+                     .collect::<ArrayVec<_, { crate::MAX_COLOR_ATTACHMENTS }>>();
+-                unsafe { gl.draw_buffers(&indices) };
++                unsafe { profile_gl!(gl.draw_buffers(&indices)) };
+             }
+             C::ClearColorF {
+                 draw_buffer,
+@@ -1208,65 +1544,65 @@
+                 {
+                     unsafe { self.perform_shader_clear(gl, draw_buffer, *color) };
+                 } else {
+-                    unsafe { gl.clear_buffer_f32_slice(glow::COLOR, draw_buffer, color) };
++                    unsafe { profile_gl!(gl.clear_buffer_f32_slice(glow::COLOR, draw_buffer, color)) };
+                 }
+             }
+             C::ClearColorU(draw_buffer, ref color) => {
+-                unsafe { gl.clear_buffer_u32_slice(glow::COLOR, draw_buffer, color) };
++                unsafe { profile_gl!(gl.clear_buffer_u32_slice(glow::COLOR, draw_buffer, color)) };
+             }
+             C::ClearColorI(draw_buffer, ref color) => {
+-                unsafe { gl.clear_buffer_i32_slice(glow::COLOR, draw_buffer, color) };
++                unsafe { profile_gl!(gl.clear_buffer_i32_slice(glow::COLOR, draw_buffer, color)) };
+             }
+             C::ClearDepth(depth) => {
+                 // Prefer `clear` as `clear_buffer` functions have issues on Sandy Bridge
+                 // on Windows.
+                 unsafe {
+-                    gl.clear_depth_f32(depth);
+-                    gl.clear(glow::DEPTH_BUFFER_BIT);
++                    profile_gl!(gl.clear_depth_f32(depth));
++                    profile_gl!(gl.clear(glow::DEPTH_BUFFER_BIT));
+                 }
+             }
+             C::ClearStencil(value) => {
+                 // Prefer `clear` as `clear_buffer` functions have issues on Sandy Bridge
+                 // on Windows.
+                 unsafe {
+-                    gl.clear_stencil(value as i32);
+-                    gl.clear(glow::STENCIL_BUFFER_BIT);
++                    profile_gl!(gl.clear_stencil(value as i32));
++                    profile_gl!(gl.clear(glow::STENCIL_BUFFER_BIT));
+                 }
+             }
+             C::ClearDepthAndStencil(depth, stencil_value) => {
+                 // Prefer `clear` as `clear_buffer` functions have issues on Sandy Bridge
+                 // on Windows.
+                 unsafe {
+-                    gl.clear_depth_f32(depth);
+-                    gl.clear_stencil(stencil_value as i32);
+-                    gl.clear(glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
++                    profile_gl!(gl.clear_depth_f32(depth));
++                    profile_gl!(gl.clear_stencil(stencil_value as i32));
++                    profile_gl!(gl.clear(glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT));
+                 }
+             }
+             C::BufferBarrier(raw, usage) => {
+                 let mut flags = 0;
+                 if usage.contains(wgt::BufferUses::VERTEX) {
+                     flags |= glow::VERTEX_ATTRIB_ARRAY_BARRIER_BIT;
+-                    unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, Some(raw)) };
+-                    unsafe { gl.vertex_attrib_pointer_f32(0, 1, glow::BYTE, true, 0, 0) };
++                    unsafe { profile_gl!(gl.bind_buffer(glow::ARRAY_BUFFER, Some(raw))) };
++                    unsafe { profile_gl!(gl.vertex_attrib_pointer_f32(0, 1, glow::BYTE, true, 0, 0)) };
+                 }
+                 if usage.contains(wgt::BufferUses::INDEX) {
+                     flags |= glow::ELEMENT_ARRAY_BARRIER_BIT;
+-                    unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(raw)) };
++                    unsafe { profile_gl!(gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(raw))) };
+                 }
+                 if usage.contains(wgt::BufferUses::UNIFORM) {
+                     flags |= glow::UNIFORM_BARRIER_BIT;
+                 }
+                 if usage.contains(wgt::BufferUses::INDIRECT) {
+                     flags |= glow::COMMAND_BARRIER_BIT;
+-                    unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(raw)) };
++                    unsafe { profile_gl!(gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(raw))) };
+                 }
+                 if usage.contains(wgt::BufferUses::COPY_SRC) {
+                     flags |= glow::PIXEL_BUFFER_BARRIER_BIT;
+-                    unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(raw)) };
++                    unsafe { profile_gl!(gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(raw))) };
+                 }
+                 if usage.contains(wgt::BufferUses::COPY_DST) {
+                     flags |= glow::PIXEL_BUFFER_BARRIER_BIT;
+-                    unsafe { gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(raw)) };
++                    unsafe { profile_gl!(gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(raw))) };
+                 }
+                 if usage.intersects(wgt::BufferUses::MAP_READ | wgt::BufferUses::MAP_WRITE) {
+                     flags |= glow::BUFFER_UPDATE_BARRIER_BIT;
+@@ -1276,7 +1612,7 @@
+                 ) {
+                     flags |= glow::SHADER_STORAGE_BARRIER_BIT;
+                 }
+-                unsafe { gl.memory_barrier(flags) };
++                unsafe { profile_gl!(gl.memory_barrier(flags)) };
+             }
+             // because `STORAGE_WRITE_ONLY` and `STORAGE_READ_WRITE` are only states
+             // we can transit from due OpenGL memory barriers are used to make _subsequent_
+@@ -1307,18 +1643,18 @@
+                 ) {
+                     flags |= glow::FRAMEBUFFER_BARRIER_BIT;
+                 }
+-                unsafe { gl.memory_barrier(flags) };
++                unsafe { profile_gl!(gl.memory_barrier(flags)) };
+             }
+             C::SetViewport {
+                 ref rect,
+                 ref depth,
+             } => {
+-                unsafe { gl.viewport(rect.x, rect.y, rect.w, rect.h) };
+-                unsafe { gl.depth_range_f32(depth.start, depth.end) };
++                unsafe { profile_gl!(gl.viewport(rect.x, rect.y, rect.w, rect.h)) };
++                unsafe { profile_gl!(gl.depth_range_f32(depth.start, depth.end)) };
+             }
+             C::SetScissor(ref rect) => {
+-                unsafe { gl.scissor(rect.x, rect.y, rect.w, rect.h) };
+-                unsafe { gl.enable(glow::SCISSOR_TEST) };
++                unsafe { profile_gl!(gl.scissor(rect.x, rect.y, rect.w, rect.h)) };
++                unsafe { profile_gl!(gl.enable(glow::SCISSOR_TEST)) };
+             }
+             C::SetStencilFunc {
+                 face,
+@@ -1326,148 +1662,148 @@
+                 reference,
+                 read_mask,
+             } => {
+-                unsafe { gl.stencil_func_separate(face, function, reference as i32, read_mask) };
++                unsafe { profile_gl!(gl.stencil_func_separate(face, function, reference as i32, read_mask)) };
+             }
+             C::SetStencilOps {
+                 face,
+                 write_mask,
+                 ref ops,
+             } => {
+-                unsafe { gl.stencil_mask_separate(face, write_mask) };
+-                unsafe { gl.stencil_op_separate(face, ops.fail, ops.depth_fail, ops.pass) };
++                unsafe { profile_gl!(gl.stencil_mask_separate(face, write_mask)) };
++                unsafe { profile_gl!(gl.stencil_op_separate(face, ops.fail, ops.depth_fail, ops.pass)) };
+             }
+             C::SetVertexAttribute {
+                 buffer,
+                 ref buffer_desc,
+                 attribute_desc: ref vat,
+             } => {
+-                unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, buffer) };
+-                unsafe { gl.enable_vertex_attrib_array(vat.location) };
++                unsafe { profile_gl!(gl.bind_buffer(glow::ARRAY_BUFFER, buffer)) };
++                unsafe { profile_gl!(gl.enable_vertex_attrib_array(vat.location)) };
+
+                 if buffer.is_none() {
+                     match vat.format_desc.attrib_kind {
+                         super::VertexAttribKind::Float => unsafe {
+-                            gl.vertex_attrib_format_f32(
++                            profile_gl!(gl.vertex_attrib_format_f32(
+                                 vat.location,
+                                 vat.format_desc.element_count,
+                                 vat.format_desc.element_format,
+                                 true, // always normalized
+                                 vat.offset,
+-                            )
++                            ))
+                         },
+                         super::VertexAttribKind::Integer => unsafe {
+-                            gl.vertex_attrib_format_i32(
++                            profile_gl!(gl.vertex_attrib_format_i32(
+                                 vat.location,
+                                 vat.format_desc.element_count,
+                                 vat.format_desc.element_format,
+                                 vat.offset,
+-                            )
++                            ))
+                         },
+                     }
+
+                     //Note: there is apparently a bug on AMD 3500U:
+                     // this call is ignored if the current array is disabled.
+-                    unsafe { gl.vertex_attrib_binding(vat.location, vat.buffer_index) };
++                    unsafe { profile_gl!(gl.vertex_attrib_binding(vat.location, vat.buffer_index)) };
+                 } else {
+                     match vat.format_desc.attrib_kind {
+                         super::VertexAttribKind::Float => unsafe {
+-                            gl.vertex_attrib_pointer_f32(
++                            profile_gl!(gl.vertex_attrib_pointer_f32(
+                                 vat.location,
+                                 vat.format_desc.element_count,
+                                 vat.format_desc.element_format,
+                                 true, // always normalized
+                                 buffer_desc.stride as i32,
+                                 vat.offset as i32,
+-                            )
++                            ))
+                         },
+                         super::VertexAttribKind::Integer => unsafe {
+-                            gl.vertex_attrib_pointer_i32(
++                            profile_gl!(gl.vertex_attrib_pointer_i32(
+                                 vat.location,
+                                 vat.format_desc.element_count,
+                                 vat.format_desc.element_format,
+                                 buffer_desc.stride as i32,
+                                 vat.offset as i32,
+-                            )
++                            ))
+                         },
+                     }
+-                    unsafe { gl.vertex_attrib_divisor(vat.location, buffer_desc.step as u32) };
++                    unsafe { profile_gl!(gl.vertex_attrib_divisor(vat.location, buffer_desc.step as u32)) };
+                 }
+             }
+             C::UnsetVertexAttribute(location) => {
+-                unsafe { gl.disable_vertex_attrib_array(location) };
++                unsafe { profile_gl!(gl.disable_vertex_attrib_array(location)) };
+             }
+             C::SetVertexBuffer {
+                 index,
+                 ref buffer,
+                 ref buffer_desc,
+             } => {
+-                unsafe { gl.vertex_binding_divisor(index, buffer_desc.step as u32) };
++                unsafe { profile_gl!(gl.vertex_binding_divisor(index, buffer_desc.step as u32)) };
+                 unsafe {
+-                    gl.bind_vertex_buffer(
++                    profile_gl!(gl.bind_vertex_buffer(
+                         index,
+                         Some(buffer.raw),
+                         buffer.offset as i32,
+                         buffer_desc.stride as i32,
+-                    )
++                    ))
+                 };
+             }
+             C::SetDepth(ref depth) => {
+-                unsafe { gl.depth_func(depth.function) };
+-                unsafe { gl.depth_mask(depth.mask) };
++                unsafe { profile_gl!(gl.depth_func(depth.function)) };
++                unsafe { profile_gl!(gl.depth_mask(depth.mask)) };
+             }
+             C::SetDepthBias(bias) => {
+                 if bias.is_enabled() {
+-                    unsafe { gl.enable(glow::POLYGON_OFFSET_FILL) };
+-                    unsafe { gl.polygon_offset(bias.slope_scale, bias.constant as f32) };
++                    unsafe { profile_gl!(gl.enable(glow::POLYGON_OFFSET_FILL)) };
++                    unsafe { profile_gl!(gl.polygon_offset(bias.slope_scale, bias.constant as f32)) };
+                 } else {
+-                    unsafe { gl.disable(glow::POLYGON_OFFSET_FILL) };
++                    unsafe { profile_gl!(gl.disable(glow::POLYGON_OFFSET_FILL)) };
+                 }
+             }
+             C::ConfigureDepthStencil(aspects) => {
+                 if aspects.contains(crate::FormatAspects::DEPTH) {
+-                    unsafe { gl.enable(glow::DEPTH_TEST) };
++                    unsafe { profile_gl!(gl.enable(glow::DEPTH_TEST)) };
+                 } else {
+-                    unsafe { gl.disable(glow::DEPTH_TEST) };
++                    unsafe { profile_gl!(gl.disable(glow::DEPTH_TEST)) };
+                 }
+                 if aspects.contains(crate::FormatAspects::STENCIL) {
+-                    unsafe { gl.enable(glow::STENCIL_TEST) };
++                    unsafe { profile_gl!(gl.enable(glow::STENCIL_TEST)) };
+                 } else {
+-                    unsafe { gl.disable(glow::STENCIL_TEST) };
++                    unsafe { profile_gl!(gl.disable(glow::STENCIL_TEST)) };
+                 }
+             }
+             C::SetAlphaToCoverage(enabled) => {
+                 if enabled {
+-                    unsafe { gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
++                    unsafe { profile_gl!(gl.enable(glow::SAMPLE_ALPHA_TO_COVERAGE)) };
+                 } else {
+-                    unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
++                    unsafe { profile_gl!(gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE)) };
+                 }
+             }
+             C::SetProgram(program) => {
+-                unsafe { gl.use_program(Some(program)) };
++                unsafe { profile_gl!(gl.use_program(Some(program))) };
+             }
+             C::SetPrimitive(ref state) => {
+-                unsafe { gl.front_face(state.front_face) };
++                unsafe { profile_gl!(gl.front_face(state.front_face)) };
+                 if state.cull_face != 0 {
+-                    unsafe { gl.enable(glow::CULL_FACE) };
+-                    unsafe { gl.cull_face(state.cull_face) };
++                    unsafe { profile_gl!(gl.enable(glow::CULL_FACE)) };
++                    unsafe { profile_gl!(gl.cull_face(state.cull_face)) };
+                 } else {
+-                    unsafe { gl.disable(glow::CULL_FACE) };
++                    unsafe { profile_gl!(gl.disable(glow::CULL_FACE)) };
+                 }
+                 if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
+                     //Note: this is a bit tricky, since we are controlling the clip, not the clamp.
+                     if state.unclipped_depth {
+-                        unsafe { gl.enable(glow::DEPTH_CLAMP) };
++                        unsafe { profile_gl!(gl.enable(glow::DEPTH_CLAMP)) };
+                     } else {
+-                        unsafe { gl.disable(glow::DEPTH_CLAMP) };
++                        unsafe { profile_gl!(gl.disable(glow::DEPTH_CLAMP)) };
+                     }
+                 }
+                 // POLYGON_MODE_LINE also implies POLYGON_MODE_POINT
+                 if self.features.contains(wgt::Features::POLYGON_MODE_LINE) {
+-                    unsafe { gl.polygon_mode(glow::FRONT_AND_BACK, state.polygon_mode) };
++                    unsafe { profile_gl!(gl.polygon_mode(glow::FRONT_AND_BACK, state.polygon_mode)) };
+                 }
+             }
+             C::SetBlendConstant(c) => {
+-                unsafe { gl.blend_color(c[0], c[1], c[2], c[3]) };
++                unsafe { profile_gl!(gl.blend_color(c[0], c[1], c[2], c[3])) };
+             }
+             C::SetColorTarget {
+                 draw_buffer_index,
+@@ -1476,74 +1812,74 @@
+                 use wgt::ColorWrites as Cw;
+                 if let Some(index) = draw_buffer_index {
+                     unsafe {
+-                        gl.color_mask_draw_buffer(
++                        profile_gl!(gl.color_mask_draw_buffer(
+                             index,
+                             mask.contains(Cw::RED),
+                             mask.contains(Cw::GREEN),
+                             mask.contains(Cw::BLUE),
+                             mask.contains(Cw::ALPHA),
+-                        )
++                        ))
+                     };
+                     if let Some(ref blend) = *blend {
+-                        unsafe { gl.enable_draw_buffer(glow::BLEND, index) };
++                        unsafe { profile_gl!(gl.enable_draw_buffer(glow::BLEND, index)) };
+                         if blend.color != blend.alpha {
+                             unsafe {
+-                                gl.blend_equation_separate_draw_buffer(
++                                profile_gl!(gl.blend_equation_separate_draw_buffer(
+                                     index,
+                                     blend.color.equation,
+                                     blend.alpha.equation,
+-                                )
++                                ))
+                             };
+                             unsafe {
+-                                gl.blend_func_separate_draw_buffer(
++                                profile_gl!(gl.blend_func_separate_draw_buffer(
+                                     index,
+                                     blend.color.src,
+                                     blend.color.dst,
+                                     blend.alpha.src,
+                                     blend.alpha.dst,
+-                                )
++                                ))
+                             };
+                         } else {
+-                            unsafe { gl.blend_equation_draw_buffer(index, blend.color.equation) };
++                            unsafe { profile_gl!(gl.blend_equation_draw_buffer(index, blend.color.equation)) };
+                             unsafe {
+-                                gl.blend_func_draw_buffer(index, blend.color.src, blend.color.dst)
++                                profile_gl!(gl.blend_func_draw_buffer(index, blend.color.src, blend.color.dst))
+                             };
+                         }
+                     } else {
+-                        unsafe { gl.disable_draw_buffer(glow::BLEND, index) };
++                        unsafe { profile_gl!(gl.disable_draw_buffer(glow::BLEND, index)) };
+                     }
+                 } else {
+                     unsafe {
+-                        gl.color_mask(
++                        profile_gl!(gl.color_mask(
+                             mask.contains(Cw::RED),
+                             mask.contains(Cw::GREEN),
+                             mask.contains(Cw::BLUE),
+                             mask.contains(Cw::ALPHA),
+-                        )
++                        ))
+                     };
+                     if let Some(ref blend) = *blend {
+-                        unsafe { gl.enable(glow::BLEND) };
++                        unsafe { profile_gl!(gl.enable(glow::BLEND)) };
+                         if blend.color != blend.alpha {
+                             unsafe {
+-                                gl.blend_equation_separate(
++                                profile_gl!(gl.blend_equation_separate(
+                                     blend.color.equation,
+                                     blend.alpha.equation,
+-                                )
++                                ))
+                             };
+                             unsafe {
+-                                gl.blend_func_separate(
++                                profile_gl!(gl.blend_func_separate(
+                                     blend.color.src,
+                                     blend.color.dst,
+                                     blend.alpha.src,
+                                     blend.alpha.dst,
+-                                )
++                                ))
+                             };
+                         } else {
+-                            unsafe { gl.blend_equation(blend.color.equation) };
+-                            unsafe { gl.blend_func(blend.color.src, blend.color.dst) };
++                            unsafe { profile_gl!(gl.blend_equation(blend.color.equation)) };
++                            unsafe { profile_gl!(gl.blend_func(blend.color.src, blend.color.dst)) };
+                         }
+                     } else {
+-                        unsafe { gl.disable(glow::BLEND) };
++                        unsafe { profile_gl!(gl.disable(glow::BLEND)) };
+                     }
+                 }
+             }
+@@ -1554,10 +1890,10 @@
+                 offset,
+                 size,
+             } => {
+-                unsafe { gl.bind_buffer_range(target, slot, Some(buffer), offset, size) };
++                unsafe { profile_gl!(gl.bind_buffer_range(target, slot, Some(buffer), offset, size)) };
+             }
+             C::BindSampler(texture_index, sampler) => {
+-                unsafe { gl.bind_sampler(texture_index, sampler) };
++                unsafe { profile_gl!(gl.bind_sampler(texture_index, sampler)) };
+             }
+             C::BindTexture {
+                 slot,
+@@ -1566,43 +1902,46 @@
+                 aspects,
+                 ref mip_levels,
+             } => {
+-                unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
+-                unsafe { gl.bind_texture(target, Some(texture)) };
++                unsafe { profile_gl!(gl.active_texture(glow::TEXTURE0 + slot)) };
++                unsafe { profile_gl!(gl.bind_texture(target, Some(texture))) };
 
 -                unsafe {
 -                    gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32)
@@ -1150,7 +2691,7 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 +                // Multisample textures have no mip/filter parameters.
 +                if target != glow::TEXTURE_2D_MULTISAMPLE {
 +                    unsafe {
-+                        gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32)
++                        profile_gl!(gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32))
                      };
 -                    if let Some(mode) = mode {
 -                        unsafe {
@@ -1160,11 +2701,11 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 -                                mode as _,
 -                            )
 +                    unsafe {
-+                        gl.tex_parameter_i32(
++                        profile_gl!(gl.tex_parameter_i32(
 +                            target,
 +                            glow::TEXTURE_MAX_LEVEL,
 +                            (mip_levels.end - 1) as i32,
-+                        )
++                        ))
 +                    };
 +
 +                    let version = gl.version();
@@ -1178,16 +2719,266 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
                          };
 +                        if let Some(mode) = mode {
 +                            unsafe {
-+                                gl.tex_parameter_i32(
++                                profile_gl!(gl.tex_parameter_i32(
 +                                    target,
 +                                    glow::DEPTH_STENCIL_TEXTURE_MODE,
 +                                    mode as _,
-+                                )
++                                ))
 +                            };
 +                        }
                      }
                  }
              }
+             C::BindImage { slot, ref binding } => {
+                 unsafe {
+-                    gl.bind_image_texture(
++                    profile_gl!(gl.bind_image_texture(
+                         slot,
+                         Some(binding.raw),
+                         binding.mip_level as i32,
+@@ -1610,7 +1949,7 @@
+                         binding.array_layer.unwrap_or_default() as i32,
+                         binding.access,
+                         binding.format,
+-                    )
++                    ))
+                 };
+             }
+             C::InsertDebugMarker(ref range) => {
+@@ -1621,13 +1960,13 @@
+                         .private_caps
+                         .contains(PrivateCapabilities::DEBUG_FNS)
+                     {
+-                        gl.debug_message_insert(
++                        profile_gl!(gl.debug_message_insert(
+                             glow::DEBUG_SOURCE_APPLICATION,
+                             glow::DEBUG_TYPE_MARKER,
+                             DEBUG_ID,
+                             glow::DEBUG_SEVERITY_NOTIFICATION,
+                             to_debug_str(marker),
+-                        )
++                        ))
+                     }
+                 };
+             }
+@@ -1639,11 +1978,11 @@
+                         .private_caps
+                         .contains(PrivateCapabilities::DEBUG_FNS)
+                     {
+-                        gl.push_debug_group(
++                        profile_gl!(gl.push_debug_group(
+                             glow::DEBUG_SOURCE_APPLICATION,
+                             DEBUG_ID,
+                             to_debug_str(marker),
+-                        )
++                        ))
+                     }
+                 };
+             }
+@@ -1654,7 +1993,7 @@
+                         .private_caps
+                         .contains(PrivateCapabilities::DEBUG_FNS)
+                     {
+-                        gl.pop_debug_group()
++                        profile_gl!(gl.pop_debug_group())
+                     }
+                 };
+             }
+@@ -1679,28 +2018,28 @@
+                     //
+                     naga::TypeInner::Scalar(naga::Scalar::F32) => {
+                         let data = get_data::<f32, 1>(data_bytes, offset)[0];
+-                        unsafe { gl.uniform_1_f32(location, data) };
++                        unsafe { profile_gl!(gl.uniform_1_f32(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Bi,
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 2>(data_bytes, offset);
+-                        unsafe { gl.uniform_2_f32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_2_f32_slice(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Tri,
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 3>(data_bytes, offset);
+-                        unsafe { gl.uniform_3_f32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_3_f32_slice(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Quad,
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 4>(data_bytes, offset);
+-                        unsafe { gl.uniform_4_f32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_4_f32_slice(location, data)) };
+                     }
+
+                     //
+@@ -1708,28 +2047,28 @@
+                     //
+                     naga::TypeInner::Scalar(naga::Scalar::I32) => {
+                         let data = get_data::<i32, 1>(data_bytes, offset)[0];
+-                        unsafe { gl.uniform_1_i32(location, data) };
++                        unsafe { profile_gl!(gl.uniform_1_i32(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Bi,
+                         scalar: naga::Scalar::I32,
+                     } => {
+                         let data = &get_data::<i32, 2>(data_bytes, offset);
+-                        unsafe { gl.uniform_2_i32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_2_i32_slice(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Tri,
+                         scalar: naga::Scalar::I32,
+                     } => {
+                         let data = &get_data::<i32, 3>(data_bytes, offset);
+-                        unsafe { gl.uniform_3_i32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_3_i32_slice(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Quad,
+                         scalar: naga::Scalar::I32,
+                     } => {
+                         let data = &get_data::<i32, 4>(data_bytes, offset);
+-                        unsafe { gl.uniform_4_i32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_4_i32_slice(location, data)) };
+                     }
+
+                     //
+@@ -1737,28 +2076,28 @@
+                     //
+                     naga::TypeInner::Scalar(naga::Scalar::U32) => {
+                         let data = get_data::<u32, 1>(data_bytes, offset)[0];
+-                        unsafe { gl.uniform_1_u32(location, data) };
++                        unsafe { profile_gl!(gl.uniform_1_u32(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Bi,
+                         scalar: naga::Scalar::U32,
+                     } => {
+                         let data = &get_data::<u32, 2>(data_bytes, offset);
+-                        unsafe { gl.uniform_2_u32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_2_u32_slice(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Tri,
+                         scalar: naga::Scalar::U32,
+                     } => {
+                         let data = &get_data::<u32, 3>(data_bytes, offset);
+-                        unsafe { gl.uniform_3_u32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_3_u32_slice(location, data)) };
+                     }
+                     naga::TypeInner::Vector {
+                         size: naga::VectorSize::Quad,
+                         scalar: naga::Scalar::U32,
+                     } => {
+                         let data = &get_data::<u32, 4>(data_bytes, offset);
+-                        unsafe { gl.uniform_4_u32_slice(location, data) };
++                        unsafe { profile_gl!(gl.uniform_4_u32_slice(location, data)) };
+                     }
+
+                     //
+@@ -1770,7 +2109,7 @@
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 4>(data_bytes, offset);
+-                        unsafe { gl.uniform_matrix_2_f32_slice(location, false, data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_2_f32_slice(location, false, data)) };
+                     }
+                     naga::TypeInner::Matrix {
+                         columns: naga::VectorSize::Bi,
+@@ -1784,7 +2123,7 @@
+                             unpacked_data[0], unpacked_data[1], unpacked_data[2],
+                             unpacked_data[4], unpacked_data[5], unpacked_data[6],
+                         ];
+-                        unsafe { gl.uniform_matrix_2x3_f32_slice(location, false, &packed_data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_2x3_f32_slice(location, false, &packed_data)) };
+                     }
+                     naga::TypeInner::Matrix {
+                         columns: naga::VectorSize::Bi,
+@@ -1792,7 +2131,7 @@
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 8>(data_bytes, offset);
+-                        unsafe { gl.uniform_matrix_2x4_f32_slice(location, false, data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_2x4_f32_slice(location, false, data)) };
+                     }
+
+                     //
+@@ -1804,7 +2143,7 @@
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 6>(data_bytes, offset);
+-                        unsafe { gl.uniform_matrix_3x2_f32_slice(location, false, data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_3x2_f32_slice(location, false, data)) };
+                     }
+                     naga::TypeInner::Matrix {
+                         columns: naga::VectorSize::Tri,
+@@ -1819,7 +2158,7 @@
+                             unpacked_data[4], unpacked_data[5], unpacked_data[6],
+                             unpacked_data[8], unpacked_data[9], unpacked_data[10],
+                         ];
+-                        unsafe { gl.uniform_matrix_3_f32_slice(location, false, &packed_data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_3_f32_slice(location, false, &packed_data)) };
+                     }
+                     naga::TypeInner::Matrix {
+                         columns: naga::VectorSize::Tri,
+@@ -1827,7 +2166,7 @@
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 12>(data_bytes, offset);
+-                        unsafe { gl.uniform_matrix_3x4_f32_slice(location, false, data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_3x4_f32_slice(location, false, data)) };
+                     }
+
+                     //
+@@ -1839,7 +2178,7 @@
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 8>(data_bytes, offset);
+-                        unsafe { gl.uniform_matrix_4x2_f32_slice(location, false, data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_4x2_f32_slice(location, false, data)) };
+                     }
+                     naga::TypeInner::Matrix {
+                         columns: naga::VectorSize::Quad,
+@@ -1855,7 +2194,7 @@
+                             unpacked_data[8], unpacked_data[9], unpacked_data[10],
+                             unpacked_data[12], unpacked_data[13], unpacked_data[14],
+                         ];
+-                        unsafe { gl.uniform_matrix_4x3_f32_slice(location, false, &packed_data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_4x3_f32_slice(location, false, &packed_data)) };
+                     }
+                     naga::TypeInner::Matrix {
+                         columns: naga::VectorSize::Quad,
+@@ -1863,7 +2202,7 @@
+                         scalar: naga::Scalar::F32,
+                     } => {
+                         let data = &get_data::<f32, 16>(data_bytes, offset);
+-                        unsafe { gl.uniform_matrix_4_f32_slice(location, false, data) };
++                        unsafe { profile_gl!(gl.uniform_matrix_4_f32_slice(location, false, data)) };
+                     }
+                     _ => panic!("Unsupported uniform datatype: {:?}!", uniform.ty),
+                 }
+@@ -1874,12 +2213,12 @@
+             } => {
+                 // Disable clip planes that are no longer active
+                 for i in new_count..old_count {
+-                    unsafe { gl.disable(glow::CLIP_DISTANCE0 + i) };
++                    unsafe { profile_gl!(gl.disable(glow::CLIP_DISTANCE0 + i)) };
+                 }
+
+                 // Enable clip planes that are now active
+                 for i in old_count..new_count {
+-                    unsafe { gl.enable(glow::CLIP_DISTANCE0 + i) };
++                    unsafe { profile_gl!(gl.enable(glow::CLIP_DISTANCE0 + i)) };
+                 }
+             }
+         }
 @@ -1895,14 +2234,53 @@
          _surface_textures: &[&super::Texture],
          (signal_fence, signal_value): (&mut super::Fence, crate::FenceValue),
@@ -1247,7 +3038,18 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
              if let Some(ref label) = cmd_buf.label {
                  if self
                      .shared
-@@ -1919,8 +2297,27 @@
+@@ -1910,17 +2288,36 @@
+                     .contains(PrivateCapabilities::DEBUG_FNS)
+                 {
+                     unsafe {
+-                        gl.push_debug_group(
++                        profile_gl!(gl.push_debug_group(
+                             glow::DEBUG_SOURCE_APPLICATION,
+                             DEBUG_ID,
+                             to_debug_str(label),
+-                        )
++                        ))
+                     };
                  }
              }
 
@@ -1277,7 +3079,12 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
              }
 
              if cmd_buf.label.is_some()
-@@ -1933,6 +2330,21 @@
+@@ -1929,17 +2326,42 @@
+                     .private_caps
+                     .contains(PrivateCapabilities::DEBUG_FNS)
+             {
+-                unsafe { gl.pop_debug_group() };
++                unsafe { profile_gl!(gl.pop_debug_group()) };
              }
          }
 
@@ -1299,10 +3106,11 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
          signal_fence.maintain(gl);
          signal_fence.signal(gl, signal_value)?;
 
-@@ -1940,6 +2352,16 @@
+         // This is extremely important. If we don't flush, the above fences may never
          // be signaled, particularly in headless contexts. Headed contexts will
          // often flush every so often, but headless contexts may not.
-         unsafe { gl.flush() };
+-        unsafe { gl.flush() };
++        unsafe { profile_gl!(gl.flush()) };
 +        #[cfg(gles_with_std)]
 +        if let (Some(sample), Some(start)) = (&mut cpu_sample, fence_start) { sample.record(11, start.elapsed()); }
 +        #[cfg(gles_with_std)]
@@ -1316,3 +3124,119 @@ diff --git a/vendor/wgpu-hal/src/gles/queue.rs b/vendor/wgpu-hal/src/gles/queue.
 
          Ok(())
      }
+diff --git a/vendor/wgpu-hal/src/gles/call_profile.rs b/vendor/wgpu-hal/src/gles/call_profile.rs
+new file mode 100644
+--- /dev/null
++++ b/vendor/wgpu-hal/src/gles/call_profile.rs
+@@ -0,0 +1,111 @@
++// Record GL call wall time on the presenting thread, with one row per frame.
++// The build switch lets the optimizer remove every probe from ordinary builds.
++macro_rules! profile_gl_call {
++    ($name:expr, $call:expr) => {{
++        #[cfg(all(gles_with_std, not(any(windows, webgl))))]
++        let start = $crate::gles::call_profile::start();
++        let result = $call;
++        #[cfg(all(gles_with_std, not(any(windows, webgl))))]
++        if let Some(start) = start {
++            $crate::gles::call_profile::record($name, file!(), line!(), start.elapsed());
++        }
++        result
++    }};
++}
++
++macro_rules! profile_gl {
++    ($gl:ident.$method:ident($($args:tt)*)) => {
++        profile_gl_call!(stringify!($method), $gl.$method($($args)*))
++    };
++    ($owner:ident.$gl:ident.$method:ident($($args:tt)*)) => {
++        profile_gl_call!(stringify!($method), $owner.$gl.$method($($args)*))
++    };
++}
++
++#[cfg(all(gles_with_std, not(any(windows, webgl))))]
++mod native {
++    use std::{
++        cell::RefCell,
++        collections::BTreeMap,
++        fmt::Write,
++        sync::LazyLock,
++        time::{Duration, Instant},
++    };
++
++    const BUILT: bool = option_env!("RERAC_BUILD_GLES_CALL_PROFILE").is_some();
++    static ENABLED: LazyLock<bool> =
++        LazyLock::new(|| std::env::var("WGPU_GLES_CALL_PROFILE").as_deref() == Ok("1"));
++
++    #[derive(Default)]
++    struct CallStats {
++        count: u32,
++        total: Duration,
++        max: Duration,
++    }
++
++    #[derive(Default)]
++    struct Frame {
++        previous_present: Option<Instant>,
++        number: u64,
++        calls: BTreeMap<(&'static str, &'static str, u32), CallStats>,
++    }
++
++    std::thread_local! {
++        static FRAME: RefCell<Frame> = RefCell::new(Frame::default());
++    }
++
++    #[inline]
++    pub(in crate::gles) fn start() -> Option<Instant> {
++        (BUILT && *ENABLED).then(Instant::now)
++    }
++
++    pub(in crate::gles) fn record(
++        name: &'static str,
++        file: &'static str,
++        line: u32,
++        elapsed: Duration,
++    ) {
++        let _ = FRAME.try_with(|frame| {
++            let mut frame = frame.borrow_mut();
++            let stats = frame.calls.entry((name, file, line)).or_default();
++            stats.count += 1;
++            stats.total += elapsed;
++            stats.max = stats.max.max(elapsed);
++        });
++    }
++
++    pub(in crate::gles) fn presented() {
++        let Some(now) = start() else { return };
++        let _ = FRAME.try_with(|frame| {
++            let mut frame = frame.borrow_mut();
++            frame.number += 1;
++            if let Some(previous) = frame.previous_present.replace(now) {
++                let mut row = std::format!(
++                    "GLES call profile v1 frame={} interval_ns={}",
++                    frame.number,
++                    (now - previous).as_nanos(),
++                );
++                for ((name, file, line), stats) in &frame.calls {
++                    if stats.count == 0 {
++                        continue;
++                    }
++                    let file = file.rsplit('/').next().unwrap_or(file);
++                    write!(
++                        row, " {name}@{file}:{line}={},{},{}",
++                        stats.count, stats.total.as_nanos(), stats.max.as_nanos(),
++                    ).expect("format profile row");
++                }
++                std::eprintln!("{row}");
++            }
++            // Keep the keys allocated on this thread for the next frame.
++            frame.calls.retain(|_, stats| {
++                let used = stats.count != 0;
++                *stats = CallStats::default();
++                used
++            });
++        });
++    }
++}
++
++#[cfg(all(gles_with_std, not(any(windows, webgl))))]
++pub(super) use native::{presented, record, start};

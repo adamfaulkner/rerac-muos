@@ -79,6 +79,9 @@ we don't bother with that combination.
 
 */
 
+#[macro_use]
+mod call_profile;
+
 ///cbindgen:ignore
 #[cfg(not(any(windows, webgl)))]
 mod egl;
