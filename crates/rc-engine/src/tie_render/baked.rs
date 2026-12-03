@@ -154,6 +154,41 @@ fn append_batch(a: &mut Batch, b: Batch) {
     }));
 }
 
+fn pair_opaque_cells(
+    batches: &mut BTreeMap<(i32, i32, bool), Batch>,
+    allocation: impl Fn(&Batch) -> (usize, usize, usize),
+    limits: (usize, usize, usize),
+    narrow: bool,
+) -> usize {
+    let opaque: Vec<_> = batches
+        .iter()
+        .filter_map(|(cell, batch)| (cell.2 && !batch.indices.is_empty()).then_some(*cell))
+        .collect();
+    let mut pairs = 0;
+    let mut pending = None;
+    for right in opaque {
+        let Some(left) = pending.replace(right) else { continue };
+        let distance = u64::from(left.0.abs_diff(right.0)) + u64::from(left.1.abs_diff(right.1));
+        let a = &batches[&left];
+        let b = &batches[&right];
+        let aa = allocation(a);
+        let bb = allocation(b);
+        // Keep the existing maximum allocation and do not promote two small
+        // index buffers to U32 just to remove a draw.
+        let preserves_index_width = !narrow || a.positions.len() + b.positions.len() <= 65_536
+            || (a.positions.len() > 65_536 && b.positions.len() > 65_536);
+        if distance == 1 && preserves_index_width
+            && aa.0 + bb.0 <= limits.0 && aa.1 + bb.1 <= limits.1 && aa.2 + bb.2 <= limits.2
+        {
+            let right_batch = batches.remove(&right).expect("eligible opaque prop cell");
+            append_batch(batches.get_mut(&left).expect("eligible opaque prop cell"), right_batch);
+            pending = None;
+            pairs += 1;
+        }
+    }
+    pairs
+}
+
 /// Existing medium/far fallback, optionally preferring the coarsest retail
 /// mesh when it exists and has no more triangles. Gameplay/collision data and
 /// the runtime culling/LOD record remain owned by their existing systems.
@@ -266,9 +301,10 @@ pub(super) fn spawn(
     #[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
     let meshopt_screen = fixed && simplify_policy(level.particles.level,
         std::env::var("RC_EXPERIMENTAL_PROP_SIMPLIFY").ok().as_deref());
+    let planet_performance = std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance");
     let narrow = fixed && narrow_indices_policy(level.particles.level,
         std::env::var("RC_FIXED_PROP_U16_INDICES").ok().as_deref(),
-        std::env::var("RC_TIE_MAX_DISTANCE").as_deref() == Ok("planet-performance"));
+        planet_performance);
     let opaque_split = fixed && opaque_split_policy(std::env::var("RC_TIE_OPAQUE_SPLIT").ok().as_deref());
     let mut opaque_layers = [false; 256];
     for entry in atlas.entries.values() {
@@ -402,6 +438,12 @@ pub(super) fn spawn(
     let pair_edges = if !opaque_split && spatial && crate::level_load::level_index() == 1 {
         KERWAN_PAIR_EDGES.iter().copied().filter(|&edge| eligible.get(edge) == Some(&true)).collect::<Vec<_>>()
     } else { Vec::new() };
+    if opaque_split && spatial && planet_performance {
+        let pairs = pair_opaque_cells(&mut batches, allocation, limits, narrow);
+        if crate::performance::enabled() {
+            println!("baked props: merged {pairs} pairs of neighboring opaque cells");
+        }
+    }
     let mut entries = batches.into_iter().enumerate()
         .filter(|(_, (_, batch))| !batch.indices.is_empty()).peekable();
     let mut pair_count = 0;
@@ -665,6 +707,39 @@ mod tests {
         assert_eq!(a.fixed_colors.len(), 6);
         assert!(matches!(&a.groups[1].selection,
             crate::world_indices::Selection::Tie { instance: 7, lod: 1 }));
+    }
+
+    #[test]
+    fn opaque_cell_pairing_preserves_materials_and_allocation_limits() {
+        let batch = |vertices| Batch {
+            positions: vec![[0.0; 3]; vertices],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        let mut batches = BTreeMap::from([
+            ((0, 0, true), batch(3)),
+            ((0, 1, false), batch(3)),
+            ((0, 1, true), batch(3)),
+            ((0, 2, true), batch(3)),
+            ((0, 3, true), batch(6)),
+            ((2, 3, true), batch(3)),
+        ]);
+        let allocation = |batch: &Batch| {
+            let vertices = batch.positions.len();
+            let indices = batch.indices.len();
+            (vertices, indices, vertices + indices)
+        };
+        assert_eq!(pair_opaque_cells(&mut batches, allocation, (6, 6, 12), true), 1);
+        assert_eq!(batches[&(0, 0, true)].indices, [0, 1, 2, 3, 4, 5]);
+        assert!(!batches.contains_key(&(0, 1, true)));
+        assert_eq!(batches[&(0, 1, false)].indices, [0, 1, 2]);
+        assert_eq!(batches.len(), 5);
+
+        let mut batches = BTreeMap::from([
+            ((0, 0, true), batch(32_768)),
+            ((0, 1, true), batch(32_769)),
+        ]);
+        assert_eq!(pair_opaque_cells(&mut batches, allocation, (70_000, 6, 70_006), true), 0);
     }
 
     #[test]

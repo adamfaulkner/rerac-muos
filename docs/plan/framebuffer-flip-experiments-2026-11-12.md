@@ -282,3 +282,36 @@ The packaged runtime passed the ARM ABI build and the framebuffer restoration
 tests. Its Batalia launch measured 21.51 p5 FPS and 49.30 ms p99 with the
 compiled pacing library. The game and controller exited cleanly and the
 controller recorded restoration of the original framebuffer geometry.
+
+## Opaque prop batching with the paced runtime
+
+The fixed Ports profile merges neighboring batches that share the exact
+opaque material. Each prop keeps its existing visibility and LOD selection.
+The merged meshes fit within the prior allocation maxima and preserve
+16-bit index buffers where both source meshes use them.
+
+Independent batching runs improved p5 in five of six sweep scenes and by
+0.47 FPS in post-opening Batalia. Kerwan improved from 22.77 to 25.76 FPS.
+Kalebo III fell from 22.81 to 21.55 FPS in the standalone batching comparison.
+The reversed-order comparison with the accepted pacing runtime improved p5
+and p99 in all four sampled scenes. Each of those scenes produced a clean
+640×480 capture. The runtime also recorded restoration of the original
+framebuffer geometry after each suite.
+
+| Scene | Pacing p5 FPS | Pacing and batching p5 FPS | Pacing p99 ms | Pacing and batching p99 ms |
+|---|---:|---:|---:|---:|
+| Novalis | 21.85 | 22.69 | 52.49 | 50.96 |
+| Kerwan | 26.44 | 26.59 | 42.84 | 41.97 |
+| Umbris | 33.40 | 34.11 | 32.06 | 31.26 |
+| Kalebo III | 23.10 | 23.82 | 49.41 | 46.34 |
+
+The raw renderer comparisons are in `render-batalia-comparison.json`,
+`render-suite-comparison.json` and `render-paced-comparison.json` under
+`work/handheld/low-fps-20261203/`.
+
+Separate Batalia profiles measured 85.4 to 82.3 draws per frame with prop
+pairing and about 9 KB more index data uploaded per frame. The control
+submitted 945 final blits, and direct window composition submitted zero
+and passed the backbuffer color and orientation check. Its p5 improved in two of six
+sweep scenes and declined in three, with Novalis roughly flat. The port
+keeps the existing presentation copy. See `render-profile-comparison.json`.
