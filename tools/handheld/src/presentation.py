@@ -108,11 +108,12 @@ def validate_planet_policy(policy):
 
 
 BASE_SOURCES = ['namespaces.py', 'weston.py', 'squashfs.py', 'foreground.py', 'client.py', 'launch.py']
-SOURCES = [*BASE_SOURCES, 'memory.py', 'game_image.py']
+SOURCES = [*BASE_SOURCES, 'memory.py', 'game_image.py', 'framebuffer.py']
 X11_CAPABILITY = 'x11-client-environment-v1'
 SURFACE_CAPABILITY = 'managed-surface-v1'
 MOUNT_NET_CAPABILITY = 'mount-net-lifecycle-v1'
 CLEANUP_CAPABILITY = 'crusty-native-cleanup-v1'
+FB_PACING_CAPABILITY = 'native-window-pacing-v1'
 MEMORY_CAPABILITY = 'owned-memory-limit-v1'
 GAME_CAPABILITY = 'readonly-game-capture-v1'
 GAME_STARTUP_CAPABILITY = 'bounded-game-startup-300s-v1'
@@ -134,6 +135,7 @@ PROP_SIMPLIFY_CAPABILITY = 'optional-prop-simplifier-v1'
 PROP_SIMPLIFY_LIBRARY = 'runtime/compat/libmeshopt.so'
 PROP_SIMPLIFY_LICENSE = 'licenses/meshoptimizer-MIT.txt'
 CLEANUP_LIBRARY = 'runtime/compat/libcrusty-cleanup.so'
+FB_PACING_LIBRARY = 'runtime/compat/libfb-pan.so'
 
 # A previously published exploratory runtime accepts this now-removed actor
 # option. It is request-equivalent only when the request does not name it.
@@ -536,6 +538,8 @@ def validate(stage, profile):
         expected.add('runtime/game_image.py')
     if CLEANUP_CAPABILITY in info.get('capabilities', []):
         expected.add(CLEANUP_LIBRARY)
+    if FB_PACING_CAPABILITY in info.get('capabilities', []):
+        expected.update(('runtime/framebuffer.py', FB_PACING_LIBRARY))
     if PROP_SIMPLIFY_CAPABILITY in info.get('capabilities', []):
         expected.update((PROP_SIMPLIFY_LIBRARY, PROP_SIMPLIFY_LICENSE))
     if set(info['files']) != expected or info.get('features') != [] or info.get('seatd_source_commit') != seatd.COMMIT or info.get('seatd_source_archive_sha256') != seatd.SOURCE_SHA256 or info['files']['seatd.aarch64']['sha256'] != info.get('seatd_origin', {}).get('files', {}).get('seatd.aarch64', {}).get('sha256'):
@@ -570,6 +574,15 @@ def build(run, profile, private_seatd):
     write_json(run / 'cleanup-build-command.json', {'argv': argv, 'source_sha256': sha256(cleanup_source), 'scope': 'Native context-binding and cleanup interposer; unresolved private dispatch symbols require the exact pinned Crusty at load time'})
     if run_logged(argv, run / 'cleanup-build.log', timeout=60):
         return ['EGL cleanup adapter cross-build failed']
+    pacing_source = REPO / 'crates/rc-engine/handheld/fb_pan.c'
+    if sha256(pacing_source) != frozen['crates/rc-engine/handheld/fb_pan.c']:
+        raise ValueError('Framebuffer pacing adapter changed after source freeze')
+    pacing = stage / FB_PACING_LIBRARY
+    argv = ['/usr/local/bin/handheld-linker', '-std=c11', '-O2', '-fPIC', '-shared', '-pthread',
+            '-Wall', '-Wextra', '-Werror', str(pacing_source), '-o', str(pacing)]
+    write_json(run / 'pacing-build-command.json', {'argv': argv, 'source_sha256': sha256(pacing_source)})
+    if run_logged(argv, run / 'pacing-build.log', timeout=60):
+        return ['Framebuffer pacing adapter cross-build failed']
     meshopt_root = REPO / 'vendor/meshoptimizer'
     for name in ('meshoptimizer.h', 'simplifier.cpp', 'allocator.cpp', 'LICENSE.md'):
         relative = (Path('vendor/meshoptimizer') / name).as_posix()
@@ -597,9 +610,9 @@ def build(run, profile, private_seatd):
     if run_logged(meshopt_argv, run / 'meshopt-build.log', timeout=120):
         return ['Optional prop simplifier cross-build failed']
     files = {str(path.relative_to(stage)): {'sha256': sha256(path), 'size': path.stat().st_size} for path in stage.rglob('*') if path.is_file()}
-    write_json(stage / 'build-info.json', {'schema': 1, 'kind': KIND, 'target': profile['target'], 'cpu': 'cortex-a53', 'profile_id': profile['id'], 'features': [], 'capabilities': [X11_CAPABILITY, SURFACE_CAPABILITY, MOUNT_NET_CAPABILITY, CLEANUP_CAPABILITY, MEMORY_CAPABILITY, GAME_CAPABILITY, GAME_STARTUP_CAPABILITY, CONTROLS_CAPABILITY, AUDIO_ROUTE_CAPABILITY, THREAD_BINDING_CAPABILITY, PERFORMANCE_CAPABILITY, PERFORMANCE_DIAGNOSTICS_CAPABILITY, REUSE_RELEASE_PROVENANCE_CAPABILITY, PGO_TRAINING_CAPABILITY, COMPRESSED_GAME_CAPABILITY, FIXED_TIE_DIAGNOSTIC_CAPABILITY, FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY, FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY, FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY, FIXED_TIE_CLIP_DEPTH_CAPABILITY, FIXED_TIE_MIP_CAPABILITY, PROP_SIMPLIFY_CAPABILITY], 'source_sha256': sha256(run / 'source.json'), 'profile_sha256': sha256(run / 'profile.json'), 'files': files, 'seatd_source_commit': seatd.COMMIT, 'seatd_source_archive_sha256': seatd.SOURCE_SHA256, 'seatd_origin': origin, 'seatd_origin_manifest_sha256': sha256(original / 'build-info.json'), 'prop_simplifier_variant': variant, 'planet_policy': validate_planet_policy(PLANET_POLICY_DEFAULT), 'scope': 'Shared scoped runtime and private seatd, separate from a game/graphics probe; no device/GPU acceptance'})
+    write_json(stage / 'build-info.json', {'schema': 1, 'kind': KIND, 'target': profile['target'], 'cpu': 'cortex-a53', 'profile_id': profile['id'], 'features': [], 'capabilities': [X11_CAPABILITY, SURFACE_CAPABILITY, MOUNT_NET_CAPABILITY, CLEANUP_CAPABILITY, FB_PACING_CAPABILITY, MEMORY_CAPABILITY, GAME_CAPABILITY, GAME_STARTUP_CAPABILITY, CONTROLS_CAPABILITY, AUDIO_ROUTE_CAPABILITY, THREAD_BINDING_CAPABILITY, PERFORMANCE_CAPABILITY, PERFORMANCE_DIAGNOSTICS_CAPABILITY, REUSE_RELEASE_PROVENANCE_CAPABILITY, PGO_TRAINING_CAPABILITY, COMPRESSED_GAME_CAPABILITY, FIXED_TIE_DIAGNOSTIC_CAPABILITY, FIXED_TIE_VERTEX_DIAGNOSTIC_CAPABILITY, FIXED_TIE_FOG_DIAGNOSTIC_CAPABILITY, FIXED_TIE_POSITION_DIAGNOSTIC_CAPABILITY, FIXED_TIE_CLIP_DEPTH_CAPABILITY, FIXED_TIE_MIP_CAPABILITY, PROP_SIMPLIFY_CAPABILITY], 'source_sha256': sha256(run / 'source.json'), 'profile_sha256': sha256(run / 'profile.json'), 'files': files, 'seatd_source_commit': seatd.COMMIT, 'seatd_source_archive_sha256': seatd.SOURCE_SHA256, 'seatd_origin': origin, 'seatd_origin_manifest_sha256': sha256(original / 'build-info.json'), 'prop_simplifier_variant': variant, 'planet_policy': validate_planet_policy(PLANET_POLICY_DEFAULT), 'scope': 'Shared scoped runtime and private seatd, separate from a game/graphics probe; no device/GPU acceptance'})
     runtime = json.loads((REPO / profile['pins']['runtime_rootfs']['path']).read_text())
-    errors = audit(stage / 'seatd.aarch64', runtime, run / 'seatd-elf-closure', dynamic=(cleanup, meshopt))
+    errors = audit(stage / 'seatd.aarch64', runtime, run / 'seatd-elf-closure', dynamic=(cleanup, pacing, meshopt))
     status = run_logged(a53_command(stage / 'seatd.aarch64', run / 'scratch-version', ['-v']), run / 'seatd-version.log', timeout=15, env=target_environment())
     if status or (run / 'seatd-version.log').read_text().strip() != 'seatd version 0.8.0':
         errors.append('Runtime candidate seatd target startup failed')

@@ -20,6 +20,7 @@ import sys
 import time
 
 import client
+import framebuffer
 import foreground
 import namespaces
 import squashfs
@@ -28,6 +29,14 @@ import memory
 
 
 KIND = 'rerac-owned-presentation-request'
+PAN_LIBRARY = Path(__file__).parent / 'compat/libfb-pan.so'
+
+
+def use_framebuffer_pacing(request):
+    settings = request.get('sdl_settings') or {}
+    return (request.get('game') is not None and request.get('platform_profile') == client.MUOS_PROFILE
+            and settings.get('SDL_BLITTER_DISABLED') == '1' and settings.get('SDL_ROTATION') == '0'
+            and PAN_LIBRARY.is_file() and not PAN_LIBRARY.is_symlink())
 
 
 def record(path, value):
@@ -290,6 +299,10 @@ def worker(request, device, memory_directory=None):
         def application(display):
             cleanup_library = Path(__file__).parent / 'compat/libcrusty-cleanup.so'
             application_env = client.environment(bundle, display, request['egl'], request['sdl'], sdl_settings=request.get('sdl_settings'), cleanup_library=cleanup_library if cleanup_library.is_file() else None, platform_profile=request.get('platform_profile')) if request['graphics'] else {**env, 'DISPLAY': display, **client.platform_environment(request.get('platform_profile'))}
+            if os.environ.get('RC_INTERNAL_FB_PACING') == '1':
+                if not use_framebuffer_pacing(request) or not cleanup_library.is_file():
+                    raise RuntimeError('Framebuffer pacing requires the owned EGL cleanup runtime')
+                application_env['LD_PRELOAD'] = str(PAN_LIBRARY.resolve()) + ':' + application_env['LD_PRELOAD']
             if dataset is not None:
                 application_env.update(client.play_environment(request['game'], root, request['brightness']) if request.get('interactive') else client.game_environment(request['game'], root))
             if request.get('pgo_directory') is not None:
@@ -345,7 +358,8 @@ def supervise(request, request_path):
         previous[signum] = signal.signal(signum, interrupted)
     try:
         with (memory.MemoryLease(root, request['memory_limit_bytes']) if request.get('memory_limit_bytes') is not None else nullcontext()) as budget, squashfs.LoopLease(request['image'], request['image_sha256'], root, verify_content=not request.get('reuse_recorded_inputs', False), shared_port_runtime=request.get('interactive', False)) as loop:
-            with foreground.ForegroundLease(request['module'], request['module_sha256'], request['executable'], root, request['allowed_frontends']):
+            pacing = framebuffer.four_buffers() if use_framebuffer_pacing(request) else nullcontext(False)
+            with foreground.ForegroundLease(request['module'], request['module_sha256'], request['executable'], root, request['allowed_frontends']), pacing as paced:
                 registered = {}
                 for path in foreground.FILES:
                     if path.exists():
@@ -368,6 +382,8 @@ def supervise(request, request_path):
                 with (root / 'worker.log').open('xb') as log:
                     env = {key: value for key, value in os.environ.items() if not key.startswith(('LD_', 'PYTHON', 'RC_', 'WGPU_', 'MESA_', 'CRUSTY_', 'SDL_'))}
                     env.update(RC_SETTINGS_FILE='0', RC_SAVE_DIR='0', RC_CACHE='0', RC_AUDIO='0')
+                    if paced:
+                        env['RC_INTERNAL_FB_PACING'] = '1'
                     child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(budget.directory,) if budget is not None else (), preexec_fn=lambda: parent_death(parent))
                     record(root / 'worker-process.json', {'pid': child.pid, 'argv': argv})
                     try:

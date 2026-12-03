@@ -238,3 +238,47 @@ Machine-readable metrics: `work/handheld/flip-experiments/four-planet-results.js
 Full captures/logs/restore and cleanup receipts are in the run folders named
 above under `work/handheld/native-pipeline-experiments/`. No dataset verification,
 game rebuild, runtime image copy or new deployed game release was performed.
+
+## Wait before reusing the next window buffer, December 3
+
+The four-slot variant now waits before binding the next native window buffer.
+It can submit the offscreen scene and composite while the previous pan is in
+flight. The display worker completes flips in order and releases a buffer
+only after the framebuffer ioctl succeeds. The shared runtime configures
+the mode inside its foreground lease and restores the original geometry
+after the worker stops. Select a runtime built from this revision when
+preparing the Ports installation record.
+
+Both variants used the installed native-math production executable and the
+same fixed 640×480 Ports preset with audio. The control retained the normal
+two-buffer mode. FPS at the fifth percentile is the inverse of p95 frame time.
+
+| Scene | Stock p5 FPS | Delayed wait p5 FPS | Stock p99 ms | Delayed wait p99 ms |
+|---|---:|---:|---:|---:|
+| Novalis | 22.24 | 22.89 | 52.78 | 51.30 |
+| Kerwan | 25.41 | 27.11 | 45.03 | 44.67 |
+| Gaspar | 20.98 | 24.97 | 51.96 | 44.33 |
+| Pokitaru | 23.24 | 24.22 | 48.99 | 45.15 |
+| Kalebo III | 21.48 | 24.48 | 64.74 | 47.19 |
+| Batalia gameplay, two trials | 18.95 | 21.63 / 21.11 | 55.86 | 49.73 / 50.43 |
+
+Across the five-planet sweep, median swap-to-pan completion rose from 39.8 ms
+to 48.8 ms, with p95 at 60.8 and 61.2 ms respectively. In the two Batalia
+replays the median was 72.4 and 84.0 ms versus 58.4 ms on stock. This is
+software presentation latency measured from EGL swap entry to framebuffer
+pan completion. Physical input-to-display latency was outside this test.
+
+The four-slot variant that waited immediately after swap improved the
+five-planet sweep but regressed twice in Batalia. Delaying the wait with
+two slots cut Batalia median swap-to-pan completion to 33.1 ms and regressed
+p5 FPS in Batalia and four of the five sweep scenes. The four-slot delayed
+wait gave the most consistent lower-tail frame rate improvement.
+
+Raw replays and comparisons are under
+`work/handheld/low-fps-20261203/`, including `pacing-all-comparison.json`
+and `pacing-batalia-variants.json`.
+
+The packaged runtime passed the ARM ABI build and the framebuffer restoration
+tests. Its Batalia launch measured 21.51 p5 FPS and 49.30 ms p99 with the
+compiled pacing library. The game and controller exited cleanly and the
+controller recorded restoration of the original framebuffer geometry.
