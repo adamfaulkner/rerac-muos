@@ -1,3 +1,110 @@
+## H700 framebuffer pacing trade-off awaiting handheld playtest
+
+Commit `888bed1` introduced four-buffer pacing in the H700 runtime. In
+post-opening Batalia, p5 FPS rose from 19.0 to 21.5 and p99 frame time fell
+from 55.9 to 49.3 ms. In the separate timing runs, median swap-to-pan delay
+rose from 58 ms to 72–84 ms. That timer covers EGL swap entry through the
+framebuffer flip. How the trade-off feels during camera turns and aiming is
+pending a handheld playtest. [Full pacing results](../plan/framebuffer-flip-experiments-2026-11-12.md#wait-before-reusing-the-next-window-buffer-december-3)
+
+The December 3 validation used isolated launches. For a playtest comparison,
+use the same game build and fixed Ports preset with the stock two-buffer
+runtime and the four-buffer runtime. The controller
+logs `H700 framebuffer pacing uses four slots` when pacing is active. The
+[runtime launch policy](../../crates/rc-engine/handheld/launch.py) selects the
+mode. The [framebuffer worker](../../crates/rc-engine/handheld/fb_pan.c) controls
+queue depth and waits before window buffer reuse.
+
+## Batalia five-frame trials, December 3
+
+The paced and prop-batched 640×480 control trace covered post-opening
+gameplay. The five longest engine frames measured 70.3, 60.5, 58.5, 57.8 and
+57.5 ms in the diagnostic run. In these hitches, the main thread spent
+18–30 ms off-CPU between entering render extraction and handing off the
+next frame. Several long GLES texture uploads spent most of their elapsed
+time off-CPU.
+
+Full palette uploads, PBO staging, pinning main and render to separate
+cores, and raising the pan worker priority each ran twice against three
+interleaved controls. The control led on the mean of the five longest
+engine frames and on p5 FPS. The reports, profiles, and cleanup receipts
+are in `work/handheld/worst-five-20261203/`. The receipts list the temporary
+overlay under `/mnt/sdcard/rerac/lab/sync/worst-five-20261203/`, the exact
+release and upload paths, and the existing Ports selection.
+
+## Actor texture upload benchmarks, December 3
+
+The compact actor-detail record and visibility-aware upload trials are
+preserved in the isolated checkout at
+`work/handheld/actor-lod-writes-resumed-20261203/source`.
+Across 18 matched H700 planets, compact cut actor-detail texture bytes
+per second by 53.2% and improved median p5 by 0.17 FPS. Skipping hidden
+updates cut texture calls per second by 28.8% and improved median p5
+by 0.11 FPS. Both raised p5 in 14 scenes. The six post-opening Batalia
+replays clustered near 21.4 FPS at p5. The local GLES sweep and
+all comparisons are recorded in the trial directory.
+
+The trial release `sha256-109c91126417b69fb3d1162d87edf43d08ab9280a51f7caa2460e768570998e9`
+was retired from `/mnt/sdcard/rerac/lab/releases/`. The cleanup receipts
+also cover `/mnt/sdcard/rerac/lab/sync/actor-lod-writes-resumed-20261203`,
+`/mnt/sdcard/rerac/lab/runs/20261203T162058Z-deploy-c60de81bec7f`,
+and the per-run wrappers under `/mnt/sdcard/rerac/lab/runs/shader-cache-actor-lod-*`.
+The before and after receipts match for the existing Ports selection and backup.
+
+## GLES call profiling and GPU texture patch trial, December 3
+
+The call profiler records wall time in each GL and EGL call site on the
+presenting thread. Build with `RERAC_BUILD_GLES_CALL_PROFILE=1` and set
+`WGPU_GLES_CALL_PROFILE=1` in the isolated replay. Use
+`python3 -B tools/handheld/gles_call_profile.py last-game.log` to rank calls
+for typical frames and the slowest 5% and 10% of present intervals.
+
+Two 30-second post-opening Batalia profiles recorded 819 and 816 present
+intervals. `tex_sub_image_2d` averaged 6.97–7.10 ms per frame and
+16.24–18.75 ms in the slowest 5%. Instanced draws averaged about
+3.94 ms per frame. The times include time waiting inside the driver.
+Evidence and retirement receipts are in
+`work/handheld/gles-call-profile-20261203-complete/`. The temporary SD2
+release `sha256-dc63db2244859603e5193495e5094d084c297f21b9af3acf5e8348a3fe6303a0`
+and deploy/stage wrappers `20261203T032203Z-deploy-6891b90faa9c` and
+`20261203T032147Z-deploy-stage-07337bc42874` were retired.
+
+Drawing sparse actor texture changes as GPU points passed exact GLES
+integer readback. In the two interleaved Batalia controls, p5 measured
+20.11 and 19.26 FPS. The GPU patch runs measured 18.91 and 18.60 FPS.
+A separate driver context trace reproduced the slowdown. The detailed
+reports are in `work/handheld/actor-texture-patch-20261203/` and
+`work/handheld/actor-texture-patch-context-20261203/`. Their receipts
+record retirement of release
+`sha256-aa0fc892e3b47746b20821ab0c7f2331df8d162896bb1d732cc9ed442aa5e440`,
+the deploy and stage wrappers, and the context preload at
+`/mnt/sdcard/rerac/lab/sync/actor-patch-context-20261203/texture_context.so`.
+
+## Batalia actor texture wait follow-up, December 3
+
+The actor detail texture rotation trial ran through isolated overlays
+and was retired after the Batalia measurements. The Port uses a single
+actor detail texture.
+
+In the lighter trace, all 166 GLES uploads lasting at least 2 ms had a
+pending fence covering their prior sampling draw. Most elapsed time was
+in a driver condition wait. In 415 pairs with the unread LOD texture
+updated first, zero spare writes reached 2 ms and 18 writes to the
+rendered texture did. The calls used identical sparse bytes and
+rectangles. This ties the sampled LOD waits to the rendered destination.
+
+An idle and up-to-date spare cut eligible upload p95 from 1.56 to
+0.22 ms. Only 49 of 1,631 rotation updates qualified. Engine p5 FPS was
+21.15 on one backing and 20.98 with conditional rotation. Controls and
+trials passed an exact GPU texture readback after measurement. The
+roughly 100 ms spike from the early sampler probe disappeared when
+inspection was moved outside the timed window.
+
+The reports, replay recipes, captures and cleanup receipts are in
+`work/handheld/texture-waits-20261203/`. The owned SD2 overlay was under
+`/mnt/sdcard/rerac/lab/sync/texture-waits-20261203/`. The release and
+upload receipts record the exact staging paths. The work is uncommitted.
+
 ## Current RG40XX H camera release — 2026-11-27 UTC
 
 Ports selects `/mnt/sdcard/rerac/lab/releases/sha256-45278da3e24cd377d14c0d490078faa4d514a4df8e6fa9ad8181b8123043898b/rerac.aarch64`.
