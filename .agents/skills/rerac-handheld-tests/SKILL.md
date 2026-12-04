@@ -17,6 +17,30 @@ Level 1 is Novalis. Use `--seconds 2` for a quick coverage run, or `--release --
 
 ## H700 console
 
+Before queuing each on-device test run, compact memory once while the handheld is idle at the muOS menu. Run this preflight after staging when the runner exposes that step, and before warm-up or timing. Apply it equally to the control and candidate. When measuring compaction itself, record which run received it.
+
+Use the enrolled `Device.workflow_device` helper in `tools/handheld/workflow.py` under the existing workflow lock. Save its JSON as `compaction.json` with the host run evidence. The payload records free-block and CMA state before and after the one-shot kernel request. If the kernel has no compaction control, record that in the receipt and continue.
+
+```python
+device.workflow_device(r'''
+idle()
+
+def memory_state():
+    return {
+        'buddyinfo': Path('/proc/buddyinfo').read_text(),
+        'cma_free': next((line for line in Path('/proc/meminfo').read_text().splitlines()
+                          if line.startswith('CmaFree:')), None),
+    }
+
+control = Path('/proc/sys/vm/compact_memory')
+before = memory_state()
+supported = control.exists()
+if supported:
+    control.write_text('1\n')
+print(json.dumps({'compaction_applied': supported, 'before': before, 'after': memory_state()}))
+''', run / 'compaction.json', timeout=45)
+```
+
 Run the matching command inside the configured builder. `CANDIDATE` is the path printed by an ARM build or a production workflow. Both builds must include the fixed Ports suite.
 
 ```sh
@@ -31,6 +55,14 @@ If setup is missing, use the [release skill's device setup](../rerac-handheld-re
 
 `render` and `glitches` default to all 19 levels. `--levels 1 7 11` selects a shorter sweep. `traverse` visits sampled collision regions of one planet, using normal game ticks and input between warps. Its report records the anchors and measured movement. Use the contact sheet to check playable-area coverage because collision samples can include out-of-bounds areas. `glitches` picks up to four spatially separated views per level, samples consecutive frames and flags localized flicker, full-frame flashes, dark frames and slow scenes for review.
 
-Use default `light` for performance comparisons. It collects raw frame intervals, simulation ticks and independent EGL present windows. `--instrumentation full` adds costly CPU and GLES diagnostics. `--instrumentation production` uses aggregate counters with detailed timing off for `render` and `traverse`. Readbacks run outside timing windows. Run `render` once per candidate with the same options. Compare matching lightweight runs with `python3 -B tools/handheld/workflow.py compare BEFORE/suite.json AFTER/suite.json`.
+Use default `light` for performance comparisons. It collects raw frame intervals, actual gameplay ticks and independent EGL present windows. `--instrumentation full` adds costly CPU and GLES diagnostics. `--instrumentation production` uses aggregate counters with detailed timing off for `render` and `traverse`. Readbacks run outside timing windows. Compare matching lightweight runs with `python3 -B tools/handheld/workflow.py compare BEFORE/suite.json AFTER/suite.json`.
 
 Open `suite-visuals.png` and `suite.json` in the printed run directory. For visual flags, `suite-flashes.png` holds up to 16 before/suspect/after triplets indexed by `triplet_tiles`. Review the flagged frames and `client.log`.
+
+## Performance experiments
+
+Use the newest committed production build for the target branch. Record its source commit, executable SHA-256 and runtime identity. Reuse a matching production receipt or build from the clean committed source with the production recipe. Start candidates from that source and use the same compiler profile, runtime, fixed Ports preset and normal clocks for both arms. An experimental build or runtime overlay is a separate comparison. Keep the installed Ports entry and saves intact.
+
+Pick a gameplay route where the change can help. Start with one back-to-back control and candidate on the same route. Review p5 and actual game ticks from `Game::counter`, with mean FPS or p25 as useful context. For a conditional optimization, log enough to tell whether it ran. A route that never uses the changed path is ineligible.
+
+For a promising result, reverse the run order and try a second suitable route or planet. If the unchanged control moves by as much as the measured gain, record the result as inconclusive or repeat a close pair. Inspect comparable captures for candidates that change rendering. Keep detailed traces, full sweeps and display latency measurements for cases where they answer a specific question, such as a presentation change.
