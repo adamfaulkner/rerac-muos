@@ -10,7 +10,7 @@ import re
 import tomllib
 import tarfile
 
-from common import REPO, run_logged, sha256, write_json
+from common import ANDROMEDA_PORT_CAPABILITY, REPO, run_logged, sha256, write_json
 from cpu import validate_lab
 from elf import audit
 from runner import a53_command, target_environment
@@ -180,7 +180,7 @@ def build(run, profile, vertex_data_textures=False, thin_lto=False, pgo_profile=
             files[str(path.relative_to(stage))] = {"sha256": sha256(path), "size": path.stat().st_size}
     from suite_report import FIXED_SUITE_CAPABILITY
     capabilities = ["global-egl-loader-v1", "normal-clock-performance-v1", FIXED_SUITE_CAPABILITY,
-                    "fixed-ports-play-v1", WATER_DISABLE_CAPABILITY]
+                    "fixed-ports-play-v1", ANDROMEDA_PORT_CAPABILITY, WATER_DISABLE_CAPABILITY]
     if vertex_data_textures:
         capabilities.append(PLANET_POLICY_CAPABILITY)
         capabilities.append('dense-dynamic-palette-v1')
@@ -211,6 +211,39 @@ def validate_candidate(stage, profile, kinds=("handheld-engine-candidate",)):
         if sha256(path) != record["sha256"] or path.stat().st_size != record["size"]:
             raise ValueError(f"Candidate file changed: {name}")
     return info
+
+
+def check_ports_preset(run, binary, manifest_sha256, *, texture_renderer):
+    approved = {
+        'RC_SETTINGS_FILE': '0', 'RC_SETTINGS_PAGE': '0', 'RC_WINDOW_SIZE': '640x480',
+        'RC_ASPECT': '4:3', 'RC_FULLSCREEN': '1', 'RC_GFX_ANTI_ALIASING': 'off',
+        'RC_GFX_DETAIL': 'far', 'RC_GFX_TEXTURES': 'smooth', 'RC_GFX_HUD': 'original',
+        'RC_SHADOWS': '0', 'RC_AUDIO': '1', 'RC_HANDHELD_BRIGHTNESS': '2',
+    }
+    errors, results = [], {}
+    for name, card in [('sd1', '/mnt/mmc/ports/rerac/memcard'), ('sd2', '/mnt/sdcard/rerac/port/memcard')]:
+        scratch = run / ('scratch-ports-' + name)
+        fixture = scratch / 'data'
+        fixture.mkdir(parents=True)
+        (fixture / 'toc.bin').write_text('Synthetic Ports startup fixture')
+        write_json(fixture / 'extract-info.json', {'data_format': 1})
+        env = target_environment()
+        env.update(RC_SAVE_DIR=card, RC_SETTINGS_FILE='/tmp/settings.toml', RC_SETTINGS_PAGE='1',
+                   RC_GFX_ANTI_ALIASING='original', RC_GFX_DETAIL='maximum', RC_AUDIO='0')
+        log = run / ('ports-' + name + '.log')
+        status = run_logged(a53_command(binary, scratch, ['--data-dir', '/tmp/data']), log, timeout=45, env=env)
+        output = log.read_text()
+        lines = [line.removeprefix('Ports play preset: ') for line in output.splitlines()
+                 if line.startswith('Ports play preset: ')]
+        actual = dict(part.split('=', 1) for part in lines[0].split(', ')) if len(lines) == 1 else {}
+        passed = (status == 1 and 'Error: reading /tmp/data/levels/' in output
+                  and all(actual.get(key) == value for key, value in approved.items())
+                  and (not texture_renderer or 'compiled Ports profile' in output))
+        results[name] = {'passed': passed, 'save_dir': card, 'log_sha256': sha256(log)}
+        if not passed:
+            errors.append(f'ARM {name.upper()} Ports startup did not enforce the approved preset')
+    write_json(run / 'ports-preset.json', {'candidate_manifest_sha256': manifest_sha256, 'results': results})
+    return errors
 
 
 def abi(run, profile, stage, *, strip_unneeded=False):
@@ -257,5 +290,9 @@ def abi(run, profile, stage, *, strip_unneeded=False):
         results.append({"name": name, "argv": argv, "exit_code": status, "expected": expected, "passed": passed, "log_sha256": sha256(log)})
         if not passed:
             errors.append(f"ARM engine ABI case failed: {name}")
-    write_json(run / "abi-results.json", {"candidate_manifest_sha256": sha256(Path(stage) / "build-info.json"), "results": results, "errors": errors, "scope": "Target loader and actual engine startup/version/data error contracts; no renderer initialization"})
+    manifest_sha256 = sha256(Path(stage) / 'build-info.json')
+    if ANDROMEDA_PORT_CAPABILITY in info.get('capabilities', []):
+        errors.extend(check_ports_preset(run, binary, manifest_sha256,
+                                       texture_renderer='rc-engine/vertex-data-textures' in info['features']))
+    write_json(run / "abi-results.json", {"candidate_manifest_sha256": manifest_sha256, "results": results, "errors": errors, "scope": "Target loader and actual engine startup/version/data error contracts; no renderer initialization"})
     return errors

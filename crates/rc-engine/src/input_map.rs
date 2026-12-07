@@ -181,10 +181,18 @@ pub fn configure_sampling(app: &mut App) {
     app.init_resource::<TickButtons>()
         .configure_sets(PreUpdate, (InputPhase::Observe, InputPhase::Clear).chain().after(bevy::input::InputSystems))
         .add_systems(PreUpdate, trace_system.in_set(InputPhase::Observe));
-    if std::env::var("RC_HANDHELD_EXIT_CHORD").as_deref() == Ok("1") {
-        app.add_systems(Update, handheld_exit_chord);
+    let exit_mode = match std::env::var("RC_HANDHELD_EXIT_CHORD").as_deref() {
+        Ok("1") => Some(HandheldExitMode::Both),
+        Ok("fallback") => Some(HandheldExitMode::FallbackOnly),
+        _ => None,
+    };
+    if let Some(mode) = exit_mode {
+        app.insert_resource(mode).add_systems(Update, handheld_exit_chord);
     }
 }
+
+#[derive(Resource, PartialEq)]
+enum HandheldExitMode { Both, FallbackOnly }
 
 #[derive(Default)]
 struct HandheldExit {
@@ -202,15 +210,17 @@ impl HandheldExit {
     }
 }
 
-/// muOS M + Start exits; retain the old Start + Select hold as a fallback.
-/// Neither shortcut interrupts a card operation.
+/// Hold Start + Select to exit after card operations finish. When there is no
+/// independent supervisor, M + Start also requests a graceful exit.
 fn handheld_exit_chord(
     gamepads: Query<&Gamepad>,
+    mode: Res<HandheldExitMode>,
     time: Res<Time<Real>>,
     mut state: Local<HandheldExit>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let menu_start = gamepads.iter().any(|pad| pad.pressed(GamepadButton::Mode) && pad.pressed(GamepadButton::Start));
+    let menu_start = *mode == HandheldExitMode::Both
+        && gamepads.iter().any(|pad| pad.pressed(GamepadButton::Mode) && pad.pressed(GamepadButton::Start));
     let start_select = gamepads.iter().any(|pad| pad.pressed(GamepadButton::Start) && pad.pressed(GamepadButton::Select));
     let idle = crate::saves::with_card(|card| card.idle()).unwrap_or(false);
     if state.update(menu_start, start_select, time.delta_secs(), idle) {

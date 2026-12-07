@@ -15,6 +15,7 @@ import uuid
 
 REPO = Path(__file__).resolve().parents[3]
 PROFILE = REPO / ".devcontainer/handheld/target.json"
+ANDROMEDA_PORT_CAPABILITY = 'rg35xxh-andromeda-ports-v1'
 
 
 def sha256(path):

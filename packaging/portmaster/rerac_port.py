@@ -1,4 +1,4 @@
-"""Interactive muOS entry for the private SD2 installation."""
+"""Interactive muOS entry for the private Ports installation."""
 
 import ctypes
 import datetime
@@ -12,6 +12,9 @@ import subprocess
 import sys
 
 PORT = Path('/mnt/sdcard/rerac/port')
+ANDROMEDA_PORT = Path('/mnt/mmc/ports/rerac')
+if Path(__file__).parent == ANDROMEDA_PORT:
+    PORT = ANDROMEDA_PORT
 
 
 def play_game(game):
@@ -25,10 +28,11 @@ def play_game(game):
 
 
 def main():
-    # Never create a directory on SD1 if SD2 is missing.
+    # Check the expected card before creating files in its mount directory.
+    card = PORT.parents[1]
     mounts = [line.split() for line in Path('/proc/mounts').read_text().splitlines()]
-    if not any(row[1] == '/mnt/sdcard' and 'rw' in row[3].split(',') for row in mounts):
-        raise RuntimeError('SD2 is not mounted read/write at /mnt/sdcard')
+    if not any(row[1] == str(card) and 'rw' in row[3].split(',') for row in mounts):
+        raise RuntimeError(f'The ReRAC card at {card} is not mounted read/write')
     protected = [PORT, *PORT.parents, PORT / 'play.lock', PORT / 'memcard', PORT / 'sessions',
                  PORT / 'installation.json', PORT / 'runtime.squashfs',
                  PORT / 'last-controller.log', PORT / 'last-game.log']
@@ -45,6 +49,8 @@ def main():
         raise OSError('Could not set the muOS application name')
 
     config = json.loads((PORT / 'installation.json').read_text())
+    if PORT == ANDROMEDA_PORT and not (PORT / 'gamedata/boot/SCUS_971.99').is_file():
+        raise RuntimeError(f'Copy the extracted SCUS-97199 disc data into {PORT / "gamedata"}')
     (PORT / 'memcard').mkdir(exist_ok=True)
     sessions = PORT / 'sessions'
     sessions.mkdir(exist_ok=True)

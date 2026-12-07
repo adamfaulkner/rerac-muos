@@ -51,6 +51,26 @@ class ClientEnvironment(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.play_environment(game, '/tmp/session', '3')
 
+    def test_andromeda_ports_play_uses_sd1_and_accepts_only_its_loose_data(self):
+        profile = client.MUOS_ANDROMEDA_PROFILE
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dataset = root / 'gamedata'
+            dataset.mkdir()
+            game = {'dataset': str(dataset), 'level': 0}
+            arguments = ['--data-dir', str(dataset)]
+            with patch.dict(client.PORT_ROOTS, {profile: root}):
+                env = client.play_environment(game, root, '2', profile)
+                self.assertEqual(env['RC_SAVE_DIR'], str(root / 'memcard'))
+                self.assertEqual(env['RC_SETTINGS_FILE'], str(root / 'settings.toml'))
+                self.assertEqual(client.validate_game(game, root, arguments, port_profile=profile), dataset)
+                original = {**game, 'dataset_id': 'a' * 64, 'receipt_sha256': 'b' * 64}
+                self.assertEqual(client.validate_game(original, root, arguments, port_profile=profile), dataset)
+                with self.assertRaises(ValueError):
+                    client.validate_game(game, root, arguments)
+                with self.assertRaises(ValueError):
+                    client.validate_game({**game, 'dataset': str(root)}, root, arguments, port_profile=profile)
+
     def test_capture_and_performance_do_not_enable_render_profiler(self):
         game = {'dataset': '/test-data', 'level': 15}
         self.assertEqual(client.game_environment(game, '/tmp')['RC_RENDER_DIAG'], '0')
@@ -212,7 +232,7 @@ class ClientEnvironment(unittest.TestCase):
         self.assertEqual(guid, '19000000010000000100000000010000')
         self.assertEqual(name, 'muOS-Keys')
         mapping = dict(field.split(':', 1) for field in fields)
-        expected_buttons = {'a': 304, 'b': 305, 'x': 307, 'y': 306,
+        expected_buttons = {'a': 305, 'b': 304, 'x': 306, 'y': 307,
                             'leftshoulder': 308, 'rightshoulder': 309,
                             'lefttrigger': 314, 'righttrigger': 315,
                             'guide': 312, 'start': 311, 'back': 310,
@@ -226,6 +246,20 @@ class ClientEnvironment(unittest.TestCase):
         self.assertNotIn('volumeup', mapping)
         self.assertNotIn('volumedown', mapping)
         self.assertEqual(mapping['platform'], 'Linux')
+
+    def test_andromeda_uses_virtual_pad_and_playstation_positions(self):
+        row = client.platform_environment(client.MUOS_ANDROMEDA_PROFILE)['SDL_GAMECONTROLLERCONFIG']
+        guid, name, *fields = row.rstrip(',').split(',')
+        self.assertEqual((guid, name), ('060000006d750000060700006f730000', 'muOS-Keys'))
+        mapping = dict(field.split(':', 1) for field in fields)
+        buttons = (304, 305, 307, 308, *range(310, 319))
+        expected_codes = {'a': 305, 'b': 304, 'x': 308, 'y': 307,
+                          'leftshoulder': 310, 'rightshoulder': 311,
+                          'lefttrigger': 312, 'righttrigger': 313,
+                          'back': 314, 'start': 315, 'guide': 316,
+                          'leftstick': 317, 'rightstick': 318}
+        for key, code in expected_codes.items():
+            self.assertEqual(buttons[int(mapping[key][1:])], code, key)
 
     def test_board_mapping_is_explicit_and_does_not_import_user_overrides(self):
         with tempfile.TemporaryDirectory() as temp:

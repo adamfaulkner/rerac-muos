@@ -10,6 +10,9 @@ import weston
 
 DATASETS = Path('/mnt/sdcard/rerac/gamedata/datasets')
 MUOS_PROFILE = 'rg40xx-h/muos-2601.0'
+MUOS_ANDROMEDA_PROFILE = 'rg35xx-h/muos-2606.0'
+PORT_ROOTS = {MUOS_PROFILE: Path('/mnt/sdcard/rerac/port'),
+              MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc/ports/rerac')}
 # Distilled from the pinned muOS controller row and observed evdev capabilities.
 # SDL lists keyboard keys before BTN_*; gilrs-core 0.6.8 lists BTN_* first.
 # The firmware row also contains volume keys that gilrs 0.11.2 cannot parse.
@@ -24,18 +27,29 @@ MUOS_GILRS_MAPPING = (
     'dpup:h0.1,dpleft:h0.8,dpright:h0.2,dpdown:h0.4,'
     'leftx:a0,lefty:a1,leftstick:b9,rightx:a2,righty:a3,rightstick:b12,platform:Linux,'
 )
+MUOS_ANDROMEDA_MAPPING = (
+    '060000006d750000060700006f730000,muOS-Keys,'
+    # Andromeda's virtual pad uses the normalized Linux gamepad order.
+    # Physical B is Cross, A is Circle, Y is Square and X is Triangle.
+    'a:b1,b:b0,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,'
+    'lefttrigger:b6,righttrigger:b7,guide:b10,start:b9,back:b8,'
+    'dpup:h0.1,dpleft:h0.8,dpright:h0.2,dpdown:h0.4,'
+    'leftx:a0,lefty:a1,leftstick:b11,rightx:a2,righty:a3,rightstick:b12,platform:Linux,'
+)
+MUOS_GILRS_MAPPINGS = {MUOS_PROFILE: MUOS_GILRS_MAPPING,
+                      MUOS_ANDROMEDA_PROFILE: MUOS_ANDROMEDA_MAPPING}
 
 
 def platform_environment(profile):
     """Explicit board inputs and stock audio route; no inherited overrides."""
     if profile is None:
         return {}
-    if profile != MUOS_PROFILE:
+    if profile not in MUOS_GILRS_MAPPINGS:
         raise ValueError('Unsupported platform profile')
     # muOS already owns the sound device through PipeWire. Our private XDG
     # runtime is for the owned display, so discover its stock pathname socket
     # explicitly. /run preserves borrowed OS entries in the worker's mount view.
-    return {'SDL_GAMECONTROLLERCONFIG': MUOS_GILRS_MAPPING,
+    return {'SDL_GAMECONTROLLERCONFIG': MUOS_GILRS_MAPPINGS[profile],
             'PIPEWIRE_RUNTIME_DIR': '/run'}
 
 
@@ -87,16 +101,22 @@ def validate_performance(value):
     return value
 
 
-def validate_game(game, root, arguments):
+def validate_game(game, root, arguments, *, port_profile=None):
     """Only a typed capture workload may add game switches to the client."""
-    if not isinstance(game, dict) or set(game) not in ({'dataset', 'dataset_id', 'receipt_sha256', 'level'}, {'dataset', 'dataset_id', 'receipt_sha256', 'level', 'performance'}):
+    loose_data = port_profile == MUOS_ANDROMEDA_PROFILE
+    fields = {'dataset', 'level'}
+    identified = fields | {'dataset_id', 'receipt_sha256'}
+    allowed_fields = (fields, identified) if loose_data else (identified,)
+    if not isinstance(game, dict) or set(game) - {'performance'} not in allowed_fields:
         raise ValueError('Invalid typed game capture configuration')
     if 'performance' in game:
         validate_performance(game['performance'])
         report = Path(root) / 'performance.json'
         if report.exists() or report.is_symlink():
             raise ValueError('Performance report output is already occupied')
-    if not isinstance(game['dataset'], str) or not re.fullmatch('[a-f0-9]{64}', str(game['dataset_id'])) or not re.fullmatch('[a-f0-9]{64}', str(game['receipt_sha256'])) or type(game['level']) is not int or not 0 <= game['level'] < 19:
+    if not isinstance(game['dataset'], str) or type(game['level']) is not int or not 0 <= game['level'] < 19:
+        raise ValueError('Invalid game dataset identity or level')
+    if 'dataset_id' in game and any(not re.fullmatch('[a-f0-9]{64}', str(game[key])) for key in ('dataset_id', 'receipt_sha256')):
         raise ValueError('Invalid game dataset identity or level')
     if game.get('performance', {}).get('kalebo_selective_prop_cap') and game['level'] != 16:
         raise ValueError('Selective prop cap is available only on Kalebo')
@@ -111,25 +131,26 @@ def validate_game(game, root, arguments):
     if any(game.get('performance', {}).get(name) for name in ('suppress_tie_raster', 'suppress_tie_vertices', 'position_only_tie', 'clip_tie_depth', 'fixed_tie_mip', 'approx_tie_fog')) and (game['level'] != 16 or game['performance'].get('omit_ties')):
         raise ValueError('Fixed-tie raster diagnostic requires Kalebo with ties enabled')
     dataset = Path(game['dataset'])
-    expected = DATASETS / ('sha256-' + game['dataset_id'])
+    expected = PORT_ROOTS[port_profile] / 'gamedata' if loose_data else DATASETS / ('sha256-' + game['dataset_id'])
     if dataset != expected or not dataset.is_dir() or any(path.is_symlink() for path in [dataset, *dataset.parents]):
-        raise ValueError('Game capture requires the exact immutable SD2 dataset')
+        raise ValueError(f'Game data must use the approved directory {expected}')
     capture = Path(root) / 'frame.png'
     if arguments != ['--data-dir', str(dataset)] or capture.exists() or capture.is_symlink():
         raise ValueError('Game arguments or exclusive capture output differ')
     return dataset
 
 
-def mount_game(game, root, arguments, context):
+def mount_game(game, root, arguments, context, *, port_profile=None):
     """Change only the new worker's mount view; the shared card stays writable."""
     namespaces.require_worker(context)
-    dataset = validate_game(game, root, arguments)
+    dataset = validate_game(game, root, arguments, port_profile=port_profile)
     linux = namespaces.Linux()
     linux.mount(dataset, dataset, flags=namespaces.BIND | namespaces.REC)
     namespaces.readonly_tree(linux, dataset)
     if not os.statvfs(dataset).f_flag & os.ST_RDONLY:
         raise RuntimeError('Game dataset bind mount is not read-only')
-    return {'path': str(dataset), 'dataset_id': game['dataset_id'], 'receipt_sha256': game['receipt_sha256'], 'read_only': True}
+    identity = {key: game[key] for key in ('dataset_id', 'receipt_sha256') if key in game}
+    return {'path': str(dataset), **identity, 'read_only': True}
 
 
 def suppress_fixed_tie_raster(source, *, early=False, bank_free=False, position_only=False, clip_depth=False, fixed_mip=False):
@@ -431,8 +452,8 @@ def game_environment(game, root):
     return env
 
 
-def play_environment(game, root, brightness):
-    """Interactive session: normal boot and persistent SD2 card/settings."""
+def play_environment(game, root, brightness, profile=None):
+    """Interactive session with persistent card and settings paths."""
     if brightness not in ('0', '1', '2'):
         raise ValueError('Brightness must be 0, 1 or 2')
     env = game_environment(game, root)
@@ -443,8 +464,9 @@ def play_environment(game, root, brightness):
                  'RC_SCREENSHOT_FRAME', 'RC_CAPTURE_WINDOW', 'RC_RESOLUTION',
                  'RC_ASPECT', 'RC_GFX_ANTI_ALIASING', 'WGPU_GLES_TIMINGS'):
         env.pop(name, None)
-    env.update(RC_SETTINGS_FILE='/mnt/sdcard/rerac/port/settings.toml',
-               RC_SAVE_DIR='/mnt/sdcard/rerac/port/memcard',
+    port = PORT_ROOTS[profile or MUOS_PROFILE]
+    env.update(RC_SETTINGS_FILE=str(port / 'settings.toml'),
+               RC_SAVE_DIR=str(port / 'memcard'),
                RC_AUDIO='1', RC_HANDHELD_EXIT_CHORD='1',
                RC_DIRECT_PRESENT='1', RC_HANDHELD_BRIGHTNESS=brightness)
     return env

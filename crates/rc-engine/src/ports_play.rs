@@ -3,7 +3,10 @@
 use std::ffi::OsStr;
 use crate::handheld_suite;
 
-const PORT_CARD: &str = "/mnt/sdcard/rerac/port/memcard";
+const PORT_CARDS: &[&str] = &[
+    "/mnt/sdcard/rerac/port/memcard",
+    "/mnt/mmc/ports/rerac/memcard",
+];
 pub(crate) const RENDER_HEIGHT: u16 = 480;
 
 const SETTINGS: &[(&str, &str)] = &[
@@ -57,7 +60,7 @@ fn retains_variable(name: &str, suite: bool) -> bool {
 }
 
 fn uses_ports_preset(suite: bool, on_arm_linux: bool, save_dir: Option<&OsStr>) -> bool {
-    suite || (on_arm_linux && save_dir == Some(OsStr::new(PORT_CARD)))
+    suite || (on_arm_linux && PORT_CARDS.iter().any(|path| save_dir == Some(OsStr::new(path))))
 }
 
 pub(crate) fn active() -> bool {
@@ -85,10 +88,12 @@ mod tests {
 
     #[test]
     fn both_ports_play_and_isolated_suites_select_the_preset() {
-        assert!(uses_ports_preset(false, true, Some(OsStr::new(PORT_CARD))));
+        for card in ["/mnt/sdcard/rerac/port/memcard", "/mnt/mmc/ports/rerac/memcard"] {
+            assert!(uses_ports_preset(false, true, Some(OsStr::new(card))));
+            assert!(!uses_ports_preset(false, false, Some(OsStr::new(card))));
+        }
         assert!(uses_ports_preset(true, false, Some(OsStr::new("0"))));
         assert!(uses_ports_preset(true, true, Some(OsStr::new("0"))));
-        assert!(!uses_ports_preset(false, false, Some(OsStr::new(PORT_CARD))));
         for path in [None, Some(OsStr::new("0")), Some(OsStr::new("/tmp/test-card"))] {
             assert!(!uses_ports_preset(false, true, path));
         }

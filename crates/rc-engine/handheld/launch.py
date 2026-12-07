@@ -34,7 +34,7 @@ PAN_LIBRARY = Path(__file__).parent / 'compat/libfb-pan.so'
 
 def use_framebuffer_pacing(request):
     settings = request.get('sdl_settings') or {}
-    return (request.get('game') is not None and request.get('platform_profile') == client.MUOS_PROFILE
+    return (request.get('game') is not None and request.get('platform_profile') in client.MUOS_GILRS_MAPPINGS
             and settings.get('SDL_BLITTER_DISABLED') == '1' and settings.get('SDL_ROTATION') == '0'
             and PAN_LIBRARY.is_file() and not PAN_LIBRARY.is_symlink())
 
@@ -85,15 +85,17 @@ def validate(request):
     root = Path(request['root'])
     if not root.is_absolute() or not root.is_dir() or any(path.is_symlink() for path in [root, *root.parents]):
         raise ValueError('Presentation root must be an existing owned absolute directory')
-    if interactive and (root.parent != Path('/mnt/sdcard/rerac/port/sessions')
+    port_profile = request.get('platform_profile') if interactive else None
+    port = client.PORT_ROOTS[port_profile or client.MUOS_PROFILE]
+    if interactive and (root.parent != port / 'sessions'
                         or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9]+', root.name)
                         or request.get('brightness') not in ('0', '1', '2')
                         or request.get('game') is None or not reuse):
-        raise ValueError('Interactive sessions require the owned SD2 port and recorded inputs')
+        raise ValueError('Interactive sessions require the installed port and recorded inputs')
     if request.get('game') is not None:
         if not request['graphics'] or request.get('shell') != 'desktop' or (not interactive and request.get('memory_limit_bytes') is None):
             raise ValueError('Game capture requires graphics, desktop shell and a memory ceiling')
-        client.validate_game(request['game'], root, request['arguments'])
+        client.validate_game(request['game'], root, request['arguments'], port_profile=port_profile)
     training = request.get('game', {}).get('performance', {}).get('pgo_training') is True if isinstance(request.get('game'), dict) else False
     directory = request.get('pgo_directory')
     if training:
@@ -105,7 +107,7 @@ def validate(request):
     if not isinstance(request.get('allowed_frontends'), list) or not 1 <= len(request['allowed_frontends']) <= 16 or not all(isinstance(value, str) and value for value in request['allowed_frontends']):
         raise ValueError('Explicit frontend allowances are required')
     image = regular(request['image'], request['image_sha256'], verify_content=not reuse)
-    if image.parent != root and not (interactive and image == Path('/mnt/sdcard/rerac/port/runtime.squashfs')):
+    if image.parent != root and not (interactive and image == port / 'runtime.squashfs'):
         raise ValueError('Runtime image must be the unique copy directly in the owned run')
     for key in ['executable', 'seatd', 'module']:
         path = regular(request[key], request[key + '_sha256'], verify_content=not (reuse and key == 'executable'))
@@ -133,16 +135,22 @@ def parent_death(parent):
 
 
 class EmergencyKeys:
-    """Observe the pinned built-in pad without grabbing input from the game.
+    """Observe Menu and Start on the built-in pad without grabbing input."""
 
-    These are muOS-Keys Linux codes, not the standard BTN_MODE/START names:
-    the firmware maps guide/start to 312/311 (see test_client.py).
-    """
-    MENU, START = 312, 311
+    CODES = {
+        client.MUOS_PROFILE: (312, 311),  # Jacaranda raw pad
+        client.MUOS_ANDROMEDA_PROFILE: (316, 315),  # Andromeda BTN_MODE and BTN_START
+    }
 
-    def __init__(self):
+    def __init__(self, profile):
+        self.menu, self.start = self.CODES[profile]
         devices = [p for p in Path('/sys/class/input').glob('event*')
                    if (p / 'device/name').read_text().strip() == 'muOS-Keys']
+        if profile == client.MUOS_ANDROMEDA_PROFILE:
+            # muinput hides the raw H700 node but its sysfs entry can remain.
+            devices = [p for p in devices if all(
+                (p / 'device/id' / key).read_text().strip() == value
+                for key, value in [('bustype', '0006'), ('vendor', '756d'), ('product', '0706')])]
         if len(devices) != 1:
             raise RuntimeError('Emergency exit requires the built-in muOS-Keys controller')
         self.fd = os.open('/dev/input/' + devices[0].name,
@@ -154,8 +162,8 @@ class EmergencyKeys:
         held = bytearray(96)
         # EVIOCGKEY: snapshot avoids stale events and SYN_DROPPED recovery.
         fcntl.ioctl(self.fd, 0x80000000 | (len(held) << 16) | (ord('E') << 8) | 0x18, held, True)
-        menu = bool(held[self.MENU // 8] & (1 << (self.MENU % 8)))
-        start = bool(held[self.START // 8] & (1 << (self.START % 8)))
+        menu = bool(held[self.menu // 8] & (1 << (self.menu % 8)))
+        start = bool(held[self.start // 8] & (1 << (self.start % 8)))
         # Do not inherit a launch chord held before the supervisor was ready.
         if not menu and not start:
             self.armed = True
@@ -286,7 +294,9 @@ def worker(request, device, memory_directory=None):
         finally:
             if pgo_fd is not None:
                 os.close(pgo_fd)
-        dataset = client.mount_game(request['game'], root, request['arguments'], context) if request.get('game') is not None else None
+        interactive = request.get('interactive', False)
+        port_profile = request.get('platform_profile') if interactive else None
+        dataset = client.mount_game(request['game'], root, request['arguments'], context, port_profile=port_profile) if request.get('game') is not None else None
         shader_override = mount_fixed_tie_diagnostic(request, root, context)
         weston.resources(bundle)
         shell = request.get('shell', 'kiosk')
@@ -304,18 +314,19 @@ def worker(request, device, memory_directory=None):
                     raise RuntimeError('Framebuffer pacing requires the owned EGL cleanup runtime')
                 application_env['LD_PRELOAD'] = str(PAN_LIBRARY.resolve()) + ':' + application_env['LD_PRELOAD']
             if dataset is not None:
-                application_env.update(client.play_environment(request['game'], root, request['brightness']) if request.get('interactive') else client.game_environment(request['game'], root))
+                application_env.update(client.play_environment(request['game'], root, request['brightness'], port_profile) if interactive else client.game_environment(request['game'], root))
             if request.get('pgo_directory') is not None:
                 application_env['LLVM_PROFILE_FILE'] = '/tmp/rr-pgo/game.profraw'
             arguments = [request['executable'], *request['arguments']]
             process, status, error = None, None, None
             keys = None
             try:
-                if request.get('interactive') and request.get('platform_profile') == client.MUOS_PROFILE:
-                    keys = EmergencyKeys()
-                    # Only the external supervisor owns the force-quit chord.
-                    # Normal in-game menu quitting still uses graceful AppExit.
-                    application_env['RC_HANDHELD_EXIT_CHORD'] = '0'
+                profile = request.get('platform_profile')
+                if interactive and profile in EmergencyKeys.CODES:
+                    keys = EmergencyKeys(profile)
+                    # The Andromeda build keeps Start + Select as its save-aware fallback.
+                    application_env['RC_HANDHELD_EXIT_CHORD'] = (
+                        'fallback' if profile == client.MUOS_ANDROMEDA_PROFILE else '0')
                 record(root / 'client-command.json', {'argv': arguments, 'display': display, 'graphics': request['graphics'], 'environment': {key: value for key, value in application_env.items() if key.startswith(('RC_', 'WGPU_', 'CRUSTY_', 'SDL_', 'XDG_', 'PIPEWIRE_')) or key in ['HOME', 'TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'DISPLAY', 'WAYLAND_DISPLAY', 'LC_ALL', 'XLOCALEDIR', 'RUST_LOG']}})
                 with (root / 'client.log').open('xb') as log:
                     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

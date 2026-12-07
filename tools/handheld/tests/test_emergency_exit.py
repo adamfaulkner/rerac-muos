@@ -17,23 +17,49 @@ import weston
 
 class EmergencyExit(unittest.TestCase):
     def test_firmware_chord_requires_release_and_both_buttons(self):
-        keys = launch.EmergencyKeys.__new__(launch.EmergencyKeys)
-        keys.fd, keys.armed = 123, False
-        held = {311, 312}
-        def snapshot(fd, request, data, mutate):
-            self.assertEqual(fd, 123)
-            for code in held:
-                data[code // 8] |= 1 << (code % 8)
-        with patch.object(launch.fcntl, 'ioctl', side_effect=snapshot):
-            self.assertFalse(keys.pressed())  # inherited launch chord
-            held.remove(311)
-            self.assertFalse(keys.pressed())  # one release is insufficient
-            held.clear()
-            self.assertFalse(keys.pressed())
-            held.add(312)
-            self.assertFalse(keys.pressed())
-            held.add(311)
-            self.assertTrue(keys.pressed())
+        for profile, expected in ((launch.client.MUOS_PROFILE, (312, 311)),
+                                  (launch.client.MUOS_ANDROMEDA_PROFILE, (316, 315))):
+            with self.subTest(profile=profile):
+                keys = launch.EmergencyKeys.__new__(launch.EmergencyKeys)
+                keys.fd, keys.armed = 123, False
+                keys.menu, keys.start = launch.EmergencyKeys.CODES[profile]
+                self.assertEqual((keys.menu, keys.start), expected)
+                held = set(expected)
+
+                def snapshot(fd, request, data, mutate):
+                    self.assertEqual(fd, 123)
+                    for code in held:
+                        data[code // 8] |= 1 << (code % 8)
+
+                with patch.object(launch.fcntl, 'ioctl', side_effect=snapshot):
+                    self.assertFalse(keys.pressed())  # inherited launch chord
+                    held.remove(keys.start)
+                    self.assertFalse(keys.pressed())  # one release is insufficient
+                    held.clear()
+                    self.assertFalse(keys.pressed())
+                    if profile == launch.client.MUOS_ANDROMEDA_PROFILE:
+                        held.update((311, 312))  # R1 + L2 on Andromeda
+                        self.assertFalse(keys.pressed())
+                        held.clear()
+                    held.add(keys.menu)
+                    self.assertFalse(keys.pressed())
+                    held.add(keys.start)
+                    self.assertTrue(keys.pressed())
+
+    def test_andromeda_ignores_the_hidden_raw_controller(self):
+        with tempfile.TemporaryDirectory() as temp:
+            devices = Path(temp)
+            for event, identifiers in [('event1', ('0019', '0001', '0001')),
+                                       ('event3', ('0006', '756d', '0706'))]:
+                device = devices / event / 'device'
+                (device / 'id').mkdir(parents=True)
+                (device / 'name').write_text('muOS-Keys\n')
+                for name, value in zip(('bustype', 'vendor', 'product'), identifiers):
+                    (device / 'id' / name).write_text(value + '\n')
+            with patch.object(launch, 'Path', return_value=devices), patch.object(launch.os, 'open', return_value=123) as opener:
+                keys = launch.EmergencyKeys(launch.client.MUOS_ANDROMEDA_PROFILE)
+            self.assertEqual(opener.call_args.args[0], '/dev/input/event3')
+            self.assertEqual((keys.menu, keys.start), (316, 315))
 
     def test_frozen_game_and_its_child_die_but_unrelated_process_survives(self):
         # A disposable parent owns/reaps the entire test process tree. This
