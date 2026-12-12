@@ -16,7 +16,7 @@ pub fn repo_root() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("
 /// Allowed top-level folders.
 // vendor/ holds exact upstream dependency sources with focused compatibility
 // patches and their own licenses; it is not another home for product code.
-pub const TOP_LEVEL_DIRS: &[&str] = &["crates", "tools", "docs", "vendor", "extracted", "work", "target", "dist"];
+pub const TOP_LEVEL_DIRS: &[&str] = &["crates", "tools", "docs", "vendor", "packaging", "extracted", "work", "target", "dist"];
 /// Allowed top-level files (besides dotfiles); AGENTS.md is the coding-agent entrypoint.
 pub const TOP_LEVEL_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "README.md", "AGENTS.md", "CHANGELOG.md", "LICENSE"];
 

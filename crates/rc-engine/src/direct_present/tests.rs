@@ -10,10 +10,10 @@ use std::{sync::{mpsc, Arc}, time::Duration};
 fn native_frame_alias_preserves_load_flip_and_capture() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
-    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version1;
     let instance = wgpu::Instance::new(descriptor);
     let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
-    assert!(adapter.get_info().driver_info.starts_with("OpenGL ES 3.2"));
+    assert!(crate::render_compat::is_native_gles(&adapter.get_info().driver_info));
     let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: adapter.limits(), ..default()
     })).unwrap();

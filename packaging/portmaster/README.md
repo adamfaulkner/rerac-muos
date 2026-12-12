@@ -8,7 +8,10 @@ finish before closing; wait for saves before switching off or removing SD2.
 The face buttons follow PlayStation positions: handheld X is Triangle, A is
 Circle, B is Cross, and Y is Square.
 
-The memory card is in `/mnt/sdcard/rerac/port/memcard/`. Ports play uses a fixed
+The memory card is in `/mnt/sdcard/rerac/port/memcard/`. While Ratchet is on
+solid ground, hold **Select** and press **Up** to save a state. Hold **Select**
+and press **Down** to load or **Left/Right** to choose one of three slots.
+Ports play uses a fixed
 fullscreen 640×480 profile with a 4:3 frame, anti-aliasing off, Far detail, Smooth textures,
 the Original HUD, shadows off, audio on and display lift 2. The launcher
 temporarily raises a low screen backlight and restores the muOS setting on exit.

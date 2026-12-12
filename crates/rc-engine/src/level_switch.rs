@@ -8,7 +8,7 @@
 //!   level to go to, Quit Game with −1 (`crate::media_render::request_level_exit` feeds it too).
 //! * [`LevelChange::start_load`] / [`LevelChange::loaded`] / [`LevelChange::swap`]: the loader the transition drives
 //!   (`read_file_entry_with_retry(level)` / `FUN_00257dc8` / the new overlay's `entry`). Every change goes through the
-//!   transition (crate::travel_render); there is no second path.
+//!   transition (crate::travel_render) or the save-state restore below.
 //!
 //! **What a change does** ([`apply_switch`], an exclusive system at the end of the frame the transition asks for it):
 //! 1. The new level was loaded on a worker thread ([`load_bundle`]: the level data, the loader's moby spawn pass with the
@@ -102,6 +102,7 @@ pub struct LevelChange {
     pending: Option<PendingLoad>,
     /// The swap was asked for: done at the end of the frame once the load is ready.
     swap: bool,
+    restore: Option<crate::save_states::Restore>,
 }
 
 struct PendingLoad {
@@ -126,6 +127,16 @@ pub(crate) fn handheld_lifecycle() -> bool {
 }
 
 impl LevelChange {
+    pub(crate) fn start_restore(&mut self, restore: crate::save_states::Restore) -> bool {
+        if self.load.is_some() || self.pending.is_some() { return false; }
+        let index = restore.state.global.level as u32;
+        self.start_load(index, crate::gameplay::level_spawn_save(Some(&restore.state), index));
+        self.restore = Some(restore);
+        true
+    }
+
+    pub(crate) fn restoring(&self) -> bool { self.restore.is_some() }
+
     /// `read_file_entry_with_retry(level)` and the async loader: level `index` loads on a worker thread.
     pub fn start_load(&mut self, index: u32, save: rc_formats::moby_spawn::SpawnSave) {
         if self.load.as_ref().is_some_and(|l| l.index == index)
@@ -243,15 +254,26 @@ fn run_level_startup(world: &mut World) {
 
 /// The swap (module docs).
 fn apply_switch(world: &mut World) {
+    if world.resource::<LevelChange>().restoring() {
+        let mut change = world.resource_mut::<LevelChange>();
+        if !change.loaded() { return; }
+        change.swap();
+    }
     let due = world.get_resource::<LevelChange>().is_some_and(|c| c.swap && c.load.as_ref().is_some_and(|l| l.result.is_some()));
     if !due { return; }
-    let load = world.resource_mut::<LevelChange>().load.take().unwrap();
-    world.resource_mut::<LevelChange>().swap = false;
+    let (load, restore) = {
+        let mut change = world.resource_mut::<LevelChange>();
+        change.swap = false;
+        (change.load.take().unwrap(), change.restore.take())
+    };
     let bundle = match load.result.unwrap() {
         Ok(b) => b,
         Err(e) => {
             // The game has no failure path (the disc read retries forever): the port stays on the old level.
             eprintln!("level switch: level {:02} not loaded ({e:#}); staying on level {:02}", load.index, crate::level_load::level_index());
+            if restore.is_some() {
+                world.resource_mut::<crate::save_states::Controls>().notice("Could not load save state");
+            }
             return;
         }
     };
@@ -271,6 +293,12 @@ fn apply_switch(world: &mut World) {
     world.insert_resource(fog);
     world.insert_resource(spawn);
     world.insert_resource(crate::Level(level));
+    if let Some(restore) = restore {
+        world.insert_resource(crate::gameplay::Persistent(restore.state));
+        world.insert_resource(crate::gameplay::Session(restore.session));
+        world.insert_resource(restore.pose);
+        world.resource_mut::<crate::save_states::Controls>().notice(format!("Loaded state {}", restore.slot + 1));
+    }
     #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
     {
         // Replacing Level and running LevelUnload just dropped the outgoing

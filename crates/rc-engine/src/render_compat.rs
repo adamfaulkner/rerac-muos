@@ -29,7 +29,7 @@ pub struct NativeRenderPlugin;
 
 impl Plugin for NativeRenderPlugin {
     fn build(&self, app: &mut App) {
-        let settings = WgpuSettings { gles3_minor_version: Gles3MinorVersion::Version2, ..default() };
+        let settings = WgpuSettings { gles3_minor_version: Gles3MinorVersion::Version1, ..default() };
         #[cfg(all(feature = "gles", not(target_arch = "wasm32")))]
         let creation = if settings.backends == Some(wgpu::Backends::GL) {
             create_gl_renderer(app, &settings)
@@ -52,7 +52,7 @@ fn create_gl_renderer(app: &App, settings: &WgpuSettings) -> RenderCreation {
     descriptor.backends = wgpu::Backends::GL;
     descriptor.flags = settings.instance_flags;
     descriptor.memory_budget_thresholds = settings.instance_memory_budget_thresholds;
-    descriptor.backend_options.gl.gles_minor_version = Gles3MinorVersion::Version2;
+    descriptor.backend_options.gl.gles_minor_version = settings.gles3_minor_version;
     let instance = wgpu::Instance::new(descriptor);
     // Preserve Bevy's user-facing adapter-selection overrides.
     let force_fallback_adapter = std::env::var("WGPU_FORCE_FALLBACK_ADAPTER")
@@ -65,7 +65,7 @@ fn create_gl_renderer(app: &App, settings: &WgpuSettings) -> RenderCreation {
     let adapter = named.unwrap_or_else(|| {
         bevy::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: settings.power_preference, force_fallback_adapter, compatible_surface: None,
-        })).expect("GL renderer: no suitable adapter (OpenGL ES 3.2 or desktop OpenGL 4.3 required)")
+        })).expect("GL renderer: no suitable adapter (OpenGL ES 3.1 or desktop OpenGL 4.3 required)")
     });
     let info = adapter.get_info();
     info!("{:?}", info);
@@ -223,24 +223,29 @@ impl Plugin for RenderCompatPlugin {
     }
 }
 
-/// wgpu's GL adapter reports GL_VERSION verbatim as driver_info. ES 3.2 alone
+/// wgpu's GL adapter reports GL_VERSION verbatim as driver_info. ES 3.1 alone
 /// guarantees fewer vertex storage blocks than our materials need: six custom
 /// bindings plus Bevy's mesh and visibility buffers require at least eight.
 fn check_gl_requirements(version: &str, storage_buffers: u32) -> Result<(), String> {
     let (number, required) = if let Some(es) = version.strip_prefix("OpenGL ES ") {
-        (es, (3, 2))
+        (es, (3, 1))
     } else { (version, (4, 3)) };
     let mut numbers = number.split('.');
     let major = numbers.next().and_then(|s| s.parse::<u32>().ok());
     let minor = numbers.next().and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
         .and_then(|s| s.parse::<u32>().ok());
     if !matches!((major, minor), (Some(a), Some(b)) if (a, b) >= required) {
-        return Err(format!("OpenGL ES 3.2 (or desktop OpenGL 4.3) is required; driver reports {version:?}"));
+        return Err(format!("OpenGL ES 3.1 (or desktop OpenGL 4.3) is required; driver reports {version:?}"));
     }
     if !cfg!(feature = "vertex-data-textures") && storage_buffers < 8 {
         return Err(format!("at least 8 storage buffers per shader stage are required; adapter exposes {storage_buffers}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn is_native_gles(driver: &str) -> bool {
+    driver.starts_with("OpenGL ES ") && check_gl_requirements(driver, 8).is_ok()
 }
 
 /// Both stages must agree on their varying interface. Call from materials whose
@@ -359,7 +364,7 @@ mod tests {
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all(),
         ).validate(&module).unwrap();
-        let options = glsl::Options { version: glsl::Version::new_gles(320), ..Default::default() };
+        let options = glsl::Options { version: glsl::Version::new_gles(310), ..Default::default() };
         let pipeline = glsl::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: "fragment".into(), multiview: None };
         let mut output = String::new();
         glsl::Writer::new(&mut output, &module, &info, &options, &pipeline, Default::default())
@@ -396,7 +401,7 @@ mod tests {
 
     #[test]
     fn gl_requirements_use_actual_driver_version_and_limits() {
-        for version in ["OpenGL ES 3.2 Mesa 25.3.6", "OpenGL ES 3.2 V@123", "4.3 (Core Profile) Mesa", "4.6.0 NVIDIA"] {
+        for version in ["OpenGL ES 3.1 Mesa 25.3.6", "OpenGL ES 3.2 V@123", "4.3 (Core Profile) Mesa", "4.6.0 NVIDIA"] {
             assert!(super::check_gl_requirements(version, 8).is_ok(), "{version}");
             if cfg!(feature = "vertex-data-textures") {
                 assert!(super::check_gl_requirements(version, 0).is_ok());
@@ -404,8 +409,8 @@ mod tests {
                 assert!(super::check_gl_requirements(version, 7).unwrap_err().contains("storage buffers"));
             }
         }
-        for version in ["OpenGL ES 3.1 Mesa", "OpenGL ES 2.0", "4.2 (Core Profile)", "unknown"] {
-            assert!(super::check_gl_requirements(version, 16).unwrap_err().contains("OpenGL ES 3.2"));
+        for version in ["OpenGL ES 3.0 Mesa", "OpenGL ES 2.0", "4.2 (Core Profile)", "unknown"] {
+            assert!(super::check_gl_requirements(version, 16).unwrap_err().contains("OpenGL ES 3.1"));
         }
     }
 
@@ -483,7 +488,7 @@ mod tests {
                 ).validate(&module).unwrap();
                 for (stage, entry_point) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Fragment, "fragment")] {
                     let options = glsl::Options {
-                        version: if gles { glsl::Version::new_gles(320) } else { glsl::Version::Desktop(450) },
+                        version: if gles { glsl::Version::new_gles(310) } else { glsl::Version::Desktop(450) },
                         ..Default::default()
                     };
                     let pipeline = glsl::PipelineOptions { shader_stage: stage, entry_point: entry_point.into(), multiview: None };

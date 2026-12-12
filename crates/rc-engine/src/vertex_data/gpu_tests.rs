@@ -6,7 +6,7 @@ use bevy::ecs::system::SystemState;
 use bevy::render::renderer::WgpuWrapper;
 
 #[test]
-#[ignore = "requires actual native GLES 3.2; run as a focused xtask test"]
+#[ignore = "requires actual native GLES 3.1+; run as a focused xtask test"]
 fn mesh_vertex_reuse_preserves_updates_and_index_changes() {
     use bevy::mesh::{Indices, MeshVertexBufferLayouts, PrimitiveTopology};
     use bevy::render::mesh::{allocator::{allocate_and_free_meshes, ElementClass, MeshAllocationKey, MeshAllocator, MeshAllocatorSettings}, RenderMesh};
@@ -15,10 +15,10 @@ fn mesh_vertex_reuse_preserves_updates_and_index_changes() {
 
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
-    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version1;
     let instance = wgpu::Instance::new(descriptor);
     let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
-    assert!(adapter.get_info().driver_info.starts_with("OpenGL ES 3.2"));
+    assert!(crate::render_compat::is_native_gles(&adapter.get_info().driver_info));
     let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: adapter.limits(), ..Default::default()
     })).unwrap();
@@ -170,14 +170,14 @@ fn mesh_vertex_reuse_preserves_updates_and_index_changes() {
 }
 
 #[test]
-#[ignore = "requires actual native GLES 3.2; cargo xtask test-handheld vertex-data-gpu"]
+#[ignore = "requires actual native GLES 3.1+; cargo xtask test-handheld vertex-data-gpu"]
 fn retained_hud_float_target_preserves_updates_and_clears_exactly() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
-    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version1;
     let instance = wgpu::Instance::new(descriptor);
     let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
-    assert!(adapter.get_info().driver_info.starts_with("OpenGL ES 3.2"));
+    assert!(crate::render_compat::is_native_gles(&adapter.get_info().driver_info));
     let mut limits = adapter.limits();
     limits.max_storage_buffers_per_shader_stage = 0;
     limits.max_dynamic_storage_buffers_per_pipeline_layout = 0;
@@ -227,22 +227,22 @@ fn retained_hud_float_target_preserves_updates_and_clears_exactly() {
 }
 
 #[test]
-#[ignore = "requires actual native GLES 3.2; cargo xtask test-handheld vertex-data-gpu"]
+#[ignore = "requires actual native GLES 3.1+; cargo xtask test-handheld vertex-data-gpu"]
 fn integer_vertex_words_and_dynamic_updates_are_exact() { check_integer_updates(0); }
 
 #[test]
-#[ignore = "requires actual native GLES 3.2; run as a focused xtask test"]
+#[ignore = "requires actual native GLES 3.1+; run as a focused xtask test"]
 fn rotating_palette_slots_preserve_exact_gpu_words() { check_integer_updates(3); }
 
 fn check_integer_updates(texture_slots: u8) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
-    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version1;
     let instance = wgpu::Instance::new(descriptor);
     let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
     let info = adapter.get_info();
     assert_eq!(info.backend, wgpu::Backend::Gl);
-    assert!(info.driver_info.starts_with("OpenGL ES 3.2"), "{info:?}");
+    assert!(crate::render_compat::is_native_gles(&info.driver_info), "{info:?}");
     println!("integer vertex readback adapter: {info:?}");
     let mut limits = adapter.limits();
     limits.max_storage_buffers_per_shader_stage = 0;
@@ -517,18 +517,18 @@ impl bevy::render::slab_allocator::SlabItem for SlabTestItem {
 }
 
 #[test]
-#[ignore = "requires actual native GLES 3.2; cargo xtask test-handheld vertex-data-gpu"]
+#[ignore = "requires actual native GLES 3.1+; cargo xtask test-handheld vertex-data-gpu"]
 fn slab_node_capacity_spills_without_losing_gpu_data() {
     use bevy::render::slab_allocator::{SlabAllocator, SlabAllocatorSettings};
     assert_eq!(SlabAllocatorSettings::default().max_allocation_nodes, 131_072);
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::GL;
-    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    descriptor.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version1;
     let instance = wgpu::Instance::new(descriptor);
     let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
     let info = adapter.get_info();
     assert_eq!(info.backend, wgpu::Backend::Gl);
-    assert!(info.driver_info.starts_with("OpenGL ES 3.2"), "{info:?}");
+    assert!(crate::render_compat::is_native_gles(&info.driver_info), "{info:?}");
     println!("slab metadata adapter: {info:?}");
     let mut limits = adapter.limits();
     limits.max_storage_buffers_per_shader_stage = 0;

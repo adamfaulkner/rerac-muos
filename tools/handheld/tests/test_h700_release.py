@@ -1,0 +1,149 @@
+"""Regression checks for first-run extraction and the public artifact layout."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'packaging/portmaster'))
+import disc_install
+import package_h700
+
+
+class Screen:
+    def show(self, message, percent):
+        pass
+
+    def cancelled(self):
+        return False
+
+
+class H700InstallTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.inbox = Path(scratch.name)
+        self.iso = self.inbox / 'Owned game.ISO'
+        self.iso.write_text('test image')
+        self.destination = self.inbox / 'player/data/v1-scus-97199'
+        self.log = tempfile.TemporaryFile()
+        self.addCleanup(self.log.close)
+
+    def fake_extractor(self, *, failure=False, game='rac1'):
+        binary = self.inbox / 'fake-extractor'
+        disc = {**disc_install.SUPPORTED_DISC, 'serial': 'SCUS_971.99', 'game': game, 'type': 'disc'}
+        script = f"""#!{sys.executable}
+import pathlib
+import sys
+print({json.dumps(disc)!r}, flush=True)
+if '--out' in sys.argv:
+    root = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])
+    root.mkdir()
+    (root / 'toc.bin').write_text('synthetic')
+    (root / 'extract-info.json').write_text({json.dumps({'data_format': 1, 'disc': 'SCUS_971.99', 'game': game})!r})
+    if {failure!r}:
+        sys.exit(40)
+print('{{"type":"done"}}', flush=True)
+"""
+        binary.write_text(script)
+        binary.chmod(0o755)
+        return binary
+
+    def install(self, binary, *, free=disc_install.MINIMUM_FREE):
+        with patch.object(disc_install.shutil, 'disk_usage', return_value=SimpleNamespace(free=free)):
+            return disc_install.install(binary, self.inbox, self.destination, Screen(), self.log)
+
+    def test_install_then_relaunch_without_iso(self):
+        binary = self.fake_extractor()
+        self.assertEqual(self.install(binary), self.destination)
+        self.assertTrue(disc_install.installed(self.destination))
+        self.iso.unlink()
+        self.assertEqual(self.install(binary), self.destination)
+        self.assertEqual(list(self.destination.parent.glob('.extracting-*')), [])
+
+    def test_missing_extra_and_linked_iso(self):
+        extra = self.inbox / 'another.iso'
+        extra.write_text('test')
+        with self.assertRaisesRegex(disc_install.InstallError, 'one PS2 ISO'):
+            disc_install.select_iso(self.inbox)
+        extra.unlink()
+        self.iso.unlink()
+        with self.assertRaises(disc_install.InstallError):
+            disc_install.select_iso(self.inbox)
+        self.iso.symlink_to(self.inbox / 'elsewhere')
+        with self.assertRaisesRegex(disc_install.InstallError, 'regular file'):
+            disc_install.select_iso(self.inbox)
+
+    def test_low_space_and_failed_extract_preserve_player_files(self):
+        saves = self.inbox / 'player/memcard'
+        saves.mkdir(parents=True)
+        save = saves / 'save0.bin'
+        save.write_text('keep')
+        binary = self.fake_extractor(failure=True)
+        with self.assertRaisesRegex(disc_install.InstallError, '5 GiB'):
+            self.install(binary, free=1)
+        with self.assertRaisesRegex(disc_install.InstallError, 'verification failed'):
+            self.install(binary)
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(save.read_text(), 'keep')
+        self.assertTrue(self.iso.exists())
+
+    def test_other_game_is_rejected(self):
+        binary = self.fake_extractor(game='rac2')
+        with self.assertRaisesRegex(disc_install.InstallError, 'Use the North American'):
+            self.install(binary)
+        self.assertFalse(self.destination.exists())
+
+    def test_remove_only_owned_interrupted_stage(self):
+        parent = self.destination.parent
+        interrupted = parent / '.extracting-interrupted'
+        unrelated = parent / '.extracting-other'
+        interrupted.mkdir(parents=True)
+        unrelated.mkdir()
+        (interrupted / disc_install.STAGING_MARKER).write_bytes(disc_install.STAGING_CONTENT)
+        self.install(self.fake_extractor())
+        self.assertFalse(interrupted.exists())
+        self.assertTrue(unrelated.is_dir())
+
+
+class H700PackageTest(unittest.TestCase):
+    def test_refuses_unaccounted_inputs_and_excludes_the_install_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            stage = scratch / 'stage'
+            (stage / 'bin').mkdir(parents=True)
+            (stage / 'licenses').mkdir()
+            data = bytearray(64)
+            data[:7] = b'\x7fELF\x02\x01\x01'
+            data[16:20] = b'\x03\0\xb7\0'
+            binaries = {}
+            for name in package_h700.BINARY_DESTINATIONS:
+                (stage / 'bin' / name).write_bytes(data)
+                binaries[name] = package_h700.hexdigest(data)
+            notices = {}
+            for name in ('seatd-MIT.txt', 'meshoptimizer-MIT.txt', 'cargo-dependencies.json'):
+                (stage / 'licenses' / name).write_bytes(b'{}')
+                notices[name] = package_h700.hexdigest(b'{}')
+            (stage / 'build.json').write_bytes(package_h700.json_bytes({
+                'target': package_h700.TARGET, 'commit': '0' * 40, 'upstream_base': '1' * 40,
+                'binaries': binaries, 'notices': notices,
+            }))
+            output = scratch / package_h700.NAME
+            stray = stage / 'test.iso'
+            stray.write_bytes(b'synthetic forbidden data')
+            with self.assertRaisesRegex(ValueError, 'unexpected files'):
+                package_h700.assemble(stage, output, '0.1.0-rc.1')
+            self.assertFalse(output.exists())
+            stray.unlink()
+            package_h700.assemble(stage, output, '0.1.0-rc.1')
+            with ZipFile(output) as archive:
+                self.assertIn(package_h700.ENTRY, archive.namelist())
+                metadata = json.loads(archive.read('rerac_h700/port.json'))
+                self.assertFalse(metadata['attr']['rtr'])
+                self.assertEqual(metadata['attr']['runtime'], [package_h700.RUNTIME])
+                self.assertFalse(any(name.endswith(('.iso', '.squashfs')) or '/memcard/' in name
+                                     for name in archive.namelist()))

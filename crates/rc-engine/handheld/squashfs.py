@@ -22,7 +22,7 @@ import struct
 import sys
 import time
 
-from client import PORT_ROOTS
+from client import PORT_ROOTS, PUBLIC_RUNTIME
 from namespaces import Linux, RDONLY, NOSUID, NODEV, identity
 
 
@@ -151,7 +151,8 @@ class LoopLease:
         if not self.image.is_absolute() or any(path.is_symlink() for path in [self.image, *self.image.parents]):
             raise ValueError('Loop image must be an absolute, unlinked path')
         if self.shared_port_runtime:
-            if self.game_release_id is not None or self.image not in [port / 'runtime.squashfs' for port in PORT_ROOTS.values()]:
+            allowed = {PUBLIC_RUNTIME, *(port / 'runtime.squashfs' for port in PORT_ROOTS.values())}
+            if self.game_release_id is not None or self.image not in allowed:
                 raise ValueError('Shared port runtime must use an approved install path')
         elif self.game_release_id is None:
             if self.image.parent != self.output:

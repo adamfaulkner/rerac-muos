@@ -6,6 +6,7 @@ use crate::handheld_suite;
 const PORT_CARDS: &[&str] = &[
     "/mnt/sdcard/rerac/port/memcard",
     "/mnt/mmc/ports/rerac/memcard",
+    "/mnt/sdcard/rerac/player/memcard",
 ];
 pub(crate) const RENDER_HEIGHT: u16 = 480;
 
@@ -88,7 +89,7 @@ mod tests {
 
     #[test]
     fn both_ports_play_and_isolated_suites_select_the_preset() {
-        for card in ["/mnt/sdcard/rerac/port/memcard", "/mnt/mmc/ports/rerac/memcard"] {
+        for &card in PORT_CARDS {
             assert!(uses_ports_preset(false, true, Some(OsStr::new(card))));
             assert!(!uses_ports_preset(false, false, Some(OsStr::new(card))));
         }

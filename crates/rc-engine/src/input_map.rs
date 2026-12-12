@@ -27,6 +27,8 @@ play controls (PS2 pad):  left stick = WASD / arrow keys (Shift: half stick = wa
                           Start/Select, stick clicks L3/R3, d-pad
 engine keys:              Tab = fly camera <-> game camera (the fly camera takes the keys; the pad is neutral) |
                           R = respawn at the level's uid-0 moby | P = print the camera | Esc releases the cursor
+                          F5 = save state | F6 = next state slot | F7 = load state
+                          gamepad: Select + d-pad up/down = save/load state, Select + left/right = change state slot
                           F9 = dump the hero and the mobys near him | F10 = the respawn state (compare with the PCSX2 respawn probe) | N = noclip (dev builds)";
 
 /// A gamepad stick's scale per axis before the byte, clamped (PCSX2's DualShock 2 default, 133 %). A DualShock 2

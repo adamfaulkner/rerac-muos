@@ -287,10 +287,13 @@ impl Plugin for GameplayPlugin {
             .init_resource::<PadFrame>()
             .init_resource::<TickBudget>()
             .init_resource::<CasterOrderPublished>()
+            .init_resource::<crate::save_states::Controls>()
             .add_systems(
                 PreUpdate,
-                (setup, input_map::sample_system, set_budget, keys, route_live_buttons).chain().after(bevy::input::InputSystems).after(input_map::InputPhase::Clear),
+                (setup, input_map::sample_system, set_budget, keys, route_live_buttons, crate::save_states::input)
+                    .chain().after(bevy::input::InputSystems).after(input_map::InputPhase::Clear),
             )
+            .add_systems(Update, crate::save_states::draw_notice)
             .add_systems(FixedUpdate, tick.in_set(GameTick).before(crate::particle_render::tick))
             .add_systems(FixedUpdate, elapsed_frame.after(GameTick).after(crate::menu_render::MenuFrameSet))
             .add_systems(Update, (show_reloaded, debug_dump, respawn_probe))
@@ -1534,7 +1537,7 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<MobyMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
-    travel: Option<Res<crate::travel_render::Travel>>,
+    (travel, resume): (Option<Res<crate::travel_render::Travel>>, Option<Res<crate::save_states::ResumePose>>),
 ) {
     // Once per level (crate::level_switch: a runtime level change runs the set-up again).
     if generation.is_changed() { *done = false; }
@@ -1581,6 +1584,12 @@ fn setup(
         }
     }
     let spawn_moby = table.mobys[hero_id].clone();
+    if let Some(resume) = resume {
+        let m = &mut table.mobys[hero_id];
+        m.position[..3].copy_from_slice(&resume.pos);
+        m.rotation[2] = resume.yaw;
+        commands.remove_resource::<crate::save_states::ResumePose>();
+    }
     let opts = state.as_ref().map(|s| s.0.options());
     let options = opts.map_or(GameOptions::default(), |o| o.game_options());
     // srand(1234), hero init (ground snap, mode 2, the fidget-timer draw), the camera behind him.
@@ -2651,7 +2660,7 @@ type MainCamera<'w, 's> = Query<'w, 's, &'static Transform, (With<Camera3d>, Wit
 fn tick(
     play: Option<ResMut<Play>>,
     (level, shadow_settings): (Res<crate::Level>, Option<Res<ShadowSettings>>),
-    (pad, mut buttons): (Res<PadFrame>, ResMut<TickButtons>),
+    (pad, mut buttons, change): (Res<PadFrame>, ResMut<TickButtons>, Res<crate::level_switch::LevelChange>),
     (script, suite): (Res<PlayScript>, Option<Res<crate::handheld_suite::Driver>>),
     source: Res<CameraSource>,
     mut budget: ResMut<TickBudget>,
@@ -2668,6 +2677,7 @@ fn tick(
 ) {
     let _system_time = crate::performance::system_scope("gameplay.tick");
     let Some(mut play) = play else { return };
+    if change.restoring() { return; }
     if suite.as_ref().is_some_and(|driver| driver.transitioning) { return; }
     // Mode 5's world frames (crate::interact_render: substates 0 / 2) run one tick in the scene form.
     let world_frame = mode.as_ref().is_some_and(|m| !m.state.mode.advances_tick() && m.world_tick);
@@ -2754,6 +2764,7 @@ fn tick(
             None => PadInput::neutral(),
         }
     };
+    let input = crate::save_states::game_pad(input);
     // Dev builds: the noclip takes the pad (the tick sees it neutral; noclip_step moves the hero after it).
     let noclip_pad = p.noclip.map(|_| input);
     let input = if noclip_pad.is_some() { PadInput::neutral() } else { input };

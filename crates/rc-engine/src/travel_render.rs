@@ -234,7 +234,7 @@ impl Plugin for TravelPlugin {
             .add_systems(FixedUpdate, pre_tick.before(GameTick).after(crate::scene_render::SceneFrameSet))
             .add_systems(FixedUpdate, post_tick.after(GameTick).after(crate::scene_render::actor_mobys).before(crate::menu_render::MenuFrameSet))
             .add_systems(Update, hud_layer.after(MenuPrims).before(HudBuild))
-            .add_systems(PostUpdate, (upload_actors.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate), view_layers))
+            .add_systems(PostUpdate, (upload_actors, view_layers).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, force_hidden.after(moby_render::update_moby_occlusion).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
         // A bounded lab-only shortcut to exercise a real level transition
         // without replaying the opening. Never enable it with a writable card.
@@ -1360,11 +1360,14 @@ type MainCams<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera, Option<&'sta
 /// The world view replaced by the transition's ([`TRAVEL_LAYER`], cleared to black; the sky camera off), and back.
 pub(crate) fn view_layers(
     mut t: ResMut<Travel>,
+    change: Option<Res<LevelChange>>,
     mut commands: Commands,
     mut main: MainCams,
     mut sky: Query<(&mut Camera, &mut RenderLayers), With<crate::sky_render::SkyCamera>>,
 ) {
-    let want = t.blanked();
+    // Keep the outgoing frame free of world draws while the restore replaces
+    // its meshes at the end of this frame, after visibility ran.
+    let want = t.blanked() || change.is_some_and(|change| change.restoring());
     if want == t.blanked_now { return; }
     t.blanked_now = want;
     for (e, mut cam, _) in &mut main {

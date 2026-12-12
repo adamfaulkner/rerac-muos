@@ -95,6 +95,7 @@ mod rac2;
 mod rac2_level;
 mod rac2_play;
 mod saves;
+mod save_states;
 mod scene_render;
 mod sea_render;
 mod screen_canvas;

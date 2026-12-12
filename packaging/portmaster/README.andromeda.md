@@ -11,6 +11,9 @@ This private port targets MustardOS 2606.0 Andromeda with ReRAC on SD1.
 B is Cross, A is Circle, Y is Square, and X is Triangle. Hold **Start + Select**
 for two seconds for a save-aware exit. **M + Start** is the immediate force quit.
 The memory card lives in `SD1/ports/rerac/memcard/`.
+While Ratchet is on solid ground, hold **Select** and press **Up** to save a
+state. Hold **Select** and press **Down** to load or **Left/Right** to choose
+one of three slots.
 
 The compiled Ports preset uses fullscreen 640×480 at 4:3, AA off, Far detail,
 Smooth textures, original HUD, shadows off, audio on, and display lift 2.

@@ -85,13 +85,15 @@ pub fn configure(_fixed_ports_play: bool) {
             fields.get(1) == Some(&"/mnt/sdcard") && fields.get(3).is_some_and(|v| v.split(',').any(|v| v == "rw"))
         }))
     {
-        for (key, path) in [
-            ("WGPU_GLES_PROGRAM_CACHE_DIR", "/mnt/sdcard/rerac/cache/gl-programs-v1"),
-            ("RC_RELOCATION_CACHE_DIR", "/mnt/sdcard/rerac/cache/overlay-queries-v1"),
+        let public_port = std::env::var("RC_SAVE_DIR").as_deref() == Ok("/mnt/sdcard/rerac/player/memcard");
+        let base = if public_port { "/mnt/sdcard/rerac/player/cache" } else { "/mnt/sdcard/rerac/cache" };
+        for (key, directory) in [
+            ("WGPU_GLES_PROGRAM_CACHE_DIR", "gl-programs-v1"),
+            ("RC_RELOCATION_CACHE_DIR", "overlay-queries-v1"),
         ] {
             if std::env::var_os(key).is_none() {
                 // Called once before worker threads. Explicit overrides win.
-                unsafe { std::env::set_var(key, path); }
+                unsafe { std::env::set_var(key, std::path::Path::new(base).join(directory)); }
             }
         }
     }

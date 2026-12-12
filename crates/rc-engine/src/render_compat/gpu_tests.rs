@@ -15,17 +15,17 @@ fn read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires native OpenGL ES 3.2; run through xtask on the GPU devcontainer"]
+#[ignore = "requires native OpenGL ES 3.1+; run through xtask on the GPU devcontainer"]
 fn native_gles_upload_ranges() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::GL;
     desc.flags = wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION;
-    desc.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version2;
+    desc.backend_options.gl.gles_minor_version = wgpu::Gles3MinorVersion::Version1;
     let instance = wgpu::Instance::new(desc);
     let adapter = bevy::tasks::block_on(instance.request_adapter(&Default::default())).unwrap();
     let info = adapter.get_info();
     assert_eq!(info.backend, wgpu::Backend::Gl);
-    assert!(info.driver_info.starts_with("OpenGL ES 3.2"), "{info:?}");
+    assert!(super::is_native_gles(&info.driver_info), "{info:?}");
     println!("upload regression adapter: {info:?}");
     let (device, queue) = bevy::tasks::block_on(adapter.request_device(&Default::default())).unwrap();
 

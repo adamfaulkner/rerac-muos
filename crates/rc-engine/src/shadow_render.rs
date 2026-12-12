@@ -384,6 +384,7 @@ struct ShadowPipelines {
     volume_shader: Handle<Shader>,
     resolve_shader: Handle<Shader>,
     fullscreen: VertexState,
+    per_sample: bool,
     ids: std::sync::Mutex<HashMap<(u8, u32, TextureFormat), CachedRenderPipelineId>>,
 }
 
@@ -391,7 +392,11 @@ struct ShadowPipelines {
 #[derive(Component)]
 struct ShadowCount(CachedTexture);
 
-fn init_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
+fn init_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>, adapter: Res<bevy::render::renderer::RenderAdapter>) {
+    let per_sample = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING);
+    if !per_sample {
+        info!("shadows: multisampled resolve uses pixel coverage");
+    }
     commands.insert_resource(ShadowPipelines {
         view_layout: BindGroupLayoutDescriptor::new("shadow volume view", &BindGroupLayoutEntries::single(ShaderStages::VERTEX, uniform_buffer::<Mat4>(false))),
         count_layout: [
@@ -404,6 +409,7 @@ fn init_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: 
         volume_shader: assets.load("shaders/shadow_volume.wgsl"),
         resolve_shader: assets.load("shaders/shadow_resolve.wgsl"),
         fullscreen: fullscreen.to_vertex_state(),
+        per_sample,
         ids: Default::default(),
     });
 }
@@ -453,7 +459,12 @@ impl ShadowPipelines {
                 })
             } else {
                 let ms = samples > 1;
-                let shader_defs: Vec<ShaderDefVal> = if ms { vec!["MULTISAMPLED".into()] } else { vec![] };
+                let mut shader_defs: Vec<ShaderDefVal> = if ms { vec!["MULTISAMPLED".into()] } else { vec![] };
+                if ms && self.per_sample {
+                    shader_defs.push("PER_SAMPLE".into());
+                } else if ms {
+                    shader_defs.push(ShaderDefVal::UInt("SHADOW_SAMPLES".into(), samples));
+                }
                 // Darken: dst·K (Zero / Src), alpha kept; debug: replace.
                 let blend = if kind == DARKEN {
                     Some(BlendState {

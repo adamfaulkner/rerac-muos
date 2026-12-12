@@ -70,6 +70,9 @@ def validate(request):
     interactive = request.get('interactive', False)
     if type(interactive) is not bool:
         raise ValueError('Invalid interactive mode')
+    public = request.get('public_port', False)
+    if type(public) is not bool or public and (not interactive or reuse or request.get('platform_profile') != client.MUOS_PROFILE):
+        raise ValueError('The public port requires the supported interactive muOS profile and verified inputs')
     maximum_deadline = 300 if request.get('game') is not None else 120
     if isinstance(request.get('game'), dict) and 'performance' in request['game']:
         maximum_deadline += client.validate_performance(request['game']['performance'])['seconds']
@@ -86,16 +89,16 @@ def validate(request):
     if not root.is_absolute() or not root.is_dir() or any(path.is_symlink() for path in [root, *root.parents]):
         raise ValueError('Presentation root must be an existing owned absolute directory')
     port_profile = request.get('platform_profile') if interactive else None
-    port = client.PORT_ROOTS[port_profile or client.MUOS_PROFILE]
+    port = client.PUBLIC_PLAYER if public else client.PORT_ROOTS[port_profile or client.MUOS_PROFILE]
     if interactive and (root.parent != port / 'sessions'
                         or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9]+', root.name)
                         or request.get('brightness') not in ('0', '1', '2')
-                        or request.get('game') is None or not reuse):
+                        or request.get('game') is None or not (reuse or public)):
         raise ValueError('Interactive sessions require the installed port and recorded inputs')
     if request.get('game') is not None:
         if not request['graphics'] or request.get('shell') != 'desktop' or (not interactive and request.get('memory_limit_bytes') is None):
             raise ValueError('Game capture requires graphics, desktop shell and a memory ceiling')
-        client.validate_game(request['game'], root, request['arguments'], port_profile=port_profile)
+        client.validate_game(request['game'], root, request['arguments'], port_profile=port_profile, public=public)
     training = request.get('game', {}).get('performance', {}).get('pgo_training') is True if isinstance(request.get('game'), dict) else False
     directory = request.get('pgo_directory')
     if training:
@@ -107,8 +110,15 @@ def validate(request):
     if not isinstance(request.get('allowed_frontends'), list) or not 1 <= len(request['allowed_frontends']) <= 16 or not all(isinstance(value, str) and value for value in request['allowed_frontends']):
         raise ValueError('Explicit frontend allowances are required')
     image = regular(request['image'], request['image_sha256'], verify_content=not reuse)
-    if image.parent != root and not (interactive and image == port / 'runtime.squashfs'):
+    expected_image = client.PUBLIC_RUNTIME if public else port / 'runtime.squashfs'
+    if (public and image != expected_image) or (image.parent != root and not (interactive and image == expected_image)):
         raise ValueError('Runtime image must be the unique copy directly in the owned run')
+    if public:
+        expected = {'executable': client.PUBLIC_INSTALL / 'engine/rerac.aarch64',
+                    'seatd': client.PUBLIC_INSTALL / 'bridge/seatd.aarch64',
+                    'module': client.PUBLIC_CONTROL / 'mod_muOS.txt'}
+        if any(Path(request[key]) != path for key, path in expected.items()):
+            raise ValueError('The public port requires installed engine, bridge and PortMaster paths')
     for key in ['executable', 'seatd', 'module']:
         path = regular(request[key], request[key + '_sha256'], verify_content=not (reuse and key == 'executable'))
         if key != 'module' and not os.access(path, os.X_OK):
@@ -296,7 +306,8 @@ def worker(request, device, memory_directory=None):
                 os.close(pgo_fd)
         interactive = request.get('interactive', False)
         port_profile = request.get('platform_profile') if interactive else None
-        dataset = client.mount_game(request['game'], root, request['arguments'], context, port_profile=port_profile) if request.get('game') is not None else None
+        public = request.get('public_port', False)
+        dataset = client.mount_game(request['game'], root, request['arguments'], context, port_profile=port_profile, public=public) if request.get('game') is not None else None
         shader_override = mount_fixed_tie_diagnostic(request, root, context)
         weston.resources(bundle)
         shell = request.get('shell', 'kiosk')
@@ -314,7 +325,7 @@ def worker(request, device, memory_directory=None):
                     raise RuntimeError('Framebuffer pacing requires the owned EGL cleanup runtime')
                 application_env['LD_PRELOAD'] = str(PAN_LIBRARY.resolve()) + ':' + application_env['LD_PRELOAD']
             if dataset is not None:
-                application_env.update(client.play_environment(request['game'], root, request['brightness'], port_profile) if interactive else client.game_environment(request['game'], root))
+                application_env.update(client.play_environment(request['game'], root, request['brightness'], port_profile, public=public) if interactive else client.game_environment(request['game'], root))
             if request.get('pgo_directory') is not None:
                 application_env['LLVM_PROFILE_FILE'] = '/tmp/rr-pgo/game.profraw'
             arguments = [request['executable'], *request['arguments']]
@@ -326,7 +337,7 @@ def worker(request, device, memory_directory=None):
                     keys = EmergencyKeys(profile)
                     # The Andromeda build keeps Start + Select as its save-aware fallback.
                     application_env['RC_HANDHELD_EXIT_CHORD'] = (
-                        'fallback' if profile == client.MUOS_ANDROMEDA_PROFILE else '0')
+                        'fallback' if public or profile == client.MUOS_ANDROMEDA_PROFILE else '0')
                 record(root / 'client-command.json', {'argv': arguments, 'display': display, 'graphics': request['graphics'], 'environment': {key: value for key, value in application_env.items() if key.startswith(('RC_', 'WGPU_', 'CRUSTY_', 'SDL_', 'XDG_', 'PIPEWIRE_')) or key in ['HOME', 'TMPDIR', 'LD_LIBRARY_PATH', 'LD_PRELOAD', 'DISPLAY', 'WAYLAND_DISPLAY', 'LC_ALL', 'XLOCALEDIR', 'RUST_LOG']}})
                 with (root / 'client.log').open('xb') as log:
                     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

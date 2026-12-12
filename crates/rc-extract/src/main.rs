@@ -12,7 +12,7 @@ use std::time::Instant;
 const USAGE: &str = "\
 usage:
   rerac-extract identify --iso <image> [--json]
-  rerac-extract extract  --iso <image> --out <data dir> [--ntsc-only] [--json]   (ends with prepare)
+  rerac-extract extract  --iso <image> --out <data dir> [--ntsc-only] [--archive-only] [--json]
   rerac-extract verify   --out <data dir> [--json]
   rerac-extract prepare  --out <data dir> [--json]   (build the engine cache <data dir>/cache/v1 from the archive)
   rerac-extract export   --out <data dir> [--to <dir>] [--what <kinds>] [--level NN] [--json]
@@ -21,6 +21,7 @@ usage:
 options:
   --json          JSON lines on stdout (launcher mode; docs/plan/launcher_contract.md)
   --ntsc-only     skip the PAL copies (PAL FMVs, PAL scenes, gameplay_pal, PAL credits)
+  --archive-only  skip preparing the optional engine cache
   --threads <n>   copy/hash/export workers (default 4)
   --what <kinds>  export: comma list of textures, audio, models, levels, collision, text, or all
   --level NN      export: only this level (no global data)
@@ -41,12 +42,13 @@ struct Args {
     level: Option<u32>,
     json: bool,
     ntsc_only: bool,
+    archive_only: bool,
     threads: usize,
 }
 
 /// Parses `argv[1..]`. `env_iso` is `RC_ISO`. Errors are the message after `usage: `.
 fn parse_args(argv: &[OsString], env_iso: Option<OsString>) -> Result<Args, String> {
-    let mut a = Args { cmd: Cmd::Help, iso: None, out: None, output: None, to: None, what: Kinds::ALL, level: None, json: false, ntsc_only: false, threads: DEFAULT_THREADS };
+    let mut a = Args { cmd: Cmd::Help, iso: None, out: None, output: None, to: None, what: Kinds::ALL, level: None, json: false, ntsc_only: false, archive_only: false, threads: DEFAULT_THREADS };
     let mut it = argv.iter();
     let Some(first) = it.next() else { return Err("no command".into()) };
     a.cmd = match first.to_str() {
@@ -88,6 +90,7 @@ fn parse_args(argv: &[OsString], env_iso: Option<OsString>) -> Result<Args, Stri
             }
             "--json" if inline.is_none() => a.json = true,
             "--ntsc-only" if inline.is_none() => a.ntsc_only = true,
+            "--archive-only" if inline.is_none() => a.archive_only = true,
             "--help" | "-h" => { a.cmd = Cmd::Help; return Ok(a) }
             _ => return Err(format!("unknown option {s}")),
         }
@@ -102,6 +105,7 @@ fn parse_args(argv: &[OsString], env_iso: Option<OsString>) -> Result<Args, Stri
         Cmd::Help | Cmd::Version => {}
     }
     if a.ntsc_only && a.cmd != Cmd::Extract { return Err("--ntsc-only applies to extract only".into()); }
+    if a.archive_only && a.cmd != Cmd::Extract { return Err("--archive-only applies to extract only".into()); }
     if a.cmd != Cmd::Export && (a.to.is_some() || a.level.is_some() || a.what != Kinds::ALL) { return Err("--to, --what and --level apply to export only".into()); }
     Ok(a)
 }
@@ -200,7 +204,7 @@ fn run(a: &Args, emit: &mut dyn FnMut(Event)) -> Result<String, Error> {
             Ok(String::new())
         }
         Cmd::Extract => {
-            let opts = Options { ntsc_only: a.ntsc_only, threads: a.threads, cancel: None };
+            let opts = Options { ntsc_only: a.ntsc_only, archive_only: a.archive_only, threads: a.threads, cancel: None };
             let (_, s) = extract::extract(a.iso.as_ref().unwrap(), a.out.as_ref().unwrap(), BUILDS, &opts, emit)?;
             let secs = t0.elapsed().as_secs_f64();
             Ok(format!("extracted {} files, {:.1} MiB in {secs:.1} s ({:.0} MiB/s); the disc image is no longer needed", s.files, mib(s.bytes), mib(s.bytes) / secs.max(1e-3)))
@@ -240,6 +244,8 @@ mod tests {
 
     #[test]
     fn parses_the_contract_command_lines() {
+        assert!(args(&["extract", "--iso", "disc.iso", "--out", "data", "--archive-only"]).unwrap().archive_only);
+        assert!(args(&["prepare", "--out", "/data", "--archive-only"]).is_err());
         let a = args(&["identify", "--iso", "/x/My Disc.iso", "--json"]).unwrap();
         assert_eq!((a.cmd, a.iso.as_deref(), a.json), (Cmd::Identify, Some(std::path::Path::new("/x/My Disc.iso")), true));
         let a = args(&["extract", "--iso", "d.iso", "--out", "/data", "--ntsc-only", "--json"]).unwrap();

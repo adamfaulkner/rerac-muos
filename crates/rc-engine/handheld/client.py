@@ -13,6 +13,12 @@ MUOS_PROFILE = 'rg40xx-h/muos-2601.0'
 MUOS_ANDROMEDA_PROFILE = 'rg35xx-h/muos-2606.0'
 PORT_ROOTS = {MUOS_PROFILE: Path('/mnt/sdcard/rerac/port'),
               MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc/ports/rerac')}
+PUBLIC_CARD = Path('/mnt/sdcard')
+PUBLIC_INSTALL = PUBLIC_CARD / 'ports/rerac_h700'
+PUBLIC_PLAYER = PUBLIC_CARD / 'rerac/player'
+PUBLIC_DATA = PUBLIC_PLAYER / 'data/v1-scus-97199'
+PUBLIC_CONTROL = Path('/mnt/mmc/MUOS/PortMaster')
+PUBLIC_RUNTIME = PUBLIC_CONTROL / 'libs/weston_pkg_0.2.squashfs'
 # Distilled from the pinned muOS controller row and observed evdev capabilities.
 # SDL lists keyboard keys before BTN_*; gilrs-core 0.6.8 lists BTN_* first.
 # The firmware row also contains volume keys that gilrs 0.11.2 cannot parse.
@@ -101,12 +107,12 @@ def validate_performance(value):
     return value
 
 
-def validate_game(game, root, arguments, *, port_profile=None):
+def validate_game(game, root, arguments, *, port_profile=None, public=False):
     """Only a typed capture workload may add game switches to the client."""
     loose_data = port_profile == MUOS_ANDROMEDA_PROFILE
     fields = {'dataset', 'level'}
     identified = fields | {'dataset_id', 'receipt_sha256'}
-    allowed_fields = (fields, identified) if loose_data else (identified,)
+    allowed_fields = (fields,) if public else (fields, identified) if loose_data else (identified,)
     if not isinstance(game, dict) or set(game) - {'performance'} not in allowed_fields:
         raise ValueError('Invalid typed game capture configuration')
     if 'performance' in game:
@@ -131,7 +137,12 @@ def validate_game(game, root, arguments, *, port_profile=None):
     if any(game.get('performance', {}).get(name) for name in ('suppress_tie_raster', 'suppress_tie_vertices', 'position_only_tie', 'clip_tie_depth', 'fixed_tie_mip', 'approx_tie_fog')) and (game['level'] != 16 or game['performance'].get('omit_ties')):
         raise ValueError('Fixed-tie raster diagnostic requires Kalebo with ties enabled')
     dataset = Path(game['dataset'])
-    expected = PORT_ROOTS[port_profile] / 'gamedata' if loose_data else DATASETS / ('sha256-' + game['dataset_id'])
+    if public:
+        expected = PUBLIC_DATA
+    elif loose_data:
+        expected = PORT_ROOTS[port_profile] / 'gamedata'
+    else:
+        expected = DATASETS / ('sha256-' + game['dataset_id'])
     if dataset != expected or not dataset.is_dir() or any(path.is_symlink() for path in [dataset, *dataset.parents]):
         raise ValueError(f'Game data must use the approved directory {expected}')
     capture = Path(root) / 'frame.png'
@@ -140,10 +151,10 @@ def validate_game(game, root, arguments, *, port_profile=None):
     return dataset
 
 
-def mount_game(game, root, arguments, context, *, port_profile=None):
+def mount_game(game, root, arguments, context, *, port_profile=None, public=False):
     """Change only the new worker's mount view; the shared card stays writable."""
     namespaces.require_worker(context)
-    dataset = validate_game(game, root, arguments, port_profile=port_profile)
+    dataset = validate_game(game, root, arguments, port_profile=port_profile, public=public)
     linux = namespaces.Linux()
     linux.mount(dataset, dataset, flags=namespaces.BIND | namespaces.REC)
     namespaces.readonly_tree(linux, dataset)
@@ -452,7 +463,7 @@ def game_environment(game, root):
     return env
 
 
-def play_environment(game, root, brightness, profile=None):
+def play_environment(game, root, brightness, profile=None, *, public=False):
     """Interactive session with persistent card and settings paths."""
     if brightness not in ('0', '1', '2'):
         raise ValueError('Brightness must be 0, 1 or 2')
@@ -464,7 +475,7 @@ def play_environment(game, root, brightness, profile=None):
                  'RC_SCREENSHOT_FRAME', 'RC_CAPTURE_WINDOW', 'RC_RESOLUTION',
                  'RC_ASPECT', 'RC_GFX_ANTI_ALIASING', 'WGPU_GLES_TIMINGS'):
         env.pop(name, None)
-    port = PORT_ROOTS[profile or MUOS_PROFILE]
+    port = PUBLIC_PLAYER if public else PORT_ROOTS[profile or MUOS_PROFILE]
     env.update(RC_SETTINGS_FILE=str(port / 'settings.toml'),
                RC_SAVE_DIR=str(port / 'memcard'),
                RC_AUDIO='1', RC_HANDHELD_EXIT_CHORD='1',
