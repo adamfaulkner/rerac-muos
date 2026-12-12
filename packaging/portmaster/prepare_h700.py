@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -65,6 +64,8 @@ def gather_cargo_notices(stage, ids):
                 files.append(path)
         notices = []
         for index, path in enumerate(files):
+            if not path.resolve().is_relative_to(crate.resolve()):
+                raise ValueError(f'License path leaves the published crate: {package["name"]}')
             data = path.read_bytes()
             data.decode('utf-8')
             name = f'{package["name"]}-{package["version"]}-{index + 1}.txt'
