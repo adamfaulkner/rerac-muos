@@ -107,6 +107,10 @@ def assemble(stage, output, version):
             raise ValueError(f'Invalid notice file or hash mismatch for {name}')
         add(f'{PORT}/licenses/{name}', data)
     add(f'{PORT}/licenses/ReRAC-ISC.txt', read_file(ROOT / 'LICENSE'))
+    fira_notice = read_file(HERE / 'licenses/FiraMono-OFL.txt')
+    if hexdigest(fira_notice) != '587dd9548304fd421cd254f7550bd101c1250ffc95417f2f7f92d55b44ecbe53':
+        raise ValueError('The embedded Fira Mono attribution differs from the pinned Bevy notice')
+    add(f'{PORT}/licenses/FiraMono-OFL.txt', fira_notice)
 
     add(ENTRY, read_file(HERE / ENTRY), 0o755)
     for name in ('rerac_h700.py', 'disc_install.py', 'install_screen.py', 'README.h700.md', 'gameinfo.h700.xml'):

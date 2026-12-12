@@ -14,4 +14,6 @@ podman exec rerac-handheld-device cargo xtask test-handheld harness
 
 The ZIP contains the engine, extractor, launchers, bridge, shader sources, notices and PortMaster metadata. The build reports the Cargo dependencies which compiled for the two binaries. Review that inventory and embedded resources for license obligations before distributing the ZIP. Westonpack and the OS libraries come from the handheld.
 
+The engine links Bevy's subset of Fira Mono. Its notice matches the file shipped by the Bevy 0.19.1 source revision. [Fira Mono license in Bevy](https://github.com/bevyengine/bevy/blob/b56fc29d3016e641754765244b5ba3f9cc504671/assets/fonts/FiraMono-LICENSE).
+
 Use the [player guide](README.h700.md) for clean-card tests. Keep candidate archives private until the exact package passes the rights and device checks.
