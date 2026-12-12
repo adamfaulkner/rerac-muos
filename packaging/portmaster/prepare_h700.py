@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 
-from package_h700 import ROOT, TARGET, hexdigest, json_bytes, read_file
+from package_h700 import HERE, ROOT, TARGET, hexdigest, json_bytes, read_file
 
 
 FEATURES = 'rc-engine/vertex-data-textures,rc-engine/native-math'
@@ -47,6 +47,8 @@ def gather_cargo_notices(stage, ids):
     metadata = json.loads(command('cargo', 'metadata', '--locked', '--format-version=1',
                                   '--filter-platform', TARGET, '--features', FEATURES))
     packages = {entry['id']: entry for entry in metadata['packages']}
+    supplements = HERE / 'licenses/dependencies'
+    supplemental_sources = json.loads(read_file(supplements / 'sources.json'))
     inventory = []
     for package_id in sorted(ids):
         package = packages[package_id]
@@ -71,6 +73,19 @@ def gather_cargo_notices(stage, ids):
             name = f'{package["name"]}-{package["version"]}-{index + 1}.txt'
             (stage / 'licenses' / name).write_bytes(data)
             notices.append({'asset': name, 'original_name': path.name})
+        for notice in supplemental_sources.get(package['name'], []):
+            filename = notice['file']
+            if Path(filename).name != filename or not filename.startswith(f'{package["name"]}-{package["version"]}-'):
+                raise ValueError(f'Upstream license inventory needs an update for {package["name"]}')
+            data = read_file(supplements / filename)
+            if hexdigest(data) != notice['sha256']:
+                raise ValueError(f'Upstream notice changed: {filename}')
+            asset = f'upstream-{filename}'
+            (stage / 'licenses' / asset).write_bytes(data)
+            record = {'asset': asset, 'source': notice['url']}
+            if 'declaration' in notice:
+                record['declaration'] = notice['declaration']
+            notices.append(record)
         inventory.append({
             'package': package['name'], 'version': package['version'],
             'license': package['license'], 'repository': package['repository'],

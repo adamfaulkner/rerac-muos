@@ -16,4 +16,6 @@ The ZIP contains the engine, extractor, launchers, bridge, shader sources, notic
 
 The engine links Bevy's subset of Fira Mono. Its notice matches the file shipped by the Bevy 0.19.1 source revision. [Fira Mono license in Bevy](https://github.com/bevyengine/bevy/blob/b56fc29d3016e641754765244b5ba3f9cc504671/assets/fonts/FiraMono-LICENSE).
 
+The crate archives for some dependencies carry license declarations in their metadata. The [supplemental notices](licenses/dependencies/sources.json) record the exact upstream license files or the canonical texts for those declarations.
+
 Use the [player guide](README.h700.md) for clean-card tests. Keep candidate archives private until the exact package passes the rights and device checks.
