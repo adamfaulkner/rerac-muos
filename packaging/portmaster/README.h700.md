@@ -2,17 +2,16 @@
 
 This unofficial handheld port is based on [ReRAC](https://github.com/re-rac/rerac). It requires your own copy of the original North American Ratchet & Clank PlayStation 2 disc, SCUS-97199 v1.00. The supported input is a plain ISO. See [ReRAC's disc guide](https://re-rac.github.io/docs/supported-versions/) for supported builds.
 
-The package uses PortMaster and the AArch64 Westonpack 0.2 runtime. The public installation procedure is pending hardware validation.
+The package uses PortMaster and the AArch64 Westonpack 0.2 runtime.
 
 | Handheld | muOS | Port and game data card |
 |---|---|---|
-| RG40XX H | 2601.0 Jacaranda | SD2 |
-| RG40XX H | 2606.0 Andromeda | SD2 |
 | RG35XX H | 2606.0 Andromeda | SD1 |
+| RG40XX H | 2606.0 Andromeda | SD2 |
 
 1. Start with about 10 GiB free on the card listed above. Place the unopened `rerac.zip` in PortMaster's autoinstall directory. The path is `ports/autoinstall/` on the games card or `MUOS/PortMaster/autoinstall/` on older installations.
 2. Create `rerac/` at the root of that card and copy one plain `.iso` there.
-3. Open PortMaster and let it install the package. Then launch **ReRAC** from **Explore Content → Ports**. Keep the handheld powered on while it reads and installs the disc. After a successful install, the ISO is optional for future launches.
+3. Open PortMaster and let it install the package. Then launch **ReRAC** from **Explore Content → Ports**. Keep the handheld powered on while it reads and installs the disc. Extraction took about nine minutes on the tested handheld. After a successful install, the ISO is optional for future launches.
 
 For offline installation, get AArch64 Westonpack 0.2 from [PortMaster's runtime list](https://portmaster.games/installation/runtimes/) and place it in `MUOS/PortMaster/libs/` on the PortMaster card before launching.
 

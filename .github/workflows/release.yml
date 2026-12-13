@@ -96,8 +96,8 @@ jobs:
   release:
     name: Publish release
     needs: build
-    # Runs even when the untested Windows build failed; the check below decides.
-    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
+    # Upstream publishes the desktop packages. This fork releases its PortMaster package separately.
+    if: ${{ github.repository == 're-rac/rerac' && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

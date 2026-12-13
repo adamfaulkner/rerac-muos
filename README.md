@@ -12,11 +12,25 @@
   <a href="https://github.com/re-rac/rerac-launcher">Launcher</a>
 </p>
 
+## Play on muOS
+
+Download [ReRAC 0.1.0](https://github.com/adamfaulkner/rerac-muos/releases/tag/muos-0.1.0) and follow the
+[PortMaster installation guide](packaging/portmaster/README.h700.md). You supply a plain ISO of your own
+North American Ratchet & Clank PS2 disc, **SCUS-97199 v1.00**.
+
+The release reached the title screen on the **RG35XX H (SD1)** and **RG40XX H (SD2)** with
+muOS 2606.0 Andromeda. On the RG35XX H, PortMaster autoinstalled the ZIP and fetched Westonpack 0.2,
+and ReRAC relaunched with the ISO set aside. First-run extraction took about nine minutes.
+The tests recorded audio buffer underruns.
+
+See the [handheld build guide](packaging/portmaster/BUILD.h700.md) to build the package and
+[maintaining the port](MAINTAINING.md) for upstream ancestry and individual fixes.
+
 ## Please read first
 
 > [!IMPORTANT]
-> This repository is for developing ReRAC, not for playing it. Players will install and run the game through the
-> ReRAC Launcher, which has not been released yet. Follow the project at [re-rac.github.io](https://re-rac.github.io).
+> For upstream desktop development and news about the ReRAC Launcher, see
+> [re-rac.github.io](https://re-rac.github.io).
 
 > [!WARNING]
 > You need your own copy of the game: no game assets are included here. ReRAC currently supports one disc, listed on
