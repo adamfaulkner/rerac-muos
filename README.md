@@ -14,9 +14,11 @@
 
 ## Play on muOS
 
-Download [ReRAC 0.1.0](https://github.com/adamfaulkner/rerac-muos/releases/tag/muos-0.1.0) and follow the
-[PortMaster installation guide](packaging/portmaster/README.h700.md). You supply a plain ISO of your own
-North American Ratchet & Clank PS2 disc, **SCUS-97199 v1.00**.
+Add the [ReRAC source in PortMaster](packaging/portmaster/README.h700.md#install-and-update-over-wi-fi)
+to install and update over Wi-Fi. For a manual install, download `rerac.zip` from
+[GitHub Releases](https://github.com/adamfaulkner/rerac-muos/releases) and follow the
+[autoinstall instructions](packaging/portmaster/README.h700.md#install-from-a-zip). You supply a plain ISO
+of your own North American Ratchet & Clank PS2 disc, **SCUS-97199 v1.00**.
 
 The release reached the title screen on the **RG35XX H (SD1)** and **RG40XX H (SD2)** with
 muOS 2606.0 Andromeda. On the RG35XX H, PortMaster autoinstalled the ZIP and fetched Westonpack 0.2,

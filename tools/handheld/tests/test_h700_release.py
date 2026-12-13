@@ -1,5 +1,6 @@
 """Regression checks for first-run extraction and the public artifact layout."""
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'crates/rc-engine/h
 import client
 import disc_install
 import package_h700
+import update_feed
 
 
 class Screen:
@@ -178,3 +180,30 @@ class H700PackageTest(unittest.TestCase):
                 self.assertEqual(metadata['attr']['runtime'], [package_h700.RUNTIME])
                 self.assertFalse(any(name.endswith(('.iso', '.squashfs')) or '/memcard/' in name
                                      for name in archive.namelist()))
+
+
+class H700FeedTest(unittest.TestCase):
+    def test_catalog_uses_verified_release_bytes_and_preserves_listing_date(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'rerac.zip'
+            metadata = {'name': archive.name, 'attr': {'reqs': [], 'runtime': [package_h700.RUNTIME]}}
+            with ZipFile(archive, 'w') as package:
+                package.writestr('rerac/port.json', json.dumps(metadata))
+                package.writestr('rerac/package-info.json', '{"version": "0.1.1"}')
+
+            data = archive.read_bytes()
+            checksum = f'{hashlib.sha256(data).hexdigest()}  rerac.zip\n'
+            catalog = update_feed.catalog_entry(archive, checksum, 'muos-0.1.1', '2026-12-20', '2026-12-13')
+            entry = catalog['ports']['rerac.zip']
+            self.assertEqual(entry['source']['md5'], hashlib.md5(data, usedforsecurity=False).hexdigest())
+            self.assertEqual(entry['source']['size'], len(data))
+            self.assertTrue(entry['source']['url'].endswith('/muos-0.1.1/rerac.zip'))
+            self.assertEqual(entry['source']['date_added'], '2026-12-13')
+            self.assertEqual(entry['source']['date_updated'], '2026-12-20')
+            self.assertEqual(entry['attr']['runtime'], [package_h700.RUNTIME])
+            self.assertEqual(entry['attr']['reqs'], ['muos', 'rg35xx-h|rg40xx-h'])
+
+            with self.assertRaisesRegex(ValueError, 'does not match the published SHA256SUMS'):
+                update_feed.catalog_entry(archive, '0' * 64 + '  rerac.zip\n', 'muos-0.1.1', '2026-12-20', None)
+            with self.assertRaisesRegex(ValueError, 'package version matching the release tag'):
+                update_feed.catalog_entry(archive, checksum, 'muos-0.2.0', '2026-12-20', None)

@@ -62,3 +62,18 @@ git rebase --rebase-merges upstream/main
 3. Publish the tested ZIP, its SHA-256 checksum, and the build and device notes in a GitHub
    release. Ship code and the reviewed runtime components. Keep the player's ISO, extracted
    data, game captures, and device records out of the archive.
+4. From the checkout, regenerate the PortMaster catalog using the published release tag.
+   The generator downloads the ZIP and `SHA256SUMS` from GitHub, verifies the ZIP, and uses
+   its embedded port metadata. Use `--check` to validate the resulting catalog against GitHub.
+
+   ```sh
+   python3 -B packaging/portmaster/update_feed.py muos-0.1.1
+   python3 -B packaging/portmaster/update_feed.py muos-0.1.1 --check
+   ```
+
+5. Review the change to `packaging/portmaster/ports.json` and merge it into `main` to offer
+   the update to users who added the ReRAC source. To test a catalog before merging, point a
+   copy of `rerac.source.json` at the branch's raw `ports.json` URL. Verify an in-place
+   PortMaster upgrade from the prior release on both supported card layouts and load an
+   existing save. To offer the previous package again, revert the catalog change and keep
+   the previous release ZIP available.
