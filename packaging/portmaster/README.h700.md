@@ -6,6 +6,7 @@ The package uses PortMaster and the AArch64 Westonpack 0.2 runtime.
 
 | Handheld | muOS | Port and game data card |
 |---|---|---|
+| RG35XX H | 2606.0 Andromeda | SD1 |
 | RG40XX H | 2606.0 Andromeda | SD2 |
 
 1. Start with about 10 GiB free on the card listed above. Place the unopened `rerac.zip` in PortMaster's autoinstall directory. The path is `ports/autoinstall/` on the games card or `MUOS/PortMaster/autoinstall/` on older installations.
