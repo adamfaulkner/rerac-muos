@@ -571,9 +571,18 @@ fn looks(w: &mut World, id: MobyId) {
 /// `0x2de530` (module table).
 fn jets(w: &mut World, id: MobyId) {
     if w.m(id).visible == 0 || w.m(id).state == 10 { return; }
+    let mut second = None;
     for i in 0..2 {
         if 0.75 < w.rng.randf(0.0, 1.0) { continue; }
-        let m = w.joint_matrix(id, i + 4);
+        let m = if i == 0 {
+            // The first particle spawn does not change this moby's pose. Keep
+            // its RNG and spawn before the second gate, as in the game.
+            let [first, next] = w.joint_matrices(id, [4, 5]);
+            second = Some(next);
+            first
+        } else {
+            second.unwrap_or_else(|| w.joint_matrix(id, 5))
+        };
         let r = w.rng.randf(-0.2, 0.2);
         let mut v1 = c::set_len3(m[2], (r + 1.0) * -3.0 * DT);
         let r = w.rng.randf(-0.2, 0.2);
@@ -725,3 +734,4 @@ fn shot_trail(w: &mut World, id: MobyId) {
     let a = crate::particles::type02::Spawn { pos: c::pos(w, id), v1, v2, c1: 0x8000_c070, c2: 0x4000_c0c0, t, def: SHOT_TRAIL_FX };
     crate::moby_update::creature::fx::part02(w, &a);
 }
+

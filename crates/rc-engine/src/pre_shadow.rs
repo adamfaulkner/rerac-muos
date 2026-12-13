@@ -100,11 +100,15 @@ impl Plugin for PreShadowPlugin {
 #[derive(Resource, Default)]
 struct Tagged(HashMap<MainEntity, WorldDrawOrder>);
 
-type TaggedQuery<'w, 's> = Query<'w, 's, (Entity, Option<&'static WorldDrawOrder>), With<BeforeShadows>>;
+type TaggedQuery<'w, 's> = Query<'w, 's, (Entity, &'static ViewVisibility, Option<&'static WorldDrawOrder>), With<BeforeShadows>>;
 
 fn extract(mut set: ResMut<Tagged>, q: Extract<TaggedQuery>) {
     set.0.clear();
-    set.0.extend(q.iter().map(|(e, o)| (MainEntity::from(e), o.copied().unwrap_or(WorldDrawOrder::NONE))));
+    // Only visible entities can be queued in a view's phase. A level contains
+    // thousands of hidden LOD/alpha halves; rebuilding their hash entries does
+    // not affect draw order and needlessly taxes the handheld's render path.
+    set.0.extend(q.iter().filter(|(_, visible, _)| visible.get())
+        .map(|(e, _, o)| (MainEntity::from(e), o.copied().unwrap_or(WorldDrawOrder::NONE))));
 }
 
 /// Puts the tagged items first, in the game's order (module doc, "Order"); the others keep Bevy's order (a stable

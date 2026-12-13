@@ -184,6 +184,7 @@ impl Plugin for FogStatePlugin {
 /// +0x3c from the fog zone and the static point light holding him (`rc_game::fog_zones::hero_env_lighting`), which
 /// the renderer and the classes copying his lighting read. Run after each gameplay tick.
 fn hero_env_lighting(state: Option<Res<FogState>>, play: Option<ResMut<crate::gameplay::Play>>) {
+    let _system_time = crate::performance::system_scope("fog_state.hero_env_lighting");
     let (Some(state), Some(mut play)) = (state, play) else { return };
     let g = &mut play.game;
     let pos = g.hero.position();
@@ -207,6 +208,7 @@ fn update_fog_state(
     cams: MainCamera,
     hook: Option<Res<crate::hud_render::Hud2dHook>>,
 ) {
+    let _system_time = crate::performance::system_scope("fog_state.update_fog_state");
     let Some(mut state) = state else { return };
     let state = &mut *state;
     // The Visibomb's missile view writes the level fog globals during the ticks (crate::visibomb_view).

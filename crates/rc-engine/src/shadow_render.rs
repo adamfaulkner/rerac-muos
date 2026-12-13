@@ -58,7 +58,7 @@ use rc_formats::moby_shadow::ShadowBlock;
 use rc_game::collision_query::{coll_line_m, QueryFlags};
 use rc_game::moby_runtime::mode;
 use rc_game::shadows::{self, volume, HeroShadowIn, ShadowDirs};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// The darkening as one linear-light multiply on the sRGB target: the GS byte `Cd − ⌈Cd/4⌉` (0.75·Cd) is met
 /// within ±2 on 244 of the 256 display bytes and −3 on 12 dark ones (12..40); 0.53 minimises that error
@@ -100,10 +100,31 @@ pub struct ShadowGame {
     /// The game tick the state was last updated for.
     counter: Option<u64>,
     dir_a: Vec<[f32; 4]>,
-    blocks: HashMap<i16, Arc<ShadowBlock>>,
+    blocks: HashMap<i16, ShadowClass>,
     /// o_class → index into `LevelMobys::classes` / `anim`.
     class_index: HashMap<i16, usize>,
 }
+
+struct ShadowClass {
+    block: ShadowBlock,
+    joint_limit: usize,
+    caster_bytes: usize,
+}
+
+// The pose evaluator marks the union of the chains and returns each chain's
+// last joint. Singletons cover the same joints as [0], [0, 1], [0, 1, 2], …
+static SHADOW_CHAINS: LazyLock<[&[u8]; 256]> = LazyLock::new(|| {
+    static JOINT_IDS: [u8; 256] = {
+        let mut ids = [0; 256];
+        let mut i = 0;
+        while i < ids.len() {
+            ids[i] = i as u8;
+            i += 1;
+        }
+        ids
+    };
+    std::array::from_fn(|i| std::slice::from_ref(&JOINT_IDS[i]))
+});
 
 /// The frame's shadow volumes: triangles (3 points each) in Bevy world axes.
 #[derive(Resource, Clone, Default, ExtractResource)]
@@ -162,7 +183,11 @@ fn setup(mut commands: Commands, level: Res<crate::Level>) {
     match blocks {
         Ok(b) => {
             println!("shadows: {} classes with a shadow block", b.len());
-            game.blocks = b.into_iter().map(|(oc, _, blk)| (oc as i16, Arc::new(blk))).collect();
+            game.blocks = b.into_iter().map(|(oc, _, block)| {
+                let joint_limit = block.prims.iter().flat_map(|p| p.joints()).max().unwrap_or(0) as usize + 1;
+                let caster_bytes = volume::caster_bytes(&block);
+                (oc as i16, ShadowClass { block, joint_limit, caster_bytes })
+            }).collect();
         }
         Err(e) => eprintln!("shadows: shadow blocks not read ({e:#}): no shadows"),
     }
@@ -179,7 +204,10 @@ fn tag_camera(mut commands: Commands, cams: Query<Entity, Untagged>) {
 /// After each game tick: Ratchet's shadow (gate, pitch, direction 1, slab) and direction 0. While a scene runs, every
 /// frame of it (the game's scene update, also during its blocking waits): the actors' slabs, on the pose they are
 /// drawn with this frame (crate::scene_render::actor_mobys wrote it into their table mobys just before).
-pub fn shadow_tick(play: Option<ResMut<Play>>, level: Res<crate::Level>, game: Option<ResMut<ShadowGame>>, active: Option<Res<crate::scene_render::ActiveScene>>) {
+pub fn shadow_tick(settings: Res<ShadowSettings>, play: Option<ResMut<Play>>, level: Res<crate::Level>, game: Option<ResMut<ShadowGame>>, active: Option<Res<crate::scene_render::ActiveScene>>) {
+    // These slabs/directions are consumed only by shadow collection. Leave the
+    // last counter untouched so enabling shadows refreshes before collection.
+    if !settings.enabled { return; }
     let (Some(mut play), Some(mut sg)) = (play, game) else { return };
     let counter = play.game.counter;
     let ticked = sg.counter != Some(counter);
@@ -194,10 +222,13 @@ pub fn shadow_tick(play: Option<ResMut<Play>>, level: Res<crate::Level>, game: O
     let hero_id = p.game.hero_moby;
     let Some(hero_moby) = p.game.mobys.mobys.get(hero_id) else { return };
     let light = shadows::light_dir(&sg.dir_a, hero_moby.light);
-    let scene = p.svc.hero_scene(&p.game.mobys, p.classes.clone(), None);
-    let sc = scene.scene();
+    // Probe against the live pre-update collision records, then publish only
+    // the shadow fields. This avoids projecting the entire moby table on
+    // each fixed tick and preserves the old snapshot's collision semantics.
+    let scene = p.svc.scene_parts(&p.game.mobys, p.classes.as_ref());
+    let sc = p.svc.scene(&scene);
     let line = |a: [f32; 3], b: [f32; 3]| coll_line_m(coll, Some(&sc), a, b, QueryFlags(shadows::PROBE_FLAGS), None).map(|o| o.point[2]);
-    if ticked {
+    let hero_shadow = ticked.then(|| {
         let h = &p.game.hero;
         let hin = HeroShadowIn {
             group: h.group,
@@ -209,12 +240,21 @@ pub fn shadow_tick(play: Option<ResMut<Play>>, level: Res<crate::Level>, game: O
         };
         // `0x22a260` runs on the hero moby 0x1413d0 (a body's while one is in: rc_game::hero::bodies).
         let hm = p.game.hero.hero_moby(hero_id);
-        shadows::update_hero_shadow(&mut p.game.mobys.mobys[hm], &mut sg.pitch, &mut sg.dirs, &hin, light, line);
-    }
+        let shadow = shadows::hero_shadow(p.game.mobys.mobys[hm].bsphere, &mut sg.pitch, &mut sg.dirs, &hin, light, line);
+        (hm, shadow)
+    });
     // The scene actors (`CutsceneModeUpdate`, right after each actor's `MobyBuildMatrix`: +0x7f ≠ 0 →
     // ShadowProbeAlongDir 0x26f0e0 with direction 0), before the direction update at the end of the frame.
+    let mut actor_slabs = Vec::new();
     for (id, _) in actors.iter().chain(space) {
-        if let Some(m) = p.game.mobys.mobys.get_mut(*id).filter(|m| m.b7f != 0) { shadows::probe_along_dir(m, sg.dirs.of(0), line); }
+        if let Some(m) = p.game.mobys.mobys.get(*id).filter(|m| m.b7f != 0) {
+            actor_slabs.push((*id, shadows::probe_along_dir_slab(m.bsphere, sg.dirs.of(0), line)));
+        }
+    }
+    if let Some((id, shadow)) = hero_shadow { shadow.apply(&mut p.game.mobys.mobys[id]); }
+    for (id, slab) in actor_slabs {
+        let m = &mut p.game.mobys.mobys[id];
+        (m.shadow_lo, m.shadow_hi) = slab;
     }
     if ticked { shadows::update_shadow_dir(&mut sg.dirs, light); }
 }
@@ -265,7 +305,7 @@ pub fn collect(
         let hidden_bits = if is_actor { 0x80 } else { mode::HIDDEN | 0x80 };
         if m.is_deleted() || m.mode & mode::CLASS_F == 0 || m.mode & 0x800 != 0 || m.mode & hidden_bits != 0 { continue; }
         if (m.visible == 0 && !is_actor) || m.shadow_hi <= 0.0 || m.shadow_hi.is_nan() || (hero_hidden && id == play.game.hero_moby) { continue; }
-        let Some(block) = sg.blocks.get(&m.o_class) else { continue };
+        let Some(class) = sg.blocks.get(&m.o_class) else { continue };
         let d = sg.dirs.of(m.bbd);
         let (lo, hi) = (m.shadow_lo * 1024.0, m.shadow_hi * 1024.0);
         let half = (hi - lo) * 0.5;
@@ -277,7 +317,7 @@ pub fn collect(
         let inp = ProcInput { position: [m.position[0], m.position[1], m.position[2]], rows: [[0.0; 3]; 3], scale: m.scale, draw_distance: m.b7f as i32, lod_trans: 0xff, shine_distance: 0, alpha: 0x80 };
         if moby_lod::moby_proc_view(v, r, &inp, tans).is_err() { continue; }
         let size = volume::shadow_size(m.b7f, moby_lod::sphere_depth(v, r));
-        list.push(Deferred { id, size, bytes: volume::caster_bytes(block) });
+        list.push(Deferred { id, size, bytes: class.caster_bytes });
     }
     let n = volume::fitting(list.iter().map(|c| c.bytes));
     out.deferred.clear();
@@ -285,7 +325,7 @@ pub fn collect(
     let mut tris = Vec::new();
     for c in &list[..n] {
         let m = &table.mobys[c.id];
-        let (Some(block), Some(&ci)) = (sg.blocks.get(&m.o_class), sg.class_index.get(&m.o_class)) else { continue };
+        let (Some(class), Some(&ci)) = (sg.blocks.get(&m.o_class), sg.class_index.get(&m.o_class)) else { continue };
         let streamed = actor(c.id);
         let anim = streamed.as_deref().unwrap_or(&level.0.mobys.anim[ci]);
         let snap = if m.anim.seq_a != SNAPSHOT_SEQ {
@@ -295,17 +335,15 @@ pub fn collect(
         } else {
             play.svc.snapshots.get(c.id).and_then(Option::as_ref)
         };
-        // The posed joints the records read (0x267fc0 poses the class's joints; the evaluator's chains).
-        let top = block.prims.iter().flat_map(|p| p.joints()).max().unwrap_or(0) as usize + 1;
-        let chains: Vec<Vec<u8>> = (0..top.min(anim.joint_count).max(1)).map(|j| (0..=j as u8).collect()).collect();
-        let refs: Vec<&[u8]> = chains.iter().map(Vec::as_slice).collect();
+        // The posed joints the records read (0x267fc0 poses the class's joints).
+        let chains = &SHADOW_CHAINS[..class.joint_limit.min(anim.joint_count).max(1)];
         // With the runtime lists as the game poses them: the joint modifiers (+0x64; Ratchet's head look, lean and
         // eyelids) and, for Ratchet, his weapon arm (+0x60).
         let layers = if c.id == play.game.hero_moby { rc_game::hero::anim::pose_layers_with(&play.game.hero.weapons.layers, &play.ratchet.layer_joints, &play.ratchet.hold) } else { Vec::new() };
-        let joints = moby_anim::evaluate_chains_posed(anim, &m.anim, snap, &refs, &layers, &m.joint_mods);
+        let joints = moby_anim::evaluate_chains_posed(anim, &m.anim, snap, chains, &layers, &m.joint_mods);
         let r3 = |k: usize| [m.rows[k][0], m.rows[k][1], m.rows[k][2]];
         let pose = volume::CasterPose { joints: &joints, rows: [r3(0), r3(1), r3(2)], position: [m.position[0], m.position[1], m.position[2]], scale: m.scale, size: c.size };
-        let prims = volume::pose_prims(block, &pose);
+        let prims = volume::pose_prims(&class.block, &pose);
         let before = tris.len();
         volume::caster_volume(&prims, sg.dirs.of(m.bbd), m.shadow_lo, m.shadow_hi, &mut tris);
         if std::env::var("RC_SHADOW_TRACE").is_ok_and(|v| v.trim() == "1") {
@@ -346,6 +384,7 @@ struct ShadowPipelines {
     volume_shader: Handle<Shader>,
     resolve_shader: Handle<Shader>,
     fullscreen: VertexState,
+    per_sample: bool,
     ids: std::sync::Mutex<HashMap<(u8, u32, TextureFormat), CachedRenderPipelineId>>,
 }
 
@@ -353,7 +392,11 @@ struct ShadowPipelines {
 #[derive(Component)]
 struct ShadowCount(CachedTexture);
 
-fn init_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
+fn init_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>, adapter: Res<bevy::render::renderer::RenderAdapter>) {
+    let per_sample = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING);
+    if !per_sample {
+        info!("shadows: multisampled resolve uses pixel coverage");
+    }
     commands.insert_resource(ShadowPipelines {
         view_layout: BindGroupLayoutDescriptor::new("shadow volume view", &BindGroupLayoutEntries::single(ShaderStages::VERTEX, uniform_buffer::<Mat4>(false))),
         count_layout: [
@@ -366,6 +409,7 @@ fn init_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: 
         volume_shader: assets.load("shaders/shadow_volume.wgsl"),
         resolve_shader: assets.load("shaders/shadow_resolve.wgsl"),
         fullscreen: fullscreen.to_vertex_state(),
+        per_sample,
         ids: Default::default(),
     });
 }
@@ -415,7 +459,12 @@ impl ShadowPipelines {
                 })
             } else {
                 let ms = samples > 1;
-                let shader_defs: Vec<ShaderDefVal> = if ms { vec!["MULTISAMPLED".into()] } else { vec![] };
+                let mut shader_defs: Vec<ShaderDefVal> = if ms { vec!["MULTISAMPLED".into()] } else { vec![] };
+                if ms && self.per_sample {
+                    shader_defs.push("PER_SAMPLE".into());
+                } else if ms {
+                    shader_defs.push(ShaderDefVal::UInt("SHADOW_SAMPLES".into(), samples));
+                }
                 // Darken: dst·K (Zero / Src), alpha kept; debug: replace.
                 let blend = if kind == DARKEN {
                     Some(BlendState {
@@ -456,12 +505,17 @@ fn prepare(
     views: Query<(Entity, &ExtractedCamera, &ViewTarget), With<ShadowCamera>>,
 ) {
     let Some(pipes) = pipes else { return };
-    let tris = volumes.as_ref().map(|v| v.tris.clone()).unwrap_or_default();
+    let tris = volumes.as_ref().map_or(&[][..], |v| v.tris.as_slice());
     gpu.debug = volumes.as_ref().is_some_and(|v| v.debug);
     gpu.vertices = tris.len() as u32;
     gpu.buffer = (!tris.is_empty()).then(|| {
-        let bytes: Vec<u8> = tris.iter().flat_map(|p| p.iter().flat_map(|x| x.to_le_bytes())).collect();
-        device.create_buffer_with_data(&BufferInitDescriptor { label: Some("shadow volumes"), contents: &bytes, usage: BufferUsages::VERTEX })
+        #[cfg(target_endian = "little")]
+        let bytes = bytemuck::cast_slice(tris);
+        #[cfg(target_endian = "big")]
+        let packed: Vec<_> = tris.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        #[cfg(target_endian = "big")]
+        let bytes = packed.as_slice();
+        device.create_buffer_with_data(&BufferInitDescriptor { label: Some("shadow volumes"), contents: bytes, usage: BufferUsages::VERTEX })
     });
     for (e, cam, target) in &views {
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
@@ -508,8 +562,14 @@ fn shadow_pass(
     };
     let clip_from_world = ev.clip_from_world.unwrap_or_else(|| ev.clip_from_view * ev.world_from_view.to_matrix().inverse());
     let device = ctx.render_device().clone();
-    let bytes: Vec<u8> = clip_from_world.to_cols_array().iter().flat_map(|x| x.to_le_bytes()).collect();
-    let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("shadow view"), contents: &bytes, usage: BufferUsages::UNIFORM });
+    let columns = clip_from_world.to_cols_array();
+    #[cfg(target_endian = "little")]
+    let bytes = bytemuck::bytes_of(&columns);
+    #[cfg(target_endian = "big")]
+    let packed: Vec<_> = columns.iter().flat_map(|x| x.to_le_bytes()).collect();
+    #[cfg(target_endian = "big")]
+    let bytes = packed.as_slice();
+    let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("shadow view"), contents: bytes, usage: BufferUsages::UNIFORM });
     let view_group = device.create_bind_group("shadow view", &cache.get_bind_group_layout(&pipes.view_layout), &BindGroupEntries::single(uniform.as_entire_binding()));
     let count_group = device.create_bind_group("shadow count", &cache.get_bind_group_layout(&pipes.count_layout[(samples > 1) as usize]), &BindGroupEntries::single(&count.0.default_view));
     let viewport = camera.viewport.clone();

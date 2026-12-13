@@ -58,35 +58,119 @@ struct ShrubInst {
     normals: array<vec2<u32>, 24>,
 }
 
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::world_atlas::sample_atlas
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var tex: texture_2d_array<f32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var tex: texture_2d<f32>;
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var tex_sampler: sampler;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: ShrubFog;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<storage, read> fog: ShrubFog;
+#endif
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> params: ShrubParams;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var insts_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<storage, read> insts: array<ShrubInst>;
+#endif
 // n shears, then n (point-light nibble list as u32 bits, 0), then the bank: 8 × (pos.xy, pos.zw, col.xy, col.zw).
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var sway_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> sway: array<vec2<f32>>;
+#endif
 
-// The texture option (crate::graphics, `fog.tex_mode.x`): 0 Original = the GS level round(L) clamped to 0..MXL (one
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_record_vec4u, data_vec2f, data_vec3f, data_record_vec4f, data_record_mat4f}
+#endif
+
+fn read_fog() -> ShrubFog {
+    return fog;
+}
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+struct ShrubTextureInst { model: mat4x4<f32>, centre: vec4<f32>, origin: vec4<f32>, }
+fn read_inst(index: u32) -> ShrubTextureInst {
+    let o = index * 96u;
+#ifdef RERAC_BAKED_SHRUB
+    return ShrubTextureInst(mat4x4<f32>(), data_record_vec4f(insts_data, o + 16u), data_record_vec4f(insts_data, o + 20u));
+#else
+    return ShrubTextureInst(data_record_mat4f(insts_data, o), data_record_vec4f(insts_data, o + 16u), data_record_vec4f(insts_data, o + 20u));
+#endif
+}
+#endif
+
+fn read_inst_color(instance: u32, index: u32) -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    if index >= 24u { return 0u; }
+    return data_u32(insts_data, instance * 96u + 24u + index);
+#else
+    return insts[instance].palette[index];
+#endif
+}
+
+fn read_inst_normal(instance: u32, index: u32) -> vec2<u32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    if index >= 24u { return vec2<u32>(0u); }
+    return data_vec2u(insts_data, instance * 96u + 48u + index * 2u);
+#else
+    return insts[instance].normals[index];
+#endif
+}
+
+fn read_inst_model(instance: u32) -> mat4x4<f32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_record_mat4f(insts_data, instance * 96u);
+#else
+    return insts[instance].model;
+#endif
+}
+
+fn sway_length() -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_words(sway_data) / 2u;
+#else
+    return arrayLength(&sway);
+#endif
+}
+
+fn read_sway(index: u32) -> vec2<f32> {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_vec2f(sway_data, index * 2u);
+#else
+    return sway[index];
+#endif
+}
+
+
+// The texture option (crate::graphics, `read_fog().tex_mode.x`): 0 Original = the GS level round(L) clamped to 0..MXL (one
 // level, bilinear inside it); 1 Smooth = L unrounded, the two nearest levels blended by the sampler (no switch line);
 // 2 Sharp = the GPU's own level from the UV footprint `duv` (dx, dy), anisotropic. The sampler's mip filter is linear:
 // an integer level reads that level alone, as the GS does.
-fn sample_world(uv: vec2<f32>, l: f32, mxl: f32, duv: vec4<f32>) -> vec4<f32> {
-    let mode = fog.tex_mode.x;
+fn sample_world(uv: vec2<f32>, l: f32, mxl: f32, duv: vec4<f32>, metadata: u32) -> vec4<f32> {
+    let mode = read_fog().tex_mode.x;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return sample_atlas(tex, tex_sampler, uv, l, mxl, duv, mode, metadata);
+#else
     if mode > 1.5 {
         return textureSampleGrad(tex, tex_sampler, uv, duv.xy, duv.zw);
     }
     let level = select(clamp(floor(l + 0.5), 0.0, mxl), clamp(l, 0.0, mxl), mode > 0.5);
     return textureSampleLevel(tex, tex_sampler, uv, level);
+#endif
 }
 
-fn shrub_count() -> u32 { return (arrayLength(&sway) - 32u) / 2u; }
+fn shrub_count() -> u32 { return (sway_length() - 32u) / 2u; }
 
 fn bank() -> array<WorldLight, 8> {
     let b = 2u * shrub_count();
     var ls: array<WorldLight, 8>;
     for (var k = 0u; k < 8u; k += 1u) {
         let o = b + 4u * k;
-        ls[k] = WorldLight(vec4<f32>(sway[o], sway[o + 1u]), vec4<f32>(sway[o + 2u], sway[o + 3u]));
+        ls[k] = WorldLight(vec4<f32>(read_sway(o), read_sway(o + 1u)), vec4<f32>(read_sway(o + 2u), read_sway(o + 3u)));
     }
     return ls;
 }
@@ -102,16 +186,29 @@ struct ShrubVertex {
     // palette entry VU1 reads the colour from (the vertex normal index, or the 6-vertex quirk's entry)
     // | TEX1 K (s12, 1/16 units) << 20
     @location(2) info: u32,
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    @location(3) texture_meta: u32,
+#endif
+#ifdef RERAC_BAKED_SHRUB
+    @location(4) baked: vec4<u32>,
+#endif
 }
 
 struct ShrubVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
     @location(2) @interpolate(flat) fog: f32,
     // Camera depth in integer units, perspective-correct (= n / Q per pixel).
     @location(3) depth: f32,
     @location(4) @interpolate(flat) k: f32,
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    @location(5) @interpolate(flat) texture_meta: u32,
+#endif
 }
 
 fn culled() -> ShrubVertexOutput {
@@ -122,18 +219,27 @@ fn culled() -> ShrubVertexOutput {
 
 @vertex
 fn vertex(v: ShrubVertex) -> ShrubVertexOutput {
+#ifdef RERAC_BAKED_SHRUB
+    let tag = v.baked.y;
+#else
     let tag = mesh_functions::get_tag(v.instance_index);
+#endif
+    #ifdef RERAC_VERTEX_DATA_TEXTURES
+    var inst_value = read_inst(tag);
+    let inst = &inst_value;
+    #else
     let inst = &insts[tag];
+    #endif
     let z = -position_world_to_view((*inst).centre.xyz).z;
     let d = (*inst).centre.w;
     if (d - z < 0.0) { return culled(); }
-    // The Detail distance option (crate::graphics, fog.tex_mode.y; 1 = the game's): the mesh keeps to F' = F × scale; when
+    // The Detail distance option (crate::graphics, read_fog().tex_mode.y; 1 = the game's): the mesh keeps to F' = F × scale; when
     // F' comes within 24 units of D the class draws as one without a billboard (the mesh fades over D's last 8 units).
     var f = (*inst).origin.w;
-    let detail = fog.tex_mode.y;
-    if (f > 0.0 && detail > 1.0) {
-        f = f * detail;
-        if (f >= d - 24.0) { f = -1.0; }
+    let detail = read_fog().tex_mode.y;
+    if (f > 0.0 && detail != 1.0) {
+        f = trunc(f * detail);
+        if (detail > 1.0 && f >= d - 24.0) { f = -1.0; }
     }
     var alpha: f32;
     if (f < 0.0) {
@@ -147,26 +253,42 @@ fn vertex(v: ShrubVertex) -> ShrubVertexOutput {
     if ((variant == 1.0 && alpha < 128.0) || (variant == 2.0 && alpha >= 128.0)) { return culled(); }
 
     var out: ShrubVertexOutput;
-    let sw = sway[tag];
+    let sw = read_sway(tag);
+#ifdef RERAC_BAKED_SHRUB
+    let h = bitcast<f32>(v.baked.z);
+    let world = v.position + vec3<f32>(sw.x * h, 0.0, -sw.y * h);
+#else
     var off = ((*inst).model * vec4<f32>(v.position, 0.0)).xyz;
     off = vec3<f32>(off.x + sw.x * off.y, off.y, off.z - sw.y * off.y);
     let world = off + (*inst).model[3].xyz;
+#endif
     out.position = position_world_to_clip(world);
     out.uv = v.uv;
     out.depth = -position_world_to_view(world).z * 1024.0;
     out.k = f32(bitcast<i32>(v.info) >> 20u) / 16.0;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    out.texture_meta = v.texture_meta;
+#endif
+#ifdef RERAC_BAKED_SHRUB
+    let rgba = v.baked.x;
+#else
     let entry = (v.info & 0xfffu) % 24u;
-    var rgba = (*inst).palette[entry];
-    let list = bitcast<u32>(sway[shrub_count() + tag].x) & 0xffffu;
+    var rgba = read_inst_color(tag, entry);
+    let list = bitcast<u32>(read_sway(shrub_count() + tag).x) & 0xffffu;
     if (list != NO_LIGHTS) {
         let il = instance_light(list, bank(), (*inst).centre.xyz);
-        if (il.hit) { rgba = instance_lit_packed(rgba, il, class_normal((*inst).normals[entry]), (*inst).model, 243.0); }
+        if (il.hit) { rgba = instance_lit_packed(rgba, il, class_normal(read_inst_normal(tag, entry)), (*inst).model, 243.0); }
     }
+#endif
     let c = unpack4x8unorm(rgba) * (255.0 / 128.0);
     out.color = vec4<f32>(c.rgb, alpha / 128.0);
     let origin_depth = -position_world_to_view((*inst).origin.xyz).z;
-    let fv = min(max(origin_depth * 1024.0 * fog.params.x + fog.params.y, fog.params.z), fog.params.w);
+    let fv = min(max(origin_depth * 1024.0 * read_fog().params.x + read_fog().params.y, read_fog().params.z), read_fog().params.w);
     out.fog = trunc(fv) / 255.0;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+#endif
     return out;
 }
 
@@ -177,12 +299,22 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: ShrubVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: ShrubVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+#endif
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
-    let t = sample_world(in.uv, log2(in.depth / params.misc.z) + in.k, params.misc.y, duv);
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    let metadata = in.texture_meta;
+#else
+    let metadata = 0u;
+#endif
+    let t = sample_world(in.uv, log2(in.depth / params.misc.z) + in.k, params.misc.y, duv, metadata);
     var rgb = min(t.rgb * in.color.rgb, vec3<f32>(1.0));
-    if (fog.color.w > 0.5) {
-        rgb = mix(fog.color.rgb, rgb, in.fog);
+    if (read_fog().color.w > 0.5) {
+        rgb = mix(read_fog().color.rgb, rgb, in.fog);
     }
     let a_s = min(floor(round(t.a * 255.0) * round(in.color.a * 128.0) / 128.0), 255.0);
     // GS TEST_1 alpha test (ATST GEQUAL AREF, AFAIL RGB_ONLY): which half of the split this draw is (gs_state.rs).

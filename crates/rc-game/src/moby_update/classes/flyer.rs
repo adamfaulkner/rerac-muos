@@ -280,7 +280,9 @@ pub(crate) fn lateral_at(w: &mut World, id: MobyId, o: usize) {
     let m = w.m(id);
     let (a, b) = (p::ff(&m.pvars, o), p::ff(&m.pvars, o + 4));
     if a == 0.0 && b == 0.0 { return; }
-    let r0 = rc_formats::moby_light::rotation_rows([m.rotation[0], m.rotation[1], m.rotation[2]])[0].map(f32::from_bits);
+    // The scheduler rebuilds the same Euler rows after this update. Share its
+    // exact raw-bit cache without changing the moby's previous matrix early.
+    let r0 = crate::moby_update::scheduler::rotation_rows_cached([m.rotation[0], m.rotation[1], m.rotation[2]])[0].map(f32::from_bits);
     let f = [r0[0], r0[1], r0[2]];
     let u = [f[0], f[1], f[2] - 1.0];
     let e = cross(u, f);

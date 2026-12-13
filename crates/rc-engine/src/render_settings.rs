@@ -251,6 +251,8 @@ impl Plugin for RenderSettingsPlugin {
         let mut settings = world.resource_mut::<RenderSettings>();
         if settings.msaa != Msaa::Off {
             println!("render settings: supported MSAA sample counts {:?} ({how})", supported.0);
+            assert!(!crate::ports_play::active() || supported.contains(settings.msaa),
+                    "the fixed Ports preset requires {}x MSAA on this adapter", settings.msaa.samples());
             // Not written back to the settings file: only a change on the Port Options page saves.
             let clamped = supported.clamp_warn(settings.msaa, source);
             if clamped != settings.msaa { settings.msaa = clamped; }

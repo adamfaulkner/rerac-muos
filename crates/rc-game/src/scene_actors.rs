@@ -183,7 +183,7 @@ mod tests {
             trans: vec![],
             payload: [q, q].concat(),
         };
-        let seq = MobySequence { header: MobySequenceHeader { frame_count: 1, loop_sound: 0xff, ..Default::default() }, frames: vec![frame], triggers: vec![] };
+        let seq = MobySequence { header: MobySequenceHeader { frame_count: 1, loop_sound: 0xff, ..Default::default() }, frames: vec![frame].into(), triggers: vec![] };
         let class = MobyAnimClass {
             joint_count: 2,
             skeleton: vec![IDENTITY, IDENTITY],

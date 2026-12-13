@@ -234,7 +234,7 @@ pub fn flight_sequence(anim: &rc_formats::moby_anim::MobyAnimClass, streamed: &r
         frame.payload[..n].copy_from_slice(&src.payload[..n]);
         for j in 0..frame.quats.len().min(4) { frame.quats[j] = frame.quat_at(j); }
     }
-    Some(rc_formats::moby_anim::MobySequence { header: base.header, frames: vec![frame], triggers: Vec::new() })
+    Some(rc_formats::moby_anim::MobySequence { header: base.header, frames: vec![frame].into(), triggers: Vec::new() })
 }
 
 /// One frame's output.
@@ -1500,7 +1500,7 @@ mod tests {
     /// which put the helmet at his feet. Class 10's table is already `sequence_count` long (unchanged).
     #[test]
     fn the_streamed_slot_is_the_classs_sequence_count() {
-        let streamed = MobySequence { header: MobySequenceHeader { frame_count: 7, loop_sound: 0xff, ..Default::default() }, frames: vec![], triggers: vec![] };
+        let streamed = MobySequence { header: MobySequenceHeader { frame_count: 7, loop_sound: 0xff, ..Default::default() }, frames: vec![].into(), triggers: vec![] };
         let class_with = |seqs: usize| MobyAnimClass { joint_count: 1, skeleton: vec![IDENTITY], rest: vec![[0.0; 3]], parent_word: vec![0], sequences: vec![None; seqs] };
         for (oc, count, seqs, want) in [(0i16, 134u8, 256usize, 134u8), (10, 3, 3, 3)] {
             let mut t = MobyTable::new(vec![Moby { o_class: 0, state: 1, ..Moby::default() }, Moby { o_class: oc, state: 1, ..Moby::default() }], 4);

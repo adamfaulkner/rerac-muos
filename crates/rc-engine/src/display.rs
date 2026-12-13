@@ -21,6 +21,7 @@
 //! 1440p / 2160p; the width follows the aspect) scaled to the window — and fullscreen (borderless on the current
 //! monitor). `RC_ASPECT=4:3|16:10|16:9|fill`, `RC_RESOLUTION=window|416|720|1080|1440|2160` and
 //! `RC_FULLSCREEN=0|1` override the file at start; F11 toggles fullscreen and saves it.
+//! Lower 360p / 300p / 240p / 192p / 160p internal resolutions are also available for handheld performance tradeoffs.
 //!
 //! The frame's format is the window's swap-chain format (`Bgra8UnormSrgb`), so every pipeline is specialised as it
 //! was for the window; it can be copied (screenshots) and sampled (the present sprite, linear filtering).
@@ -35,13 +36,26 @@ use bevy::render::render_resource::{Extent3d, TextureFormat, TextureUsages};
 use bevy::render::view::Msaa;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowRef};
 
+/// An explicit initial size avoids allocating desktop-sized targets before a
+/// handheld's first fullscreen update. Ordinary desktop startup keeps 1024×768.
+pub fn startup_window_size() -> anyhow::Result<UVec2> {
+    let Some(value) = std::env::var_os("RC_WINDOW_SIZE") else {
+        return Ok(UVec2::new(1024, 768));
+    };
+    let value = value.to_str().ok_or_else(|| anyhow::anyhow!("RC_WINDOW_SIZE must be UTF-8 WIDTHxHEIGHT"))?;
+    let (width, height) = value.split_once('x').ok_or_else(|| anyhow::anyhow!("RC_WINDOW_SIZE must be WIDTHxHEIGHT"))?;
+    let size = UVec2::new(width.trim().parse()?, height.trim().parse()?);
+    anyhow::ensure!((1..=8192).contains(&size.x) && (1..=8192).contains(&size.y), "RC_WINDOW_SIZE dimensions must be in 1..=8192");
+    Ok(size)
+}
+
 use crate::game_camera::SCREEN_W;
 
 /// The present camera's own layer (nothing else draws in it).
 pub const PRESENT_LAYER: usize = 63;
 
 /// The offscreen image every game camera renders into, and its current size (physical pixels).
-#[derive(Resource, Clone, Debug)]
+#[derive(Resource, Clone, Debug, bevy::render::extract_resource::ExtractResource)]
 pub struct GameFrame {
     pub image: Handle<Image>,
     pub size: UVec2,
@@ -114,13 +128,18 @@ pub enum Resolution {
 
 impl Resolution {
     /// The Port Options row's values, in order.
-    pub const ALL: [Resolution; 6] = [
+    pub const ALL: [Resolution; 11] = [
         Resolution::Window,
         Resolution::Height(416),
         Resolution::Height(720),
         Resolution::Height(1080),
         Resolution::Height(1440),
         Resolution::Height(2160),
+        Resolution::Height(360),
+        Resolution::Height(300),
+        Resolution::Height(240),
+        Resolution::Height(192),
+        Resolution::Height(160),
     ];
 
     pub fn index(self) -> u8 { Self::ALL.iter().position(|&r| r == self).unwrap_or(0) as u8 }
@@ -164,6 +183,9 @@ impl DisplaySettings {
         if let Some(f) = crate::render_settings::load_key("fullscreen") { s.fullscreen = f.trim() == "1"; }
         if let Some(r) = std::env::var("RC_RESOLUTION").ok().as_deref().and_then(Resolution::parse) { s.resolution = r; }
         if let Ok(f) = std::env::var("RC_FULLSCREEN") { s.fullscreen = f.trim() == "1"; }
+        if crate::ports_play::active() {
+            s.resolution = Resolution::Height(crate::ports_play::RENDER_HEIGHT);
+        }
         s
     }
 
@@ -227,13 +249,19 @@ pub struct DisplayPlugin;
 impl Plugin for DisplayPlugin {
     /// The frame exists from `build` on, so plugins built later (crate::determinism's capture) can use it.
     fn build(&self, app: &mut App) {
-        let size = UVec2::new(1024, 768);
+        let settings = DisplaySettings::startup();
+        let window_size = {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<&Window, With<PrimaryWindow>>();
+            windows.iter(world).next().map_or(UVec2::new(1024, 768), Window::physical_size)
+        };
+        let size = frame_size(settings.resolution, settings.aspect, window_size);
         let mut img = Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None);
         img.asset_usage = RenderAssetUsages::RENDER_WORLD;
         img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         img.sampler = ImageSampler::linear();
         let image = app.world_mut().resource_mut::<Assets<Image>>().add(img);
-        let settings = DisplaySettings::startup();
+        println!("display: initial window {}x{}, game frame {}x{}", window_size.x, window_size.y, size.x, size.y);
         println!("display: aspect {:?}, render resolution {:?}, fullscreen {} (Port Options; RC_ASPECT / RC_RESOLUTION / RC_FULLSCREEN)", settings.aspect, settings.resolution, settings.fullscreen);
         app.insert_resource(GameFrame { image, size })
             .insert_resource(settings)
@@ -244,6 +272,7 @@ impl Plugin for DisplayPlugin {
             .add_systems(PostUpdate, (place_boxed, box_views, fly_view, refresh_resized_targets
                 .after(ResizeTargets)
                 .before(bevy::camera::CameraUpdateSystems)));
+        if crate::direct_present::enabled() { app.add_plugins(crate::direct_present::DirectPresentPlugin); }
     }
 }
 
@@ -258,6 +287,16 @@ fn redirect(add: On<Add, Camera>, frame: Res<GameFrame>, targets: Query<&RenderT
 /// The present camera and sprite live for the whole run: a level change keeps them (crate::level_switch despawns
 /// every other camera), else the window shows nothing after the first change.
 fn spawn_present(mut commands: Commands, frame: Res<GameFrame>) {
+    if crate::direct_present::enabled() {
+        commands.spawn((
+            Camera { order: 1000, clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
+            Projection::default(),
+            bevy::render::camera::CameraRenderGraph::new(crate::direct_present::DirectPresent),
+            RenderTarget::Window(WindowRef::Primary), Msaa::Off, PresentCamera,
+            crate::level_switch::KeepAcrossLevels, Name::new("direct present camera"),
+        ));
+        return;
+    }
     commands.spawn((
         Camera2d,
         crate::level_switch::KeepAcrossLevels,
@@ -319,7 +358,7 @@ fn refresh_resized_targets(images: Res<Assets<Image>>, mut cams: Query<(&Camera,
 
 /// F11: fullscreen on / off (saved).
 fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<DisplaySettings>) {
-    if !keys.just_pressed(KeyCode::F11) { return; }
+    if !keys.just_pressed(KeyCode::F11) || crate::ports_play::active() { return; }
     settings.fullscreen = !settings.fullscreen;
     settings.save();
 }
@@ -402,6 +441,7 @@ mod tests {
         assert_eq!(frame_size(Resolution::Height(1080), o, UVec2::new(300, 300)), UVec2::new(1440, 1080));
         assert_eq!(frame_size(Resolution::Height(1080), Aspect::Wide16x10, UVec2::new(300, 300)), UVec2::new(1728, 1080));
         assert_eq!(frame_size(Resolution::Height(1080), w, UVec2::new(300, 300)), UVec2::new(1920, 1080));
+        assert_eq!(frame_size(Resolution::Height(160), o, UVec2::new(640, 480)), UVec2::new(213, 160));
         assert_eq!(frame_size(Resolution::Window, Aspect::Wide16x10, UVec2::new(3024, 1890)), UVec2::new(3024, 1890));
         // Fill: the frame is the window itself (a 3440×1440 ultrawide), or the same shape at a fixed height.
         assert_eq!(frame_size(Resolution::Window, Aspect::Fill, UVec2::new(3440, 1440)), UVec2::new(3440, 1440));
@@ -428,5 +468,17 @@ mod tests {
         // `RC_ASPECT` / the settings file are read case-insensitively (`Fill` as the menu shows it).
         assert_eq!(Aspect::parse("Fill"), Some(Aspect::Fill));
         assert_eq!(Aspect::parse(" fill "), Some(Aspect::Fill));
+    }
+
+    #[test]
+    fn resolution_values_match_the_port_menu_labels() {
+        use rc_game::menus::pause::port::{self, Setting};
+        let row = port::ENTRIES.iter().find(|entry| entry.setting == Setting::Resolution).unwrap();
+        assert_eq!(row.values.len(), Resolution::ALL.len());
+        assert_eq!(Resolution::from_index(2), Resolution::Height(720));
+        for (&resolution, &label) in Resolution::ALL.iter().zip(row.values) {
+            let expected = match resolution { Resolution::Window => "Window".into(), Resolution::Height(h) => format!("{h}p") };
+            assert_eq!(port::text::get(label), Some(expected.as_bytes()));
+        }
     }
 }

@@ -146,21 +146,13 @@ pub struct VendorRt {
 
 /// The class blob of `o_class` in the level core (joint lists).
 pub(crate) fn class_blob(o_class: i32) -> anyhow::Result<Vec<u8>> {
-    // The level core, decompressed once per level for every blob asked for (the store's copy; a runtime level change,
-    // crate::level_switch, makes it the next level's).
-    type Core = (u32, Option<(std::sync::Arc<[u8]>, rc_formats::level::LevelCore)>);
-    static CORE: std::sync::Mutex<Option<Core>> = std::sync::Mutex::new(None);
+    // The lump store shares the source across startup consumers and may release
+    // it at the loading boundary. Keep only this request's Arc: a second static
+    // cache here used to pin the entire core for a few copied class blobs, even
+    // after the parsed level no longer needed its source bytes.
     let (root, index) = (crate::level_load::extracted_root(), crate::level_load::level_index());
-    let mut g = CORE.lock().unwrap_or_else(|e| e.into_inner());
-    if g.as_ref().map(|c| c.0) != Some(index) {
-        let load = || -> Option<(std::sync::Arc<[u8]>, rc_formats::level::LevelCore)> {
-            let data = rc_data::level_core_data(&root, index).ok()?;
-            let core = rc_formats::level::parse_level_core(&crate::disc_source::level_file(&root, index, "core_index.bin").ok()?, data.len()).ok()?;
-            Some((data, core))
-        };
-        *g = Some((index, load()));
-    }
-    let (data, core) = g.as_ref().and_then(|c| c.1.as_ref()).ok_or_else(|| anyhow::anyhow!("level core not read"))?;
+    let data = rc_data::level_core_data(&root, index)?;
+    let core = rc_formats::level::parse_level_core(&crate::disc_source::level_file(&root, index, "core_index.bin")?, data.len())?;
     let name = format!("moby_class/{o_class:04}");
     let blk = core.blocks.iter().find(|b| b.name == name).ok_or_else(|| anyhow::anyhow!("no {name}"))?;
     Ok(data.get(blk.offset..blk.offset + blk.size).ok_or_else(|| anyhow::anyhow!("{name} out of range"))?.to_vec())
@@ -196,6 +188,7 @@ fn salesman_class(play: &Play) -> anyhow::Result<MobyAnimClass> {
 impl VendorRt {
     /// The placement tables (the approach beam uses them while no vendor is open).
     pub fn layout(&self) -> Option<rc_game::menus::vendor::layout::VendorLayout> { self.tables.as_ref().and_then(|t| t.layout.clone()) }
+    pub fn layout_ref(&self) -> Option<&rc_game::menus::vendor::layout::VendorLayout> { self.tables.as_ref().and_then(|t| t.layout.as_ref()) }
 
     fn load(&mut self, play: &Play, assets: Option<&MenuAssets>) {
         if self.loaded { return; }

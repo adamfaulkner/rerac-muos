@@ -38,6 +38,9 @@ use crate::moby_update::services::{pv, World};
 use crate::moby_update::services::ClassData;
 use crate::ps2v::Pf;
 use rc_formats::moby_anim::{self, MobyAnimClass};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// Class-slot lists of the builder (`0x70000000..0x70000700`, 8 bytes each).
 pub const CLASS_SLOTS: usize = 0xe0;
@@ -236,52 +239,415 @@ pub struct Scheduler {
     pub targets: Vec<MobyId>,
     /// The run list of the last tick (for stats and tests).
     pub last_list: Vec<MobyId>,
+    profile: SchedulerProfile,
+}
+
+/// Sparse diagnostic timings; never used to decide simulation behavior.
+#[derive(Clone, Debug, Default)]
+struct SchedulerProfile {
+    ticks: u32,
+    stages_ns: [u128; 5],
+    moby_stages_ns: [u128; 4],
+    classes: BTreeMap<i16, (u64, u128)>,
+}
+
+fn scheduler_diagnostics() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var_os("RC_PERF_SECONDS").is_some()
+            && std::env::var("RC_CPU_DIAGNOSTICS").as_deref() == Ok("1"));
+    *ON
+}
+
+// Rotation rows depend only on these exact Euler words. Cache the unmirrored
+// VU result; sequence spheres, row-3 state, uid changes and grid registration
+// still run on every rebuild. Two fixed ways per bucket avoid allocation and
+// bound this per-thread cache independently of the scene's moby lifetime.
+#[derive(Clone, Copy)]
+struct RotationEntry { key: [u32; 3], rows: [[u32; 4]; 3] }
+struct RotationCache {
+    ways: [[Option<RotationEntry>; 2]; 128],
+    next: [u8; 128],
+    hits: u64,
+    misses: u64,
+    nonzero_hits: u64,
+    nonzero_misses: u64,
+    yaw_only_misses: u64,
+}
+impl Default for RotationCache {
+    fn default() -> Self {
+        Self { ways: [[None; 2]; 128], next: [0; 128], hits: 0, misses: 0, nonzero_hits: 0, nonzero_misses: 0, yaw_only_misses: 0 }
+    }
+}
+impl RotationCache {
+    fn rows(&mut self, rot: [f32; 3]) -> [[u32; 4]; 3] {
+        let key = rot.map(f32::to_bits);
+        let mixed = key[0].wrapping_mul(0x9e37_79b1)
+            ^ key[1].rotate_left(11).wrapping_mul(0x85eb_ca77)
+            ^ key[2].rotate_left(21).wrapping_mul(0xc2b2_ae3d);
+        let bucket = (mixed as usize) & (self.ways.len() - 1);
+        let nonzero = key.iter().any(|word| word & 0x7fff_ffff != 0);
+        for entry in self.ways[bucket].iter().flatten() {
+            if entry.key == key {
+                self.hits += 1;
+                if nonzero { self.nonzero_hits += 1; }
+                return entry.rows;
+            }
+        }
+        if scheduler_diagnostics() {
+            // add(x, 0) has zero exponent exactly when x does, including
+            // signed zero and flushed denormals.
+            if key[0] & 0x7f80_0000 == 0 && key[1] & 0x7f80_0000 == 0 && key[2] & 0x7f80_0000 != 0 {
+                self.yaw_only_misses += 1;
+            }
+        }
+        let rows = rc_formats::moby_light::rotation_rows(rot);
+        let way = self.next[bucket] as usize;
+        self.ways[bucket][way] = Some(RotationEntry { key, rows });
+        self.next[bucket] ^= 1;
+        self.misses += 1;
+        if nonzero { self.nonzero_misses += 1; }
+        rows
+    }
+}
+thread_local! { static ROTATION_CACHE: RefCell<RotationCache> = RefCell::new(RotationCache::default()); }
+
+pub(crate) fn rotation_rows_cached(rot: [f32; 3]) -> [[u32; 4]; 3] {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_MATRIX_ROTATION_CACHE").as_deref() == Ok("1"));
+    if !*ENABLED { return rc_formats::moby_light::rotation_rows(rot); }
+    ROTATION_CACHE.with(|cache| cache.borrow_mut().rows(rot))
+}
+
+// The distance predicate is pure for these raw inputs. The table, camera and
+// live state/mode/group checks still run on every list build; only repeated
+// PS2 arithmetic is reused. A thread-local cache keeps the game table Send +
+// Sync and is safe across separate scenes because equal inputs have equal
+// answers, even when an index is reused for another moby.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActivityKey { position: [u32; 3], camera: [u32; 3], distance: u8 }
+#[derive(Clone, Copy)]
+struct ActivityEntry { key: ActivityKey, active: bool }
+#[derive(Default)]
+struct ActivityCache {
+    rows: Vec<Option<ActivityEntry>>,
+    hits: u64,
+    misses: u64,
+    broad_x_rejects: u64,
+    build_ns: [u128; 2],
+    build_calls: [u64; 2],
+    skipped_activated: u64,
+}
+thread_local! { static ACTIVITY_CACHE: RefCell<ActivityCache> = RefCell::new(ActivityCache::default()); }
+
+fn prefetch_mobys() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_MOBY_PREFETCH").as_deref() == Ok("1"));
+    *ON
+}
+
+/// Hint only: the record and its state field are both reached through a safe
+/// in-bounds reference, and the actual scheduler reads still happen in order.
+#[inline(always)]
+fn prefetch_state(mobys: &[Moby], index: usize) {
+    let Some(moby) = mobys.get(index.saturating_add(8)) else { return };
+    let address = std::ptr::addr_of!(moby.state);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{address}]", address = in(reg) address,
+            options(readonly, nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{std::arch::x86_64::_MM_HINT_T0}>(address.cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
 }
 
 /// `fun_0020d868` 0x265548: `(run list, target list)` for the camera at `cam` (0x167240).
 pub fn build_active_list(table: &MobyTable, cam: V4, groups: &Groups) -> (Vec<MobyId>, Vec<MobyId>) {
-    let mut slots: Vec<Vec<MobyId>> = vec![Vec::new(); CLASS_SLOTS];
+    if prefetch_mobys() { build_active_list_matching::<false, false, true>(table, cam, groups, |_| true) }
+    else { build_active_list_matching::<false, false, false>(table, cam, groups, |_| true) }
+}
+
+/// A fresh run-list projection for searches that only use a few moby kinds.
+/// An unrelated active member can still activate a matching member of its
+/// group. Filter only the final expansion, preserving that activation rule.
+pub fn build_active_list_filtered(
+    table: &MobyTable, cam: V4, groups: &Groups, include: impl Fn(&Moby) -> bool,
+) -> Vec<MobyId> {
+    if prefetch_mobys() { build_active_list_matching::<true, false, true>(table, cam, groups, include).0 }
+    else { build_active_list_matching::<true, false, false>(table, cam, groups, include).0 }
+}
+
+/// Pure gameplay projections can skip groups without matching members.
+/// Recompute against the current post-scheduler table on every call.
+pub fn build_active_list_projected(
+    table: &MobyTable, cam: V4, groups: &Groups, projection: crate::tick::RunListProjection,
+) -> Vec<MobyId> {
+    if prefetch_mobys() { build_active_list_matching::<true, true, true>(table, cam, groups, |m| projection.includes(m)).0 }
+    else { build_active_list_matching::<true, true, false>(table, cam, groups, |m| projection.includes(m)).0 }
+}
+
+fn build_active_list_matching<const FILTERED: bool, const PRUNE_GROUPS: bool, const PREFETCH: bool>(
+    table: &MobyTable, cam: V4, groups: &Groups, include: impl Fn(&Moby) -> bool,
+) -> (Vec<MobyId>, Vec<MobyId>) {
+    let diagnostics = scheduler_diagnostics();
+    let started = diagnostics.then(Instant::now);
+    let mut skipped_activated = 0u64;
+    // Collect in addition order, then stable-bucket by class slot. A vector
+    // for every one of the 224 slots allocated repeatedly on the handheld.
+    let mut entries = Vec::with_capacity(table.mobys.len());
+    let mut counts = [0usize; CLASS_SLOTS];
     let mut group_flag = [false; GROUPS];
+    // 0 unknown, 1 irrelevant, 2 relevant. Cross-moby mutations require a
+    // fresh answer for every projection, not a cache across ticks.
+    let mut group_relevance = [0u8; GROUPS];
     let mut targets = Vec::new();
-    let add = |slots: &mut Vec<Vec<MobyId>>, targets: &mut Vec<MobyId>, id: MobyId, m: &Moby| {
-        if m.mode & mode::TARGETABLE != 0 { targets.push(id); }
-        slots[m.class_slot as usize % CLASS_SLOTS].push(id);
+    let add = |entries: &mut Vec<(usize, MobyId)>, counts: &mut [usize; CLASS_SLOTS], targets: &mut Vec<MobyId>, id: MobyId, m: &Moby| {
+        // Projected searches only consume the run list; their separately
+        // built target list was immediately discarded by the caller.
+        if !FILTERED && m.mode & mode::TARGETABLE != 0 { targets.push(id); }
+        let slot = m.class_slot as usize % CLASS_SLOTS;
+        entries.push((slot, id));
+        counts[slot] += 1;
     };
-    for (id, m) in table.mobys.iter().enumerate() {
-        if m.state == state::END { break; }
-        if m.state >= 0x80 || m.mode & mode::NO_UPDATE != 0 { continue; }
-        if !is_active(m, cam) { continue; }
-        if m.group >= 0 {
-            group_flag[m.group as usize % GROUPS] = true;
-            continue;
+    ACTIVITY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.rows.len() < table.mobys.len() { cache.rows.resize(table.mobys.len(), None); }
+        let camera = [cam[0].0, cam[1].0, cam[2].0];
+        for (id, m) in table.mobys.iter().enumerate() {
+            if PREFETCH { prefetch_state(&table.mobys, id); }
+            if m.state == state::END { break; }
+            if m.state >= 0x80 || m.mode & mode::NO_UPDATE != 0 { continue; }
+            if m.group < 0 {
+                if !include(m) { continue; }
+            } else {
+                let g = m.group as usize % GROUPS;
+                // One active anchor is enough. Further anchors cannot change
+                // the expanded member list or its class ordering.
+                if group_flag[g] {
+                    if diagnostics { skipped_activated += 1; }
+                    continue;
+                }
+                if PRUNE_GROUPS {
+                    if group_relevance[g] == 0 {
+                        let relevant = groups.lists.get(g).and_then(|list| list.as_ref()).is_some_and(|list| {
+                            list.iter().filter_map(|&entry| table.mobys.get((entry & 0x7fff) as usize))
+                                .any(|member| member.state < 0x80 && include(member))
+                        });
+                        group_relevance[g] = if relevant { 2 } else { 1 };
+                    }
+                    if group_relevance[g] == 1 { continue; }
+                }
+            }
+            let active = if m.visible != 0 || m.update_dist == 0xff {
+                true
+            } else {
+                let key = ActivityKey {
+                    position: [m.position[0].to_bits(), m.position[1].to_bits(), m.position[2].to_bits()],
+                    camera,
+                    distance: m.update_dist,
+                };
+                match cache.rows[id] {
+                    Some(entry) if entry.key == key => {
+                        if diagnostics { cache.hits += 1; }
+                        entry.active
+                    }
+                    _ => {
+                        let far = activity_definitely_far_x(m, cam);
+                        if diagnostics && far { cache.broad_x_rejects += 1; }
+                        let active = !far && is_active(m, cam);
+                        cache.rows[id] = Some(ActivityEntry { key, active });
+                        if diagnostics { cache.misses += 1; }
+                        active
+                    }
+                }
+            };
+            if !active { continue; }
+            if m.group >= 0 {
+                group_flag[m.group as usize % GROUPS] = true;
+                continue;
+            }
+            add(&mut entries, &mut counts, &mut targets, id, m);
         }
-        add(&mut slots, &mut targets, id, m);
-    }
+    });
     for (g, &on) in group_flag.iter().enumerate() {
         if !on { continue; }
         let Some(Some(list)) = groups.lists.get(g) else { continue };
         for &e in list {
             let id = (e & 0x7fff) as usize;
             let Some(m) = table.mobys.get(id) else { continue };
-            if m.state >= 0x80 { continue; }
-            add(&mut slots, &mut targets, id, m);
+            if m.state >= 0x80 || !include(m) { continue; }
+            add(&mut entries, &mut counts, &mut targets, id, m);
         }
     }
-    (slots.into_iter().flatten().collect(), targets)
+    let mut offsets = [0usize; CLASS_SLOTS];
+    let mut next = 0;
+    for (slot, &count) in counts.iter().enumerate() {
+        offsets[slot] = next;
+        next += count;
+    }
+    let mut list = vec![0; entries.len()];
+    for (slot, id) in entries {
+        list[offsets[slot]] = id;
+        offsets[slot] += 1;
+    }
+    if let Some(started) = started {
+        ACTIVITY_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let lane = FILTERED as usize;
+            cache.build_ns[lane] += started.elapsed().as_nanos();
+            cache.build_calls[lane] += 1;
+            cache.skipped_activated += skipped_activated;
+        });
+    }
+    (list, targets)
+}
+
+/// A conservative broad rejection for ordinary finite coordinates. The
+/// one-unit margin and 2× distance leave the PS2 subtraction/multiply error
+/// far from the sign boundary; all unusual values use the exact test below.
+#[inline]
+fn activity_definitely_far_x(m: &Moby, cam: V4) -> bool {
+    let x = m.position[0];
+    let camera = f32::from_bits(cam[0].0);
+    if x.to_bits() & 0x7fff_ffff > 0x4580_0000 || camera.to_bits() & 0x7fff_ffff > 0x4580_0000 { return false; }
+    (x - camera).abs() > (m.update_dist as f32) * 2.0 + 1.0
+}
+
+#[cfg(test)]
+mod activity_broad_tests {
+    use super::*;
+
+    #[test]
+    fn prefetched_lists_match_live_order_and_mutations() {
+        let mut mobys = Vec::new();
+        for id in 0..24 {
+            let mut m = Moby::zeroed();
+            m.group = -1;
+            m.class_slot = (id % 5) as u8;
+            m.visible = 1;
+            m.position[0] = id as f32;
+            if id % 3 == 0 { m.mode |= mode::TARGETABLE; }
+            mobys.push(m);
+        }
+        mobys[1].group = 3;
+        mobys[2].group = 3;
+        mobys[2].mode |= mode::NO_UPDATE;
+        mobys[20].state = state::END;
+        let mut table = MobyTable::new(mobys, 0);
+        let groups = Groups { lists: vec![None, None, None, Some(vec![2, 2, 1])] };
+        let cam = [Pf::ZERO; 4];
+        for change in 0..4 {
+            match change {
+                1 => table.mobys[2].mode |= mode::TARGETABLE,
+                2 => table.mobys[1].state = 0x80,
+                3 => table.mobys[10].state = state::END,
+                _ => {}
+            }
+            let normal = build_active_list_matching::<false, false, false>(&table, cam, &groups, |_| true);
+            let prefetch = build_active_list_matching::<false, false, true>(&table, cam, &groups, |_| true);
+            assert_eq!(prefetch, normal);
+            for projection in [crate::tick::RunListProjection::HeroTargets, crate::tick::RunListProjection::Targetable] {
+                let normal = build_active_list_matching::<true, true, false>(&table, cam, &groups, |m| projection.includes(m));
+                let prefetch = build_active_list_matching::<true, true, true>(&table, cam, &groups, |m| projection.includes(m));
+                assert_eq!(prefetch, normal);
+            }
+        }
+        prefetch_state(&[], usize::MAX);
+    }
+
+    #[test]
+    fn visible_and_unlimited_distance_bypass_cached_far_rejection() {
+        ACTIVITY_CACHE.with(|cache| *cache.borrow_mut() = ActivityCache::default());
+        let mut moby = Moby::zeroed();
+        moby.group = -1;
+        moby.position[0] = 4096.0;
+        moby.update_dist = 1;
+        let mut table = MobyTable::new(vec![moby], 0);
+        let cam = [Pf::ZERO; 4];
+        let groups = Groups::default();
+        assert!(build_active_list(&table, cam, &groups).0.is_empty());
+        assert!(ACTIVITY_CACHE.with(|cache| cache.borrow().rows[0].is_some_and(|entry| !entry.active)));
+        table.mobys[0].visible = 1;
+        assert_eq!(build_active_list(&table, cam, &groups).0, [0]);
+        table.mobys[0].visible = 0;
+        table.mobys[0].update_dist = 255;
+        assert_eq!(build_active_list(&table, cam, &groups).0, [0]);
+        table.mobys[0].update_dist = 1;
+        assert!(build_active_list(&table, cam, &groups).0.is_empty());
+    }
+
+    #[test]
+    fn conservative_x_rejection_never_rejects_ps2_active_mobys() {
+        let mut m = Moby::zeroed();
+        let mut cam = [Pf::ZERO; 4];
+        let mut rejected = 0;
+        let mut check = |m: &Moby, cam: V4| {
+            if activity_definitely_far_x(m, cam) {
+                rejected += 1;
+                assert!(!is_active(m, cam), "false rejection: x={:#010x} cam={:#010x} dist={}",
+                    m.position[0].to_bits(), cam[0].0, m.update_dist);
+            }
+        };
+        let coordinates = [0.0, -0.0, f32::from_bits(1), f32::from_bits(0x8000_0001),
+            -4096.0, -2048.0, -512.0, -1.0, 1.0, 512.0, 2048.0, 4096.0,
+            f32::from_bits(0x4580_0001), f32::INFINITY, f32::NAN];
+        for distance in 0..=254 {
+            m.update_dist = distance;
+            for &camera in &coordinates {
+                cam[0] = Pf::b(camera.to_bits());
+                for &x in &coordinates {
+                    m.position[0] = x;
+                    check(&m, cam);
+                }
+                // Exact and adjacent floats at the broad threshold, both signs.
+                for sign in [-1.0, 1.0] {
+                    let edge = camera + sign * (2.0 * distance as f32 + 1.0);
+                    for bits in [edge.to_bits().wrapping_sub(1), edge.to_bits(), edge.to_bits().wrapping_add(1)] {
+                        m.position[0] = f32::from_bits(bits);
+                        check(&m, cam);
+                    }
+                }
+            }
+        }
+        let mut seed = 0x8472_6a91u32;
+        for i in 0..200_000 {
+            let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+            let x = next();
+            let camera = next();
+            m.position[0] = if i & 1 == 0 { ((x % 8_192_001) as f32 - 4_096_000.0) / 1000.0 } else { f32::from_bits(x) };
+            cam[0] = Pf::b(if i & 1 == 0 { (((camera % 8_192_001) as f32 - 4_096_000.0) / 1000.0).to_bits() } else { camera });
+            m.position[1] = f32::from_bits(next());
+            m.position[2] = f32::from_bits(next());
+            cam[1] = Pf::b(next());
+            cam[2] = Pf::b(next());
+            m.update_dist = (next() % 255) as u8;
+            check(&m, cam);
+        }
+        assert!(rejected > 10_000);
+    }
 }
 
 /// The per-moby activity test of `fun_0020d868` (without the group step).
 pub fn is_active(m: &Moby, cam: V4) -> bool {
     if m.visible != 0 || m.update_dist == 0xff { return true; }
     let p = pv(m.position);
-    let d = [p[0] - cam[0], p[1] - cam[1], p[2] - cam[2]];
-    let sq = d.map(|x| x * x);
     let r = Pf::from_i32(m.update_dist as i32); // vitof0.x
     let acc = r * r; // vmula.x ACC, vf3, vf3
-    let acc = acc - Pf::ONE * sq[0]; // vmsubax.x ACC, vf4, vf2
-    let acc = acc - Pf::ONE * sq[1]; // vmsubay.x
-    let v = acc - Pf::ONE * sq[2]; // vmsubz.x vf2, vf4, vf2
-    !v.sign() // qmfc2, dsll32, bltz
+    let dx = p[0] - cam[0];
+    let acc = acc - Pf::ONE * (dx * dx); // vmsubax.x ACC, vf4, vf2
+    // The remaining terms are nonnegative squares. A negative accumulator,
+    // including -0, cannot become nonnegative after subtracting them.
+    if acc.sign() { return false; }
+    let dy = p[1] - cam[1];
+    let acc = acc - Pf::ONE * (dy * dy); // vmsubay.x
+    if acc.sign() { return false; }
+    let dz = p[2] - cam[2];
+    let v = acc - Pf::ONE * (dz * dz); // vmsubz.x vf2, vf4, vf2
+    // A hidden actor with invalid native coordinates cannot pass the radius test.
+    !v.sign() && (!cfg!(feature = "native-math") || v.to_f32().is_finite())
 }
 
 /// `fun_0020def8` 0x265bd8: rows from the Euler angles (unless mode 0x100, which keeps the stored rows),
@@ -296,7 +662,7 @@ pub fn rebuild_matrix(m: &mut Moby, class: Option<&MobyAnimClass>) {
     let mut rows: [V4; 3] = if m.mode & mode::KEEP_ROWS != 0 {
         [pv(m.rows[0]), pv(m.rows[1]), pv(m.rows[2])]
     } else {
-        rc_formats::moby_light::rotation_rows([m.rotation[0], m.rotation[1], m.rotation[2]]).map(|r| r.map(Pf))
+        rotation_rows_cached([m.rotation[0], m.rotation[1], m.rotation[2]]).map(|r| r.map(Pf))
     };
     let sphere_of = |seq: u8| -> Option<V4> {
         let q = class?.sequence(seq)?;
@@ -340,23 +706,42 @@ pub fn rebuild_matrix(m: &mut Moby, class: Option<&MobyAnimClass>) {
 /// One moby's step of the loop: advance (unless mode 0x40), update (if it has a function), matrix (unless
 /// mode 4). Skipped when the state byte is ≥ 0x80 (deleted earlier in the loop).
 pub fn run_moby(w: &mut World, id: MobyId) {
+    run_moby_profiled(w, id, None);
+}
+
+/// The optional timers are diagnostic only; they never change run order or state.
+fn run_moby_profiled(w: &mut World, id: MobyId, mut stages: Option<&mut [u128; 4]>) {
     if w.m(id).state >= 0x80 { return; }
+    let mut at = stages.is_some().then(Instant::now);
+    let mut mark = |index: usize| {
+        if let (Some(stages), Some(start)) = (stages.as_deref_mut(), at) {
+            let now = Instant::now();
+            stages[index] += now.duration_since(start).as_nanos();
+            at = Some(now);
+        }
+    };
     let o_class = w.m(id).o_class;
     // MobyAnimAdvance with its sound triggers and loop sound (crate::moby_update::anim_sound).
     if w.m(id).mode & mode::NO_ANIM == 0 { crate::moby_update::anim_sound::advance(w, id); }
+    mark(0);
     if let Some(addr) = w.m(id).update_fn {
         if let Some(u) = ported(addr) {
             classes::dispatch(u, w, id);
         } else if let Some(ext) = w.external.as_deref_mut() {
             ext.update(addr, id, w.table, w.rng, w.camera, w.counter, w.particles.as_deref_mut());
+            // External updates receive the table directly and may create a candidate.
+            w.invalidate_target_decoys();
         }
     }
+    mark(1);
     if w.m(id).mode & mode::KEEP_MATRIX == 0 {
         let class = w.classes.anim(o_class);
         rebuild_matrix(&mut w.table.mobys[id], class);
+        mark(2);
         // MobyBuildMatrix's tail: the moby-grid re-insert (UpdateMobyGrids 0x265900).
         std::sync::Arc::make_mut(&mut w.svc.grid).register(&mut w.table.mobys[id]);
     }
+    mark(3);
 }
 
 impl Scheduler {
@@ -385,6 +770,7 @@ impl Scheduler {
     /// number of mobys in the list. The free-slot pass 0x263300 (`MobyTable::free_slot_pass`) is the tick's
     /// first call and belongs to the caller (`rc_game::tick::Game::tick`).
     pub fn tick(&mut self, w: &mut World) -> usize {
+        let profile_start = scheduler_diagnostics().then(Instant::now);
         // The race cameras' stores of the last camera update (its `rand` draw before the frame's draw callbacks'):
         // classes::units::oltanis_rail_bot.
         classes::units::oltanis_rail_bot::camera_stores(w);
@@ -397,17 +783,80 @@ impl Scheduler {
         part_hits(w);
         // The Hoverboard hero code's stores of the last hero update (classes::units::hoverboard).
         classes::units::hoverboard::apply(w);
+        let after_hooks = profile_start.map(|_| Instant::now());
         let (list, targets) = build_active_list(w.table, w.camera, &w.svc.groups);
         w.svc.targets.clone_from(&targets);
         self.targets = targets;
         if w.svc.snapshots.len() < w.table.mobys.len() { w.svc.snapshots.resize(w.table.mobys.len(), None); }
-        for &id in &list { run_moby(w, id); }
+        let after_list = profile_start.map(|_| Instant::now());
+        if profile_start.is_some() {
+            for &id in &list {
+                let class = w.m(id).o_class;
+                let start = Instant::now();
+                run_moby_profiled(w, id, Some(&mut self.profile.moby_stages_ns));
+                let elapsed = start.elapsed().as_nanos();
+                let entry = self.profile.classes.entry(class).or_default();
+                entry.0 += 1;
+                entry.1 += elapsed;
+            }
+        } else {
+            for &id in &list { run_moby(w, id); }
+        }
+        let after_run = profile_start.map(|_| Instant::now());
         // The points the moby-riding particles (types 26 / 55) follow in the UpdateParts that comes next.
         w.refresh_particle_anchors();
+        let after_anchors = profile_start.map(|_| Instant::now());
         // `HudBoltAlertShow` 0x227d90 (the hero's frame, after the moby pass): classes::buried_bolts.
         classes::buried_bolts::alert_frame(w);
         let n = list.len();
         self.last_list = list;
+        if let (Some(start), Some(hooks), Some(list), Some(run), Some(anchors)) =
+            (profile_start, after_hooks, after_list, after_run, after_anchors)
+        {
+            let end = Instant::now();
+            for (i, (a, b)) in [(start, hooks), (hooks, list), (list, run), (run, anchors), (anchors, end)].into_iter().enumerate() {
+                self.profile.stages_ns[i] += b.duration_since(a).as_nanos();
+            }
+            self.profile.ticks += 1;
+            if self.profile.ticks == 120 {
+                let ms = |ns: u128| ns as f64 / 120.0e6;
+                let stages = self.profile.stages_ns.map(ms);
+                let mut classes: Vec<_> = self.profile.classes.iter().collect();
+                classes.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+                let top = classes.into_iter().take(10).map(|(class, (count, ns))|
+                    format!("{class}:{:.3}ms/{:.1}calls", ms(*ns), *count as f64 / 120.0))
+                    .collect::<Vec<_>>().join(", ");
+                println!("performance scheduler stages: mean ms/tick over 120 ticks: hooks={:.3}, list={:.3}, mobys={:.3}, anchors={:.3}, alert={:.3}; top moby classes: {top}",
+                    stages[0], stages[1], stages[2], stages[3], stages[4]);
+                let moby = self.profile.moby_stages_ns.map(ms);
+                println!("performance moby loop: mean ms/tick over 120 ticks: advance={:.3}, dispatch={:.3}, matrix={:.3}, grid={:.3}",
+                    moby[0], moby[1], moby[2], moby[3]);
+                ACTIVITY_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    println!("performance activity cache: {} hits, {} misses ({} conservative x rejects) across list builds in 120 scheduler ticks", cache.hits, cache.misses, cache.broad_x_rejects);
+                    println!("performance run-list builders: full {} calls/{:.3} ms per tick, filtered {} calls/{:.3} ms per tick; skipped {} already active anchors in 120 ticks",
+                        cache.build_calls[0], ms(cache.build_ns[0]), cache.build_calls[1], ms(cache.build_ns[1]),
+                        cache.skipped_activated);
+                    cache.hits = 0;
+                    cache.misses = 0;
+                    cache.broad_x_rejects = 0;
+                    cache.build_ns = [0; 2];
+                    cache.build_calls = [0; 2];
+                    cache.skipped_activated = 0;
+                });
+                ROTATION_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    println!("performance rotation cache: {} hits, {} misses; nonzero-angle {} hits, {} misses ({} yaw-only) in 120 scheduler ticks",
+                        cache.hits, cache.misses, cache.nonzero_hits, cache.nonzero_misses, cache.yaw_only_misses);
+                    cache.hits = 0;
+                    cache.misses = 0;
+                    cache.nonzero_hits = 0;
+                    cache.nonzero_misses = 0;
+                    cache.yaw_only_misses = 0;
+                });
+                self.profile = SchedulerProfile::default();
+            }
+        }
         n
     }
 }
@@ -600,6 +1049,56 @@ fn part_hits(w: &mut World) {
 
 #[cfg(test)]
 mod root_tests {
+    #[test]
+    fn early_axis_rejection_matches_original_ps2_sign_rule() {
+        use super::{is_active, pv, Moby, Pf};
+        fn original(m: &Moby, cam: [Pf; 4]) -> bool {
+            if m.visible != 0 || m.update_dist == 0xff { return true; }
+            let p = pv(m.position);
+            let d = [p[0] - cam[0], p[1] - cam[1], p[2] - cam[2]];
+            let sq = d.map(|x| x * x);
+            let r = Pf::from_i32(m.update_dist as i32);
+            let acc = ((r * r - Pf::ONE * sq[0]) - Pf::ONE * sq[1]) - Pf::ONE * sq[2];
+            !acc.sign() && (!cfg!(feature = "native-math") || acc.to_f32().is_finite())
+        }
+        let mut seed = 0x8e17_34cdu32;
+        let mut next = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed };
+        let mut moby = Moby::default();
+        for i in 0..200_000u32 {
+            moby.position = [f32::from_bits(next()), f32::from_bits(next()), f32::from_bits(next()), 0.0];
+            moby.update_dist = (next() & 0xff) as u8;
+            moby.visible = u8::from(i % 101 == 0);
+            let cam = [Pf(next()), Pf(next()), Pf(next()), Pf::ZERO];
+            assert_eq!(is_active(&moby, cam), original(&moby, cam), "case {i}");
+        }
+        for bits in [0, 0x8000_0000, 1, 0x8000_0001, 0x7f80_0000, 0xff80_0000, 0x7fff_ffff, 0xffff_ffff] {
+            moby.position = [f32::from_bits(bits), -0.0, 0.0, 0.0];
+            moby.update_dist = 0;
+            moby.visible = 0;
+            let cam = [Pf::ZERO; 4];
+            assert_eq!(is_active(&moby, cam), original(&moby, cam), "bits {bits:#x}");
+        }
+    }
+
+    #[test]
+    fn rotation_cache_preserves_vu_words_across_hits_and_evictions() {
+        let mut cache = super::RotationCache::default();
+        let rotations = [[0.0, 0.0, 0.0], [-0.0, 0.0, 0.0], [0.1, -0.2, 0.3],
+            [1.5, -1.0, 2.0], [0.1, -0.2, 0.3]];
+        for rot in rotations {
+            assert_eq!(cache.rows(rot), rc_formats::moby_light::rotation_rows(rot));
+        }
+        assert!(cache.hits > 0);
+        for i in 0..1024 {
+            let rot = [i as f32 * 0.03125, (i % 19) as f32 * 0.125, -0.375];
+            assert_eq!(cache.rows(rot), rc_formats::moby_light::rotation_rows(rot));
+        }
+        for rot in rotations {
+            assert_eq!(cache.rows(rot), rc_formats::moby_light::rotation_rows(rot));
+        }
+        assert!(cache.misses >= 1024);
+    }
+
     /// `InitLevelRenderGlobals`' ground snap on Oltanis: Qwark at the PDA stand (851, `is_rooted` 1, offset 0, placed at
     /// z 74) stands on the floor under him (72.609); a record without the flag keeps its z.
     #[test]

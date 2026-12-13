@@ -79,7 +79,7 @@ use bevy::ecs::system::BoxedSystem;
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::ShaderType;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::font::{Font, GlyphTable};
 use rc_formats::level::{ClassEntry, TextureEntry};
@@ -275,7 +275,7 @@ impl Plugin for SceneRenderPlugin {
             .add_systems(FixedUpdate, (scene_frame.before(GameTick).in_set(SceneFrameSet), actor_mobys.after(GameTick)))
             .add_systems(RunFixedMainLoop, apply_camera.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop).after(crate::play_camera::apply))
             .add_systems(Update, subtitle_layer.before(crate::hud_render::HudBuild))
-            .add_systems(PostUpdate, (upload, fade_pass))
+            .add_systems(PostUpdate, (upload.before(VisibilitySystems::VisibilityPropagate), fade_pass))
             .add_systems(PostUpdate, force_hidden.after(moby_render::update_moby_occlusion).before(VisibilitySystems::VisibilityPropagate));
         match mode {
             Some(None) => println!("scene: RC_SCENE=0: the arrival scene is not played (other scenes are)"),
@@ -474,7 +474,8 @@ fn scene_frame(
         rt.player = None;
         rt.handover = true;
         rt.handover_counter = play.as_ref().map_or(0, |p| p.game.counter);
-        for a in rt.actors.drain(..) { for e in a.entities { commands.entity(e).despawn(); } }
+        retire_scene_actors(&mut rt.actors,
+            play.as_deref_mut().map(|p| (&mut p.game.mobys, p.game.counter)), &mut commands);
         // Ratchet's own meshes go back to crate::gameplay's visibility sync (his moby's hidden bit: a body may be in);
         // the rest (his items) are shown again.
         for (e, ratchet) in &hidden {
@@ -845,6 +846,26 @@ fn scene_hides(rt: &mut SceneRuntime, p: &mut Play) {
     }
 }
 
+/// Release an actor's simulation slot before dropping the render owner that
+/// stores its ID. Previously leave_mode2 ran after actors.drain(), leaking all
+/// scene mobys. Retirement can already have removed the actor's render entity.
+fn retire_scene_actors(
+    actors: &mut Vec<Actor>,
+    mut table: Option<(&mut rc_game::moby_runtime::MobyTable, u64)>,
+    commands: &mut Commands,
+) {
+    for actor in actors.drain(..) {
+        if let (Some(id), Some((table, counter))) = (actor.moby, table.as_mut()) {
+            table.delete(id, *counter);
+        }
+        commands.queue(move |world: &mut World| {
+            for entity in actor.entities {
+                if let Ok(entity) = world.get_entity_mut(entity) { entity.despawn(); }
+            }
+        });
+    }
+}
+
 /// A scene the asking tick froze Ratchet for ([`rc_game::cinematic::scene_hero`]) that will not play (the arrival
 /// dropped by `RC_SCENE`, a scene that cannot be loaded): `SetState(0, 1)` on the next tick, as a scene's end does.
 fn release_hero(p: &mut Play) {
@@ -874,11 +895,6 @@ fn leave_mode2(rt: &mut SceneRuntime, p: &mut Play) {
     // through every later scene without it, until the next level.
     p.svc.view_tan_x = rc_game::scene_player::GAMEPLAY_TAN_HALF_FOV.to_f32();
     p.svc.actor_records.glow.clear();
-    // FUN_002ac608: the actors deleted (their class sequence slots freed with them).
-    let counter = p.game.counter;
-    for a in &mut rt.actors {
-        if let Some(id) = a.moby.take() { p.game.mobys.delete(id, counter); }
-    }
     for (id, bit) in rt.hid.drain(..) {
         if let Some(m) = p.game.mobys.mobys.get_mut(id) { m.mode &= !bit; }
     }
@@ -991,6 +1007,7 @@ fn pose_actors(rt: &mut SceneRuntime, player: &ScenePlayer, out: &SceneTick, lev
 
 /// Records, palettes, transforms and visibility of the actors after a frame.
 fn upload(mut commands: Commands, mut rt: ResMut<SceneRuntime>, active: Res<ActiveScene>, mut buffers: ResMut<Assets<ShaderBuffer>>, mut q: Query<(&mut Transform, &mut Visibility), Without<Camera3d>>) {
+    let _system_time = crate::performance::system_scope("scene_render.upload");
     let rt = &mut *rt;
     // The glow list: an actor's +0x90 while mode 0x10 (`moby_lod::glow_word`; Clank's pulse), written when it changes.
     if let Some(extra) = &rt.extra {
@@ -1286,6 +1303,33 @@ fn force_hidden(mut q: Query<&mut Visibility, With<SceneHidden>>) {
 mod tests {
     use super::*;
     use rc_formats::font::{Glyph, GLYPHS};
+
+    #[test]
+    fn completed_scene_releases_slots_and_surviving_meshes_together() {
+        let mut world = World::new();
+        let mut table = rc_game::moby_runtime::MobyTable::new(vec![], 1);
+        for counter in (0..20).step_by(2) {
+            let id = table.create(13, None, counter).expect("previous scene must free its slot");
+            let live = world.spawn_empty().id();
+            let retired = world.spawn_empty().id();
+            world.despawn(retired);
+            let unrelated = world.spawn_empty().id();
+            let mut actors = vec![Actor {
+                anim: Arc::new(MobyAnimClass { joint_count: 0, skeleton: vec![], rest: vec![], parent_word: vec![], sequences: vec![] }),
+                o_class: 13, joint_lists: Arc::new(vec![]), pose: None, moby: Some(id),
+                slot: 0, chunk: None, scale: 1.0, base: 0, slots: 0,
+                entities: vec![live, retired], glow: None, glow_drawn: None,
+            }];
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            retire_scene_actors(&mut actors, Some((&mut table, counter)), &mut Commands::new(&mut queue, &world));
+            queue.apply(&mut world);
+            assert!(actors.is_empty());
+            assert!(world.get_entity(live).is_err());
+            assert!(world.get_entity(unrelated).is_ok());
+            assert!(table.create(13, None, counter + 1).is_none(), "respect the slot reuse delay");
+            world.despawn(unrelated);
+        }
+    }
 
     /// `DrawScreenFade`: two opaque black bars of `h` pixels, top and bottom, full width.
     #[test]

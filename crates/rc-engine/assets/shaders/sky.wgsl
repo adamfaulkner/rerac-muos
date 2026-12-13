@@ -26,9 +26,20 @@
 
 struct SkyVertexOutput {
     @builtin(position) position: vec4<f32>,
+#ifdef RERAC_GLES
+    @location(0) uv: vec2<f32>,
+#else
     @location(0) @interpolate(linear) uv: vec2<f32>,
+#endif
     // Raw GS RGBA bytes (0..255).
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
+#ifdef SKY_BATCHED
+    @location(2) @interpolate(flat) rect: vec2<u32>,
+#endif
 }
 
 @vertex
@@ -50,6 +61,14 @@ fn vertex(v: Vertex) -> SkyVertexOutput {
 #else
     out.color = vec4<f32>(128.0);
 #endif
+#ifdef SKY_BATCHED
+    out.rect = vec2<u32>(v.uv_b);
+#endif
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.uv *= out.position.w;
+    out.color *= out.position.w;
+#endif
     return out;
 }
 
@@ -60,11 +79,24 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: SkyVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: SkyVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.uv *= raw.position.w;
+    in.color *= raw.position.w;
+#endif
     // GS integer colour: the interpolated RGBA is truncated to 8 bits per channel.
     let c = floor(in.color);
 #ifdef SKY_TEXTURED
+#ifdef SKY_BATCHED
+    let offset = vec2<f32>(in.rect >> vec2<u32>(12u));
+    let size = vec2<f32>((in.rect & vec2<u32>(4095u)) + vec2<u32>(1u));
+    let pixel = clamp(in.uv * size, vec2<f32>(0.5), size - vec2<f32>(0.5));
+    let t = textureSample(tex, tex_sampler, (offset + pixel) / vec2<f32>(textureDimensions(tex)));
+#else
     let t = textureSample(tex, tex_sampler, in.uv);
+#endif
     let rgb = min(t.rgb * c.rgb / 128.0, vec3<f32>(1.0));
     let a_s = min(floor(round(t.a * 255.0) * c.a / 128.0), 255.0);
 #else

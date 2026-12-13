@@ -1,0 +1,726 @@
+diff --git a/vendor/bevy-render/src/mesh/allocator.rs b/vendor/bevy-render/src/mesh/allocator.rs
+index 060993e..0d46b6c 100644
+--- a/vendor/bevy-render/src/mesh/allocator.rs
++++ b/vendor/bevy-render/src/mesh/allocator.rs
+@@ -2,6 +2,7 @@
+ 
+ use alloc::borrow::Cow;
+ use bevy_mesh::Indices;
++use bevy_platform::collections::HashSet;
+ 
+ use bevy_app::{App, Plugin};
+ use bevy_asset::AssetId;
+@@ -9,10 +10,10 @@ use bevy_derive::{Deref, DerefMut};
+ use bevy_ecs::{
+     resource::Resource,
+     schedule::IntoScheduleConfigs as _,
+-    system::{Res, ResMut},
++    system::{Local, Res, ResMut},
+     world::{FromWorld, World},
+ };
+-use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
++use wgpu::{BufferSize, BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
+ 
+ #[cfg(feature = "morph")]
+ use bevy_mesh::morph::MorphAttributes;
+@@ -238,6 +239,38 @@ impl FromWorld for MeshAllocator {
+     }
+ }
+ 
++#[derive(Default)]
++struct ReusableMeshes {
++    vertices: HashSet<AssetId<Mesh>>,
++    indices: HashSet<AssetId<Mesh>>,
++}
++
++// Bounded source snapshots; GPU index contents may have been compacted later.
++#[derive(Default)]
++pub struct IndexSnapshots {
++    entries: std::collections::HashMap<AssetId<Mesh>, (ElementLayout, Vec<u8>, crate::render_resource::BufferId, u32, u32)>,
++    bytes: usize,
++}
++
++impl IndexSnapshots {
++    fn remove(&mut self, id: &AssetId<Mesh>) {
++        if let Some((_, old, _, _, _)) = self.entries.remove(id) { self.bytes -= old.len(); }
++    }
++    fn remember(&mut self, id: AssetId<Mesh>, layout: ElementLayout, data: &[u8],
++        buffer: crate::render_resource::BufferId, start: u32, end: u32) {
++        if let Some((old_layout, old, old_buffer, old_start, old_end)) = self.entries.get_mut(&id) {
++            if *old_layout == layout && old == data {
++                *old_buffer = buffer; *old_start = start; *old_end = end; return;
++            }
++        }
++        self.remove(&id);
++        if data.len() > 65536 { return; }
++        if self.bytes + data.len() > 1048576 { self.entries.clear(); self.bytes = 0; }
++        self.entries.insert(id, (layout, data.to_vec(), buffer, start, end));
++        self.bytes += data.len();
++    }
++}
++
+ /// A system that processes newly-extracted or newly-removed meshes and writes
+ /// their data into buffers or frees their data as appropriate.
+ pub fn allocate_and_free_meshes(
+@@ -247,9 +280,66 @@ pub fn allocate_and_free_meshes(
+     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
+     render_device: Res<RenderDevice>,
+     render_queue: Res<RenderQueue>,
++    mut index_snapshots: Local<IndexSnapshots>,
+ ) {
++    static REUSE_VERTICES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
++        std::env::var("RC_MESH_REUSE_VERTEX").as_deref() == Ok("1"));
++    static REUSE_INDICES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
++        std::env::var("RC_MESH_REUSE_INDEX").as_deref() == Ok("1"));
++    let mut reusable = ReusableMeshes::default();
++    if *REUSE_INDICES {
++        // A removed ID may be reinserted in the same frame. Never use its old snapshot.
++        for id in &extracted_meshes.removed { index_snapshots.remove(id); }
++        let extracted_ids: HashSet<_> = extracted_meshes.extracted.iter().map(|(id, _)| *id).collect();
++        for id in extracted_meshes.modified.iter().chain(extracted_meshes.added.iter()) {
++            if !extracted_ids.contains(id) { index_snapshots.remove(id); }
++        }
++        for (id, mesh) in &extracted_meshes.extracted {
++            let (Some(data), Some(layout)) = (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh)) else {
++                index_snapshots.remove(id); continue;
++            };
++            if mesh.get_vertex_buffer_size() == 0 || data.is_empty() {
++                index_snapshots.remove(id); continue;
++            }
++            let key = MeshAllocationKey::new(*id, ElementClass::Index);
++            let resident = mesh_allocator.key_to_slab.get(&key).and_then(|slab_id| {
++                let slab = mesh_allocator.slabs.get(slab_id)?;
++                if !matches!(slab, Slab::LargeObject(_)) || slab.element_layout() != &layout { return None; }
++                mesh_allocator.slab_allocation_slice(&key, *slab_id)
++            });
++            if extracted_meshes.modified.contains(id) && !extracted_meshes.removed.contains(id)
++                && resident.is_some_and(|slice| {
++                    let capacity = u64::from(slice.range.end - slice.range.start) * layout.size;
++                    capacity >= data.len() as u64 && index_snapshots.entries.get(id)
++                        .is_some_and(|(old_layout, old, old_buffer, start, end)|
++                            *old_layout == layout && old == data && *old_buffer == slice.buffer.id()
++                            && *start == slice.range.start && *end == slice.range.end)
++                }) {
++                reusable.indices.insert(*id);
++            }
++        }
++    }
++    if *REUSE_VERTICES {
++        for (id, mesh) in &extracted_meshes.extracted {
++            let size = mesh.get_vertex_buffer_size() as u64;
++            let key = MeshAllocationKey::new(*id, ElementClass::Vertex);
++            let Some(&slab_id) = mesh_allocator.key_to_slab.get(&key) else { continue };
++            // The handheld uses dedicated vertex buffers. Leave shared slab
++            // allocation and growth on Bevy's existing path.
++            if !matches!(mesh_allocator.slabs.get(&slab_id), Some(Slab::LargeObject(_))) { continue; }
++            let layout = ElementLayout::vertex(&mut mesh_vertex_buffer_layouts, mesh);
++            let same_layout = mesh_allocator.slabs.get(&slab_id).is_some_and(|slab| slab.element_layout() == &layout);
++            let resident_size = mesh_allocator.slab_allocation_slice(&key, slab_id)
++                .map(|slice| u64::from(slice.range.end - slice.range.start) * layout.size);
++            if reusable_vertex(extracted_meshes.modified.contains(id), extracted_meshes.removed.contains(id),
++                size, resident_size, same_layout) {
++                reusable.vertices.insert(*id);
++            }
++        }
++    }
++
+     // Process removed or modified meshes.
+-    mesh_allocator.free_meshes(&extracted_meshes);
++    mesh_allocator.free_meshes(&extracted_meshes, &reusable);
+ 
+     // Process newly-added or modified meshes.
+     mesh_allocator.allocate_meshes(
+@@ -258,7 +348,28 @@ pub fn allocate_and_free_meshes(
+         &mut mesh_vertex_buffer_layouts,
+         &render_device,
+         &render_queue,
++        &reusable,
+     );
++    if *REUSE_INDICES {
++        // Record the actual allocation only after Bevy has allocated/uploaded it.
++        // A later replacement (including world-index compaction) invalidates it.
++        for (id, mesh) in &extracted_meshes.extracted {
++            let (Some(data), Some(layout), Some(slice)) =
++                (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh), mesh_allocator.mesh_index_slice(id)) else {
++                index_snapshots.remove(id); continue;
++            };
++            if mesh.get_vertex_buffer_size() == 0 || data.is_empty() { index_snapshots.remove(id); continue; }
++            index_snapshots.remember(*id, layout, data, slice.buffer.id(), slice.range.start, slice.range.end);
++        }
++    }
++}
++
++/// An in-place upload must have a live same-layout allocation and a wgpu
++/// aligned, nonempty write; added-only and unused IDs stay on the usual
++/// free/allocate path. A compatible modified replacement is fully overwritten.
++fn reusable_vertex(modified: bool, removed: bool, size: u64, resident_size: Option<u64>, same_layout: bool) -> bool {
++    modified && !removed && size != 0 && size.is_multiple_of(COPY_BUFFER_ALIGNMENT)
++        && same_layout && resident_size == Some(size)
+ }
+ 
+ impl MeshAllocator {
+@@ -366,6 +477,7 @@ impl MeshAllocator {
+         mesh_vertex_buffer_layouts: &mut MeshVertexBufferLayouts,
+         render_device: &RenderDevice,
+         render_queue: &RenderQueue,
++        reusable: &ReusableMeshes,
+     ) {
+         let mut allocation_stage = self.slab_allocator.stage_allocation();
+ 
+@@ -379,7 +491,10 @@ impl MeshAllocator {
+             // Allocate vertex data. Note that we can only pack mesh vertex data
+             // together if the platform supports it.
+             let vertex_element_layout = ElementLayout::vertex(mesh_vertex_buffer_layouts, mesh);
+-            if self.general_vertex_slabs_supported {
++            if reusable.vertices.contains(mesh_id) {
++                // Keep the resident allocation; its complete contents are
++                // overwritten after any other slab growth is committed.
++            } else if self.general_vertex_slabs_supported {
+                 allocation_stage.allocate(
+                     &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
+                     vertex_buffer_size,
+@@ -397,12 +512,12 @@ impl MeshAllocator {
+             if let (Some(index_buffer_data), Some(index_element_layout)) =
+                 (mesh.get_index_buffer_bytes(), ElementLayout::index(mesh))
+             {
+-                allocation_stage.allocate(
++                if !reusable.indices.contains(mesh_id) { allocation_stage.allocate(
+                     &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
+                     index_buffer_data.len() as u64,
+                     index_element_layout,
+                     mesh_allocator_settings,
+-                );
++                ); }
+             }
+ 
+             // Allocate morph target data.
+@@ -422,8 +537,20 @@ impl MeshAllocator {
+ 
+         // Copy new mesh data in.
+         for (mesh_id, mesh) in &extracted_meshes.extracted {
+-            self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
+-            self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
++            if reusable.vertices.contains(mesh_id) {
++                let slice = self.mesh_vertex_slice(mesh_id).expect("reused mesh allocation disappeared");
++                let len = mesh.get_vertex_buffer_size();
++                let stride = mesh.get_mesh_vertex_buffer_layout(mesh_vertex_buffer_layouts).0.layout().array_stride;
++                let offset = u64::from(slice.range.start) * stride;
++                if let Some(mut target) = render_queue.write_buffer_with(slice.buffer, offset, BufferSize::new(len as u64).expect("nonempty reused mesh")) {
++                    mesh.write_packed_vertex_buffer_data(target.slice(..len));
++                }
++            } else {
++                self.copy_mesh_vertex_data(mesh_id, mesh, render_device, render_queue);
++            }
++            if !reusable.indices.contains(mesh_id) {
++                self.copy_mesh_index_data(mesh_id, mesh, render_device, render_queue);
++            }
+             #[cfg(feature = "morph")]
+             self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
+         }
+@@ -497,12 +624,9 @@ impl MeshAllocator {
+ 
+     /// Frees allocations for meshes that were removed, modified, or re-extracted
+     /// this frame.
+-    fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>) {
++    fn free_meshes(&mut self, extracted_meshes: &ExtractedAssets<RenderMesh>, reusable: &ReusableMeshes) {
+         let mut deallocation_stage = self.slab_allocator.stage_deallocation();
+ 
+-        // TODO: Consider explicitly reusing allocations for changed meshes of
+-        // the same size
+-
+         // Free every mesh that `allocate_meshes` is about to reallocate. Despite
+         // its name, `added` holds every mesh extracted this frame rather than only
+         // the new ones, so it's exactly that set. This catches a mesh
+@@ -515,8 +639,12 @@ impl MeshAllocator {
+             .chain(extracted_meshes.added.iter());
+ 
+         for mesh_id in meshes_to_free {
+-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
+-            deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
++            if !reusable.vertices.contains(mesh_id) {
++                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Vertex));
++            }
++            if !reusable.indices.contains(mesh_id) {
++                deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::Index));
++            }
+             #[cfg(feature = "morph")]
+             deallocation_stage.free(&MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget));
+         }
+@@ -648,6 +776,7 @@ mod tests {
+     fn small_slab_settings() -> MeshAllocatorSettings {
+         MeshAllocatorSettings {
+             slab_allocator_settings: SlabAllocatorSettings {
++                max_allocation_nodes: 128 * 1024,
+                 min_slab_size: 1024,
+                 max_slab_size: 4096,
+                 large_threshold: 512,
+@@ -716,12 +845,13 @@ mod tests {
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+         assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
+ 
+         // Being present in `added` alone must be enough to release the previous
+         // allocation.
+-        mesh_allocator.free_meshes(&extracted_meshes);
++        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
+ 
+         assert!(
+             mesh_allocator.key_to_slab.is_empty(),
+@@ -749,12 +879,13 @@ mod tests {
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+         assert!(mesh_allocator.mesh_vertex_slice(&mesh_id).is_some());
+ 
+         let mut extracted_meshes = ExtractedAssets::<RenderMesh>::default();
+         extracted_meshes.modified.insert(mesh_id);
+-        mesh_allocator.free_meshes(&extracted_meshes);
++        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
+ 
+         assert!(
+             mesh_allocator.key_to_slab.is_empty(),
+@@ -780,6 +911,7 @@ mod tests {
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+ 
+         assert!(has_allocation(
+@@ -799,7 +931,7 @@ mod tests {
+             ElementClass::MorphTarget
+         ));
+ 
+-        mesh_allocator.free_meshes(&extracted_meshes);
++        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
+ 
+         assert!(
+             mesh_allocator.key_to_slab.is_empty(),
+@@ -824,6 +956,7 @@ mod tests {
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+         assert!(has_allocation(
+             &mesh_allocator,
+@@ -833,13 +966,14 @@ mod tests {
+ 
+         // The same ID comes back as a bare vertex-only mesh.
+         let extracted_meshes = extracted_mesh(mesh_id, test_mesh());
+-        mesh_allocator.free_meshes(&extracted_meshes);
++        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
+         mesh_allocator.allocate_meshes(
+             &settings,
+             &extracted_meshes,
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+ 
+         assert!(has_allocation(
+@@ -874,6 +1008,7 @@ mod tests {
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+         assert_eq!(mesh_allocator.slab_count(), 1);
+         let original_slab =
+@@ -882,13 +1017,14 @@ mod tests {
+         // Adding a normal attribute widens the vertex, which needs a slab with a
+         // different element layout.
+         let extracted_meshes = extracted_mesh(mesh_id, wider_vertex_mesh());
+-        mesh_allocator.free_meshes(&extracted_meshes);
++        mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
+         mesh_allocator.allocate_meshes(
+             &settings,
+             &extracted_meshes,
+             &mut mesh_vertex_buffer_layouts,
+             &render_device,
+             &render_queue,
++            &ReusableMeshes::default(),
+         );
+ 
+         let new_slab =
+@@ -944,13 +1080,14 @@ mod tests {
+         let mut baseline = None;
+         for _ in 0..rounds {
+             let extracted_meshes = build(mesh_id, build_mesh());
+-            mesh_allocator.free_meshes(&extracted_meshes);
++            mesh_allocator.free_meshes(&extracted_meshes, &ReusableMeshes::default());
+             mesh_allocator.allocate_meshes(
+                 &settings,
+                 &extracted_meshes,
+                 &mut mesh_vertex_buffer_layouts,
+                 &render_device,
+                 &render_queue,
++                &ReusableMeshes::default(),
+             );
+ 
+             let size = mesh_allocator.slabs_size();
+diff --git a/vendor/bevy-render/src/pipelined_rendering.rs b/vendor/bevy-render/src/pipelined_rendering.rs
+index 9806ff4..bd42b98 100644
+--- a/vendor/bevy-render/src/pipelined_rendering.rs
++++ b/vendor/bevy-render/src/pipelined_rendering.rs
+@@ -10,6 +10,23 @@ use bevy_tasks::ComputeTaskPool;
+ 
+ use crate::RenderApp;
+ 
++#[derive(Default)]
++struct ExtractProfile {
++    frames: u32,
++    receive_ns: u128,
++    extract_ns: u128,
++}
++
++std::thread_local! {
++    static EXTRACT_PROFILE: std::cell::RefCell<ExtractProfile> = std::cell::RefCell::new(ExtractProfile::default());
++}
++
++fn extract_profile_enabled() -> bool {
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
++        std::env::var("RC_EXTRACT_PROFILE").as_deref() == Ok("1"));
++    *ENABLED
++}
++
+ /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
+ ///
+ /// The Main schedule of this app can be used to run logic after the render schedule starts, but
+@@ -182,18 +199,36 @@ impl Plugin for PipelinedRenderingPlugin {
+ // This function waits for the rendering world to be received,
+ // runs extract, and then sends the rendering world back to the render thread.
+ fn renderer_extract(app_world: &mut World, _world: &mut World) {
++    let profiling = extract_profile_enabled();
+     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
+         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
+             // we use a scope here to run any main thread tasks that the render world still needs to run
+             // while we wait for the render world to be received.
+-            if let Some(mut render_app) = ComputeTaskPool::get()
++            let receive_started = profiling.then(std::time::Instant::now);
++            let app = ComputeTaskPool::get()
+                 .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
+                     s.spawn(async { render_channels.recv().await });
+                 })
+                 .pop()
+-                .unwrap()
+-            {
++                .unwrap();
++            let receive_ns = receive_started.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
++            if let Some(mut render_app) = app {
++                let extract_started = profiling.then(std::time::Instant::now);
+                 render_app.extract(world);
++                if let Some(started) = extract_started {
++                    EXTRACT_PROFILE.with(|p| {
++                        let mut p = p.borrow_mut();
++                        p.frames += 1;
++                        p.receive_ns += receive_ns;
++                        p.extract_ns += started.elapsed().as_nanos();
++                        if p.frames == 120 {
++                            println!("extract work: {} frames, receive/executor {:.3}ms/frame, extract {:.3}ms/frame (wall)",
++                                p.frames, p.receive_ns as f64 / p.frames as f64 / 1e6,
++                                p.extract_ns as f64 / p.frames as f64 / 1e6);
++                            *p = ExtractProfile::default();
++                        }
++                    });
++                }
+ 
+                 render_channels.send_blocking(render_app);
+             } else {
+diff --git a/vendor/bevy-render/src/slab_allocator.rs b/vendor/bevy-render/src/slab_allocator.rs
+index 703f404..249ec0e 100644
+--- a/vendor/bevy-render/src/slab_allocator.rs
++++ b/vendor/bevy-render/src/slab_allocator.rs
+@@ -144,6 +144,12 @@ where
+ /// and performance. You can adjust them as desired for your application. Most
+ /// applications can stick with the default values.
+ pub struct SlabAllocatorSettings {
++    /// Maximum bookkeeping nodes in each slab's offset allocator.
++    ///
++    /// Nodes describe both live allocations and free regions. A full node pool
++    /// causes allocation to spill into another slab; it never drops an item.
++    /// Must be in `4..u32::MAX - 1`. The default preserves upstream's 131,072.
++    pub max_allocation_nodes: u32,
+     /// The minimum size of a slab (hardware buffer), in bytes.
+     ///
+     /// The default value is 1 MiB.
+@@ -179,6 +185,7 @@ pub struct SlabAllocatorSettings {
+ impl Default for SlabAllocatorSettings {
+     fn default() -> Self {
+         Self {
++            max_allocation_nodes: 128 * 1024,
+             // 1 MiB
+             min_slab_size: 1024 * 1024,
+             // 512 MiB
+@@ -1072,7 +1079,10 @@ where
+             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
+ 
+         let mut new_slab = GeneralSlab {
+-            allocator: Allocator::new(max_slab_slot_capacity),
++            allocator: {
++                assert!((4..u32::MAX - 1).contains(&settings.max_allocation_nodes));
++                Allocator::with_max_allocs(max_slab_slot_capacity, settings.max_allocation_nodes)
++            },
+             buffer: None,
+             resident_allocations: HashMap::default(),
+             pending_allocations: HashMap::default(),
+@@ -1188,6 +1198,7 @@ mod tests {
+     /// Small slabs, so that a leak shows up as slab growth within a few rounds.
+     fn test_settings() -> SlabAllocatorSettings {
+         SlabAllocatorSettings {
++            max_allocation_nodes: 128 * 1024,
+             // 256 slots.
+             min_slab_size: 1024,
+             // 1024 slots.
+diff --git a/vendor/bevy-render/src/texture/texture_attachment.rs b/vendor/bevy-render/src/texture/texture_attachment.rs
+index 4af5a7f..92ecda0 100644
+--- a/vendor/bevy-render/src/texture/texture_attachment.rs
++++ b/vendor/bevy-render/src/texture/texture_attachment.rs
+@@ -176,4 +176,9 @@ impl OutputColorAttachment {
+     pub fn needs_present(&self) -> bool {
+         !self.is_first_call.load(Ordering::SeqCst)
+     }
++
++    /// Record rendering through an aliased main attachment without another copy.
++    pub(crate) fn mark_written(&self) {
++        self.is_first_call.store(false, Ordering::SeqCst);
++    }
+ }
+diff --git a/vendor/bevy-render/src/view/mod.rs b/vendor/bevy-render/src/view/mod.rs
+--- a/vendor/bevy-render/src/view/mod.rs
++++ b/vendor/bevy-render/src/view/mod.rs
+@@ -692,6 +692,11 @@
+     pub offset: u32,
+ }
+
++/// Keep the stored multisample color for a later camera that shares the
++/// attachment and resolves it. This view must have no resolved-color readers.
++#[derive(Component, ExtractComponent, Clone, Copy)]
++pub struct DeferMsaaResolve;
++
+ #[derive(Component, Clone)]
+ pub struct ViewTarget {
+     main_textures: MainTargetTextures,
+@@ -701,6 +706,7 @@
+     main_texture: Arc<AtomicUsize>,
+     /// The final output attachment this view will present to, if available.
+     out_texture: Option<OutputColorAttachment>,
++    defer_msaa_resolve: bool,
+     /// Color space of values stored in the main texture (for blit conversion to output)
+     pub compositing_space: Option<CompositingSpace>,
+ }
+@@ -711,6 +717,12 @@
+ /// [`OutputColorAttachment`] to this resource before [`prepare_view_targets`] is called.
+ #[derive(Resource, Default, Deref, DerefMut)]
+ pub struct ViewTargetAttachments(HashMap<NormalizedRenderTarget, OutputColorAttachment>);
++
++/// Explicitly nominated image targets that may double as their main color texture.
++/// Callers must refresh this map before `prepare_view_targets`. Only full-size,
++/// single-sample, replace-only camera groups with matching formats are eligible.
++#[derive(Resource, Default, Deref, DerefMut)]
++pub struct ViewTargetImageAliases(HashMap<NormalizedRenderTarget, CachedTexture>);
+
+ pub struct PostProcessWrite<'a> {
+     pub source: &'a TextureView,
+@@ -823,11 +835,15 @@
+
+     /// Retrieve this target's main texture's color attachment.
+     pub fn get_color_attachment(&self) -> RenderPassColorAttachment<'_> {
+-        if self.main_texture.load(Ordering::SeqCst) == 0 {
++        let mut attachment = if self.main_texture.load(Ordering::SeqCst) == 0 {
+             self.main_textures.a.get_attachment()
+         } else {
+             self.main_textures.b.get_attachment()
+-        }
++        };
++        if self.defer_msaa_resolve {
++            attachment.resolve_target = None;
++        }
++        attachment
+     }
+
+     /// Retrieve this target's "unsampled" main texture's color attachment.
+@@ -924,6 +940,21 @@
+         &self,
+         clear_color: Option<LinearRgba>,
+     ) -> Option<RenderPassColorAttachment<'_>> {
++        // An explicitly aliased replace-only image already contains this view.
++        // Keep output-write bookkeeping, but never sample and render into the
++        // same texture. A postprocess that flips to B still takes the usual copy.
++        if clear_color.is_none()
++            && let Some(output) = &self.out_texture
++            && self.main_texture_view().id() == output.view.id()
++        {
++            output.mark_written();
++            static SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++            let skipped = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
++            if skipped == 1 || skipped.is_multiple_of(120) {
++                bevy_log::info!("image main-target alias: {skipped} identity output copies skipped");
++            }
++            return None;
++        }
+         self.out_texture
+             .as_ref()
+             .map(|t| t.get_attachment(clear_color))
+@@ -1196,10 +1227,13 @@
+     Msaa,
+ );
+
++type PreviousImageTarget = (CachedTexture, CachedTexture, Arc<AtomicUsize>);
++
+ pub fn prepare_view_targets(
+     mut commands: Commands,
+     clear_color_global: Res<ClearColor>,
+     render_device: Res<RenderDevice>,
++    render_queue: Res<RenderQueue>,
+     mut texture_cache: ResMut<TextureCache>,
+     cameras: Query<(
+         Entity,
+@@ -1207,14 +1241,17 @@
+         &ExtractedView,
+         &CameraMainTextureUsages,
+         &Msaa,
++        Has<DeferMsaaResolve>,
+     )>,
+     view_target_attachments: Res<ViewTargetAttachments>,
++    image_aliases: Option<Res<ViewTargetImageAliases>>,
+     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
++    mut previous_image_targets: Local<HashMap<MainTextureKey, PreviousImageTarget>>,
+ ) {
+     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
+
+     let mut textures = <HashMap<_, _>>::default();
+-    for (entity, camera, view, texture_usage, msaa) in cameras.iter() {
++    for (entity, camera, view, texture_usage, msaa, defer_msaa_resolve) in cameras.iter() {
+         let Some(target_size) = camera.physical_target_size else {
+             // If we don't have a target size, we can't create the main texture and have to bail
+             commands.entity(entity).try_remove::<ViewTarget>();
+@@ -1257,6 +1294,9 @@
+             *msaa,
+         );
+         let (a, b, sampled, main_texture) = textures.entry(key.clone()).or_insert_with(|| {
++            let nominated = camera.target.as_ref()
++                .is_some_and(|target| image_aliases.as_ref().is_some_and(|aliases| aliases.contains_key(target)))
++                || previous_image_targets.contains_key(&key);
+             let descriptor = TextureDescriptor {
+                 label: None,
+                 size: target_size.to_extents(),
+@@ -1264,20 +1304,60 @@
+                 sample_count: 1,
+                 dimension: TextureDimension::D2,
+                 format: main_texture_format,
+-                usage: texture_usage.0,
++                usage: texture_usage.0 | if nominated {
++                    TextureUsages::COPY_SRC | TextureUsages::COPY_DST
++                } else { TextureUsages::empty() },
+                 view_formats: match main_texture_format {
+                     TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
+                     TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
+                     _ => &[],
+                 },
+             };
+-            let a = texture_cache.get(
++            let alias = camera.target.as_ref().and_then(|target| {
++                if !matches!(target, NormalizedRenderTarget::Image(_)) || msaa.samples() != 1 {
++                    return None;
++                }
++                let candidate = image_aliases.as_ref()?.get(target)?;
++                if candidate.texture.size() != descriptor.size
++                    || candidate.texture.format() != main_texture_format
++                    || candidate.texture.sample_count() != 1
++                    || !candidate.texture.usage().contains(descriptor.usage)
++                {
++                    return None;
++                }
++                // A camera with automatic/alpha output would composite against
++                // its own destination. Fall back for the entire shared target.
++                let replace_only = cameras.iter().all(|(_, other, other_view, other_usage, other_msaa, _)| {
++                    if other.target.as_ref() != Some(target) { return true; }
++                    other.viewport.is_none()
++                        && other.compositing_space.is_none()
++                        && other.physical_target_size == Some(target_size)
++                        && other_view.target_format == main_texture_format
++                        && other_usage.0 == texture_usage.0
++                        && other_msaa.samples() == 1
++                        && match other.output_mode {
++                            bevy_camera::CameraOutputMode::Skip => true,
++                            bevy_camera::CameraOutputMode::Write {
++                                blend_state: Some(blend), clear_color: ClearColorConfig::None,
++                            } => blend == wgpu::BlendState::REPLACE,
++                            _ => false,
++                        }
++                });
++                if replace_only {
++                    static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++                    if !REPORTED.swap(true, Ordering::Relaxed) {
++                        bevy_log::info!("image main-target alias active: matching replace-only camera group; identity output copies skipped");
++                    }
++                    Some(candidate.clone())
++                } else { None }
++            });
++            let a = alias.unwrap_or_else(|| texture_cache.get(
+                 &render_device,
+                 TextureDescriptor {
+                     label: Some("main_texture_a"),
+                     ..descriptor
+                 },
+-            );
++            ));
+             let b = texture_cache.get(
+                 &render_device,
+                 TextureDescriptor {
+@@ -1305,7 +1385,7 @@
+             };
+             // re-use the same atomics frame to frame for views with the same main texture
+             // to ensure post process writes persist through msaa writeback
+-            let main_texture = match main_texture_atomics.entry(key) {
++            let main_texture = match main_texture_atomics.entry(key.clone()) {
+                 Entry::Occupied(e) => e
+                     .get()
+                     .upgrade()
+@@ -1316,6 +1396,27 @@
+                     arc
+                 }
+             };
++            if nominated && msaa.samples() == 1 {
++                if let Some((old_a, old_b, old_current)) = previous_image_targets.get(&key) {
++                    // Read the completed frame's atomic now: postprocessing may
++                    // have flipped it after the preceding PrepareViews call.
++                    let source = if old_current.load(Ordering::SeqCst) == 0 { old_a } else { old_b };
++                    let destination = if main_texture.load(Ordering::SeqCst) == 0 { &a } else { &b };
++                    if source.texture.id() != destination.texture.id()
++                        && source.texture.size() == destination.texture.size()
++                        && source.texture.format() == destination.texture.format()
++                        && source.texture.usage().contains(TextureUsages::COPY_SRC)
++                    {
++                        let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                            label: Some("image alias transition preservation"),
++                        });
++                        encoder.copy_texture_to_texture(source.texture.as_image_copy(),
++                            destination.texture.as_image_copy(), descriptor.size);
++                        render_queue.submit([encoder.finish()]);
++                    }
++                }
++                previous_image_targets.insert(key, (a.clone(), b.clone(), main_texture.clone()));
++            }
+             (a, b, sampled, main_texture)
+         });
+
+@@ -1330,7 +1431,10 @@
+             main_textures,
+             main_texture_format,
+             out_texture: out_attachment.cloned(),
++            defer_msaa_resolve: defer_msaa_resolve
++                && matches!(camera.output_mode, bevy_camera::CameraOutputMode::Skip),
+             compositing_space: camera.compositing_space,
+         });
+     }
+-}
++    previous_image_targets.retain(|key, _| textures.contains_key(key));
++}

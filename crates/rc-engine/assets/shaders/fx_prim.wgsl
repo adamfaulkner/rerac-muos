@@ -23,34 +23,92 @@ struct FxParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: FxFog;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> params: FxParams;
 
+#ifdef RERAC_RETAINED_FX
+struct FxBankVertex {
+    position: vec4<f32>,
+    uv: vec4<f32>,
+    color: vec4<f32>,
+}
+#ifdef RERAC_LARGE_FX
+struct FxVertexBank { vertices: array<FxBankVertex, 320>, }
+#else
+struct FxVertexBank { vertices: array<FxBankVertex, 16>, }
+#endif
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var<uniform> vertex_bank: FxVertexBank;
+#endif
+
+#ifdef RERAC_POOL_SCROLL
+struct PoolMotionBank { records: array<vec4<f32>, 256>, }
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var<uniform> pool_motion: PoolMotionBank;
+#endif
+
 struct FxVertex {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+#ifdef RERAC_RETAINED_FX
+    // Local mesh index is independent of a shared vertex slab's base vertex.
+    @location(3) index: u32,
+#endif
 }
 
 struct FxVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     // RGBA bytes / 128 and GS F / 255, screen-space linear like the GS.
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
 }
 
 @vertex
 fn vertex(v: FxVertex) -> FxVertexOutput {
     var out: FxVertexOutput;
-    out.position = position_world_to_clip(v.position);
+#ifdef RERAC_RETAINED_FX
+    let record = vertex_bank.vertices[v.index];
+    var position = record.position.xyz;
+    out.uv = record.uv.xy;
+    out.color = record.color;
+#else
+    var position = v.position;
     out.uv = v.uv;
     out.color = v.color;
-    let depth = -position_world_to_view(v.position).z * 1024.0;
+#endif
+#ifdef RERAC_POOL_SCROLL
+    let motion = pool_motion.records[u32(params.misc.z)];
+    out.uv += motion.xy;
+    if (motion.z >= 0.0) { out.color.a = motion.z; }
+#endif
+#ifdef RERAC_GRID_HEIGHT
+    position.y = params.misc.z;
+#endif
+    out.position = position_world_to_clip(position);
+    let depth = -position_world_to_view(position).z * 1024.0;
     let f = max(min(depth * fog.params.x + fog.params.y, fog.params.w), fog.params.z);
     out.fog = trunc(f) / 255.0;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
 @fragment
-fn fragment(in: FxVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: FxVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let t = textureSample(tex, tex_sampler, in.uv);
     let ct = round(t * 255.0);
     // MODULATE on the bytes: floor(Ct·Cv / 128) (colour clamped to 255), A likewise.

@@ -380,7 +380,15 @@ impl ClassUpdate {
     }
 
     /// The port behind an update-slot key ([`ClassUpdate::key`]).
-    pub fn from_address(a: u32) -> Option<ClassUpdate> { ClassUpdate::every().find(|u| u.key() == a) }
+    pub fn from_address(a: u32) -> Option<ClassUpdate> {
+        static PORTS: std::sync::LazyLock<std::collections::HashMap<u32, ClassUpdate>> = std::sync::LazyLock::new(|| {
+            let mut ports = std::collections::HashMap::new();
+            // Preserve the original iterator's first match for duplicate keys.
+            for port in ClassUpdate::every() { ports.entry(port.key()).or_insert(port); }
+            ports
+        });
+        PORTS.get(&a).copied()
+    }
 
     /// [`ClassUpdate::ALL`] and every break-template copy (`Breakable(i)`).
     pub fn every() -> impl Iterator<Item = ClassUpdate> { ClassUpdate::ALL.into_iter().chain(breakables::ids().map(ClassUpdate::Breakable)).chain(crate::water::managers::ids().map(ClassUpdate::Water)).chain(crate::water::sea::ids().map(ClassUpdate::Sea)).chain(units::ids().map(ClassUpdate::Unit)) }
@@ -468,6 +476,21 @@ impl ClassUpdate {
             ClassUpdate::Sea(i) => crate::water::sea::PORTS[i as usize].classes,
             ClassUpdate::Unit(i) => units::PORTS[i as usize].classes,
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_lookup_tests {
+    use super::ClassUpdate;
+
+    #[test]
+    fn indexed_dispatch_matches_first_linear_match() {
+        for port in ClassUpdate::every() {
+            let key = port.key();
+            assert_eq!(ClassUpdate::from_address(key), ClassUpdate::every().find(|candidate| candidate.key() == key));
+        }
+        assert_eq!(ClassUpdate::from_address(0), ClassUpdate::every().find(|port| port.key() == 0));
+        assert_eq!(ClassUpdate::from_address(u32::MAX), ClassUpdate::every().find(|port| port.key() == u32::MAX));
     }
 }
 

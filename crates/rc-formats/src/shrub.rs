@@ -628,7 +628,12 @@ pub const SWAY_VF9: [f32; 4] = [0.2, 6000.0, f32::from_bits(0x392e_c33e), 0.5];
 
 /// The 256-entry signed-byte table `ShrubProc` copies to scratchpad 0x70003b00 (boot 0x1dfdf0, level01 0x1c4370):
 /// entry i = `trunc(−127 · sin(2πi / 256))` (every entry checked against the ELF data).
-pub fn sway_table(i: u32) -> i8 { (-127.0 * (std::f64::consts::TAU * (i & 0xff) as f64 / 256.0).sin()).trunc() as i8 }
+pub fn sway_table(i: u32) -> i8 {
+    static TABLE: std::sync::OnceLock<[i8; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| {
+        (-127.0 * (std::f64::consts::TAU * i as f64 / 256.0).sin()).trunc() as i8
+    }))[(i & 0xff) as usize]
+}
 
 /// `lb` + `sll 5` + `vitof12`: table entry / 128.
 fn sway_sin(i: u32) -> f32 { sway_table(i) as f32 / 128.0 }
@@ -977,6 +982,15 @@ mod tests {
         // Attenuation is linear in the squared distance.
         let [sxa, _] = wind_sway(2, 0, 0, [0.0, 0.0, 3000f32.sqrt()]).unwrap();
         assert!((sxa - sx * 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sway_table_matches_original_for_all_indices_and_wraps() {
+        for i in 0..256u32 {
+            let original = (-127.0 * (std::f64::consts::TAU * i as f64 / 256.0).sin()).trunc() as i8;
+            assert_eq!(sway_table(i), original);
+            assert_eq!(sway_table(i + 256), original);
+        }
     }
 
     #[test]

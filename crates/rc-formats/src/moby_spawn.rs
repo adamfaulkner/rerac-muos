@@ -499,7 +499,7 @@ mod tests {
             }
         };
         let seqs = (0..n)
-            .map(|k| Some(MobySequence { header: MobySequenceHeader { frame_count: 4, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.25 + k as f32 / 8.0); 4], triggers: vec![] }))
+            .map(|k| Some(MobySequence { header: MobySequenceHeader { frame_count: 4, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.25 + k as f32 / 8.0); 4].into(), triggers: vec![] }))
             .collect();
         MobyAnimClass { joint_count: 1, skeleton: vec![moby_anim::IDENTITY], rest: vec![[0.0; 3]], parent_word: vec![0], sequences: seqs }
     }
@@ -586,7 +586,7 @@ mod tests {
         let st = initial_state(577, &inst(577, [1.0, 1.0, 10.0]), Some(&p), &c, &env());
         assert_eq!((st.change_at, st.sequence, st.blend_ticks, st.position), (Some(ChangeAt::LoadPass), 4, Some(0), None));
         let (mut s, _) = st.anim_after_load(&c);
-        assert_eq!((s.seq_a, s.seq_b, s.frame_b, s.t, s.rate.to_bits()), (0, 4, 0, 0.0, ps2::MAX));
+        assert_eq!((s.seq_a, s.seq_b, s.frame_b, s.t, s.rate.to_bits()), (0, 4, 0, 0.0, moby_anim::INSTANT_BLEND_RATE));
         moby_anim::advance(&mut s, &c); // first frame: on sequence 4, one tick into its first key
         assert_eq!((s.seq_a, s.frame_a, s.frame_b, s.t), (4, 0, 1, 0.75));
         let p = pvar(0x270, &[]);

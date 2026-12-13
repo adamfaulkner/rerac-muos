@@ -39,12 +39,40 @@ struct Sprite {
     c: vec4<u32>,
 }
 
+#ifndef RERAC_VERTEX_DATA_TEXTURES
 struct Sprites {
     count: vec4<u32>,
     items: array<Sprite>,
 }
+#endif
 
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(3) var sprites_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<storage, read> sprites: Sprites;
+#endif
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_vec4u, data_vec2f, data_vec3f, data_vec4f, data_mat4f}
+#endif
+
+fn read_sprite_count() -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_u32(sprites_data, 0u);
+#else
+    return sprites.count.x;
+#endif
+}
+
+fn read_sprite(index: u32) -> Sprite {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    let o = 4u + index * 12u;
+    return Sprite(data_vec4f(sprites_data, o), data_vec4f(sprites_data, o + 4u), data_vec4u(sprites_data, o + 8u));
+#else
+    return sprites.items[index];
+#endif
+}
+
 
 struct ParticleVertex {
     @location(0) sprite_corner: u32,
@@ -55,7 +83,11 @@ struct ParticleVertexOutput {
     @location(0) uv: vec2<f32>,
     // Vertex RGBA bytes (0..255, 0x80 = 1.0): one value on a sprite (PRIM 0x54, flat), Gouraud on the lines and
     // ribbons (screen-linear like the GS).
+#ifdef RERAC_GLES
+    @location(1) color: vec4<f32>,
+#else
     @location(1) @interpolate(linear) color: vec4<f32>,
+#endif
     @location(2) @interpolate(flat) tag: u32,
 }
 
@@ -64,13 +96,23 @@ fn vertex(v: ParticleVertex) -> ParticleVertexOutput {
     var out: ParticleVertexOutput;
     let i = v.sprite_corner >> 2u;
     let k = v.sprite_corner & 3u;
-    if (i >= sprites.count.x) {
+    if (i >= read_sprite_count()) {
         // Unused quad: all four corners on one point outside the clip volume (no fragments).
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let s = sprites.items[i];
+    let s = read_sprite(i);
     let kind = (s.c.y >> 18u) & 3u;
+    // Particle texture alpha is at most 128 in GS units. For A's >=128
+    // depth-writing test, even its maximum texel cannot make a quad whose
+    // endpoint alphas are <=126 pass. Retain one unit of margin for GLES
+    // interpolation/rounding, and leave the color-only B pass unchanged.
+    let alpha0 = s.c.x >> 24u;
+    let alpha1 = select(alpha0, s.c.z >> 24u, kind >= 2u);
+    if (params.misc.x < 0.5 && params.misc.y >= 128.0 && max(alpha0, alpha1) < 127u) {
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
     var st = vec2<f32>(f32(k & 1u), f32(k >> 1u));
     var c = s.c.x;
     if (kind >= 2u) {
@@ -117,11 +159,20 @@ fn vertex(v: ParticleVertex) -> ParticleVertexOutput {
     out.uv = st;
     out.color = vec4<f32>(f32(c & 0xffu), f32((c >> 8u) & 0xffu), f32((c >> 16u) & 0xffu), f32(c >> 24u));
     out.tag = s.c.y;
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+#endif
     return out;
 }
 
 @fragment
-fn fragment(in: ParticleVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: ParticleVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+#endif
     let layer = i32(in.tag & 0xffffu);
     let additive = ((in.tag >> 16u) & 1u) != 0u;
     var t = textureSample(tex, tex_sampler, in.uv, layer);

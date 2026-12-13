@@ -39,6 +39,9 @@
 //! by the main tie list, so a part whose As can differ from 0x80 is drawn twice with the AREF 0x60 split
 //! (crate::gs_state). The second (clipping) list's TEST_1 = 0x5340b (AREF 0x40) is not modelled.
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
+use crate::graphics::WorldMaterialKey;
 use crate::gs_state::{self, AlphaRange, GsPass};
 use crate::level_load::LoadedLevel;
 use crate::pre_shadow::WorldDrawOrder;
@@ -51,9 +54,9 @@ use bevy::mesh::{Indices, MeshTag, MeshVertexAttribute, MeshVertexBufferLayoutRe
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
+    Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::level::LevelCore;
 use rc_formats::texture::{self, LevelTexture, Texture, TextureTable};
@@ -63,6 +66,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const SHADER_PATH: &str = "shaders/tie.wgsl";
+#[cfg(feature = "vertex-data-textures")]
+mod baked;
 
 /// Global tie draw-distance cap: boot `fun_001e9b10` stores 0x44340000 (720.0) in the word `TieProc`
 /// `pminw`s every instance distance with (boot gp−0x5c90 = 0x160f70).
@@ -74,6 +79,13 @@ pub const ATTRIBUTE_TIE_INFO: MeshVertexAttribute = MeshVertexAttribute::new("Ti
 pub const ATTRIBUTE_TIE_MORPH: MeshVertexAttribute = MeshVertexAttribute::new("TieMorph", 0x5449_454d, VertexFormat::Uint32);
 /// Per vertex: class-space morph delta (world units; fat vertices are drawn at position + k·delta).
 pub const ATTRIBUTE_TIE_DELTA: MeshVertexAttribute = MeshVertexAttribute::new("TieDelta", 0x5449_4544, VertexFormat::Float32x3);
+#[cfg(feature = "vertex-data-textures")]
+pub const ATTRIBUTE_TIE_TEXTURE: MeshVertexAttribute = MeshVertexAttribute::new("TieTexture", 0x5449_4554, VertexFormat::Uint32);
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_TIE_BAKED: MeshVertexAttribute = MeshVertexAttribute::new("TieBaked", 0x5449_4542, VertexFormat::Uint32x4);
+/// Compact handheld baked vertex: packed RGBA and `(instance << 2) | LOD`.
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_TIE_BAKED_FIXED: MeshVertexAttribute = MeshVertexAttribute::new("TieBakedFixed", 0x5449_4546, VertexFormat::Uint32x2);
 
 /// Tie classes, instances and their lit colour tables after load.
 pub struct LevelTies {
@@ -143,29 +155,59 @@ pub struct TieParams {
 }
 
 /// Tie material: texture × slot colour (GS MODULATE), per-instance fog, per-instance data in storage.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(GsPass)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(WorldMaterialKey))]
 pub struct TieMaterial {
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
-    #[storage(2, read_only)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(2, read_only))]
     /// The shared fog buffer (crate::game_camera::fog_buffer).
-    pub fog: Handle<bevy::render::storage::ShaderBuffer>,
-    #[uniform(3)]
+    pub fog: Handle<crate::render_data::ShaderBuffer>,
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub params: TieParams,
     /// One `TieInst` per gameplay instance (see tie.wgsl), indexed by `MeshTag`.
-    #[storage(4, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(4, read_only, visibility(vertex)))]
     pub instances: Handle<ShaderBuffer>,
     /// One `vec4<u32>` per instance, rewritten every frame (`tie_lod::TieLodState`).
-    #[storage(5, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(5, read_only, visibility(vertex)))]
     pub lods: Handle<ShaderBuffer>,
+    /// Fixed baked geometry reads its per-instance LOD and fog from this bank.
+    #[cfg(feature = "vertex-data-textures")]
+    pub fixed_lod_bank: Handle<ShaderBuffer>,
     /// This draw's GS state (crate::gs_state).
     pub pass: GsPass,
+    pub original_textures: bool,
+}
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(TieMaterial, TieMaterialTextureBindings, WorldMaterialKey, |material: &TieMaterial| WorldMaterialKey::from(material),
+    {
+        #[texture(0, dimension = "2d_array")] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(3)] params: TieParams,
+    },
+    {
+        4 => instances: bevy::render::render_resource::ShaderStages::VERTEX,
+        5 => lods: bevy::render::render_resource::ShaderStages::VERTEX,
+    },
+    {
+        2 => fog: bevy::render::render_resource::ShaderStages::VERTEX_FRAGMENT,
+        6 => fixed_lod_bank: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
+);
+
+impl From<&TieMaterial> for WorldMaterialKey {
+    fn from(m: &TieMaterial) -> Self { Self { pass: m.pass, original_textures: m.original_textures } }
 }
 
 impl From<&TieMaterial> for GsPass {
     fn from(m: &TieMaterial) -> Self { m.pass }
+}
+
+impl crate::graphics::WorldTextureMaterial for TieMaterial {
+    fn original_textures(&self) -> bool { self.original_textures }
+    fn set_original_textures(&mut self, value: bool) { self.original_textures = value; }
 }
 
 impl Material for TieMaterial {
@@ -179,15 +221,43 @@ impl Material for TieMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize_world(descriptor);
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+        #[cfg(feature = "native-math")]
+        descriptor.vertex.shader_defs.push("RERAC_NATIVE_MATH".into());
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let attributes = vec![
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
             Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
             ATTRIBUTE_TIE_INFO.at_shader_location(2),
             ATTRIBUTE_TIE_MORPH.at_shader_location(3),
             ATTRIBUTE_TIE_DELTA.at_shader_location(4),
-        ])?];
+        ];
+        #[cfg(feature = "vertex-data-textures")]
+        let attributes = {
+            let fixed = layout.0.contains(ATTRIBUTE_TIE_BAKED_FIXED);
+            let mut attributes = vec![
+                Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+                Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
+                ATTRIBUTE_TIE_INFO.at_shader_location(2),
+            ];
+            if !fixed {
+                attributes.push(ATTRIBUTE_TIE_MORPH.at_shader_location(3));
+                attributes.push(ATTRIBUTE_TIE_DELTA.at_shader_location(4));
+            }
+            attributes.push(ATTRIBUTE_TIE_TEXTURE.at_shader_location(5));
+            if fixed {
+                descriptor.vertex.shader_defs.push("RERAC_BAKED_TIE".into());
+                descriptor.vertex.shader_defs.push("RERAC_FIXED_BAKED_TIE".into());
+                attributes.push(ATTRIBUTE_TIE_BAKED_FIXED.at_shader_location(6));
+            } else if layout.0.contains(ATTRIBUTE_TIE_BAKED) {
+                descriptor.vertex.shader_defs.push("RERAC_BAKED_TIE".into());
+                attributes.push(ATTRIBUTE_TIE_BAKED.at_shader_location(6));
+            }
+            attributes
+        };
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
         Ok(())
     }
 }
@@ -197,7 +267,7 @@ pub struct TieRenderPlugin;
 impl Plugin for TieRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<TieMaterial>::default())
-            .add_systems(crate::level_switch::LevelStartup, spawn_system)
+            .add_systems(crate::level_switch::LevelStartup, spawn_system.run_if(crate::level_switch::build_boot_world))
             .add_systems(crate::level_switch::LevelUnload, crate::level_switch::remove::<crate::tie_lod::TieLodState>)
             .add_systems(
                 PostUpdate,
@@ -243,6 +313,7 @@ struct Part {
     mesh: Handle<Mesh>,
     triangles: [usize; 3],
     slots: u64,
+    atlas_alpha: Option<AlphaRange>,
 }
 
 #[derive(Default)]
@@ -268,7 +339,7 @@ struct Stats {
     build: Duration,
 }
 
-fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut usize) -> Vec<Part> {
+fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut usize, atlas: Option<&crate::world_atlas::WorldAtlas>) -> Vec<Part> {
     #[derive(Default)]
     struct B {
         pos: Vec<[f32; 3]>,
@@ -280,6 +351,8 @@ fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut us
         remap: HashMap<(usize, usize, u16, u32), u32>,
         tris: [usize; 3],
         slots: u64,
+        #[cfg(feature = "vertex-data-textures")]
+        meta: Vec<u32>,
     }
     let mut by_key: BTreeMap<(usize, SamplerKey), B> = BTreeMap::new();
     let scale = c.class.header.scale;
@@ -289,6 +362,9 @@ fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut us
                 let Some(tex) = c.texture_table_index(tri.ad_gif) else { *untextured += 1; continue };
                 let Some(ad) = c.class.ad_gifs.get(tri.ad_gif as usize) else { *untextured += 1; continue };
                 let k12 = ad.tex1.data_lo as u32 & 0xfff;
+                #[cfg(feature = "vertex-data-textures")]
+                let metadata = atlas.map_or(0, |atlas| atlas.entries[&tex].bits
+                    | u32::from(SamplerKey::of(ad).clamp_s) << 8 | u32::from(SamplerKey::of(ad).clamp_t) << 9);
                 let b = by_key.entry((tex, SamplerKey::of(ad))).or_default();
                 b.tris[lod] += 1;
                 for vi in [tri.a, tri.b, tri.c] {
@@ -300,6 +376,8 @@ fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut us
                         b.info.push(vx.color as u32 & 63 | k12 << 20);
                         let [m1, m2] = vx.morph_colors.map(|s| s as u32 & 63);
                         b.morph.push(m1 | m2 << 6 | (vx.is_fat() as u32) << 12 | (lod as u32) << 13);
+                        #[cfg(feature = "vertex-data-textures")]
+                        b.meta.push(metadata);
                         b.slots |= 1 << (vx.color & 63);
                         if vx.is_fat() { b.slots |= 1 << m1 | 1 << m2; }
                         (b.pos.len() - 1) as u32
@@ -309,6 +387,26 @@ fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut us
             }
         }
     }
+    let atlas_alpha = atlas.map(|atlas| AlphaRange::of(by_key.keys().flat_map(|(texture, _)| {
+        let alpha = atlas.entries[texture].alpha;
+        [alpha.min, alpha.max]
+    })));
+    let by_key = if atlas.is_some() {
+        // Keep texture/packet order inside the merged class. MeshTag still
+        // indexes each instance's exact model, colours and CPU LOD decision.
+        let mut all = B::default();
+        for (_, b) in by_key {
+            let base = all.pos.len() as u32;
+            all.pos.extend(b.pos); all.delta.extend(b.delta); all.uv.extend(b.uv);
+            all.info.extend(b.info); all.morph.extend(b.morph);
+            all.idx.extend(b.idx.into_iter().map(|index| index + base));
+            for (total, count) in all.tris.iter_mut().zip(b.tris) { *total += count; }
+            all.slots |= b.slots;
+            #[cfg(feature = "vertex-data-textures")]
+            all.meta.extend(b.meta);
+        }
+        BTreeMap::from([((usize::MAX, SamplerKey { clamp_s: false, clamp_t: false }), all)])
+    } else { by_key };
     by_key
         .into_iter()
         .map(|((texture, skey), b)| {
@@ -319,7 +417,9 @@ fn build_parts(c: &LevelTieClass, meshes: &mut Assets<Mesh>, untextured: &mut us
                 .with_inserted_attribute(ATTRIBUTE_TIE_MORPH, VertexAttributeValues::Uint32(b.morph))
                 .with_inserted_attribute(ATTRIBUTE_TIE_DELTA, b.delta)
                 .with_inserted_indices(Indices::U32(b.idx));
-            Part { texture, skey, mesh: meshes.add(mesh), triangles: b.tris, slots: b.slots }
+            #[cfg(feature = "vertex-data-textures")]
+            let mesh = mesh.with_inserted_attribute(ATTRIBUTE_TIE_TEXTURE, VertexAttributeValues::Uint32(b.meta));
+            Part { texture, skey, mesh: meshes.add(mesh), triangles: b.tris, slots: b.slots, atlas_alpha }
         })
         .collect()
 }
@@ -411,9 +511,15 @@ fn spawn_ties_on(
     // Class meshes, only for classes something instances, in class order (asset ids follow it).
     let used: BTreeSet<usize> = ties.class_of.iter().flatten().copied().collect();
     st.classes_used = used.len();
+    let complete = used.iter().all(|&ci| (0..ties.classes[ci].class.ad_gifs.len())
+        .filter_map(|index| ties.classes[ci].texture_table_index(index as u16)).all(|texture| ties.mips.contains_key(&texture)));
+    let atlas = if cfg!(feature = "vertex-data-textures") && complete
+        && std::env::var("RC_TIE_ATLAS").as_deref() != Ok("0") {
+        crate::world_atlas::build(&ties.mips, images)
+    } else { None };
     let mut parts: HashMap<usize, Vec<Part>> = HashMap::new();
     for &ci in &used {
-        let p = build_parts(&ties.classes[ci], meshes, &mut st.untextured);
+        let p = build_parts(&ties.classes[ci], meshes, &mut st.untextured, atlas.as_ref());
         st.meshes += p.len();
         st.vertices += p.iter().map(|p| meshes.get(&p.mesh).map_or(0, |m| m.count_vertices())).sum::<usize>();
         parts.insert(ci, p);
@@ -456,18 +562,45 @@ fn spawn_ties_on(
         models.push(model);
     }
     let inst_buffer = buffers.add(ShaderBuffer::new(&bytes, RenderAssetUsages::RENDER_WORLD));
-    let mut lod_state = crate::tie_lod::TieLodState::new(lod_inputs, level.occlusion.objects.tie.clone(), level.fog, buffers);
+    let mut lod_state = crate::tie_lod::TieLodState::new(lod_inputs, level.occlusion.objects.tie.clone(), level.fog, buffers, level.particles.level);
     let lod_buffer = lod_state.buffer.clone();
     let tint = if crate::tie_lod::tint_enabled() { 1.0 } else { 0.0 };
+    #[cfg(feature = "vertex-data-textures")]
+    let mut baked_world = false;
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let baked_world = false;
+    #[cfg(feature = "vertex-data-textures")]
+    if let Some(atlas) = atlas.as_ref().filter(|_| std::env::var("RC_TIE_BAKED").as_deref() != Ok("0")
+        && std::env::var("RC_TIE_LOD").as_deref() != Ok("0")) {
+        baked::spawn(commands, level, &parts, &models, meshes, materials, atlas,
+            &inst_buffer, &lod_buffer, &mut lod_state, layer, &mut st);
+        baked_world = true;
+        let mut render_unbaked = false;
+        for &ci in &used {
+            if !baked::needs_original_mesh(level.particles.level, ties.classes[ci].o_class) { continue; }
+            render_unbaked = true;
+            st.meshes += parts[&ci].len();
+            st.vertices += parts[&ci].iter().map(|p| meshes.get(&p.mesh).map_or(0, |m| m.count_vertices())).sum::<usize>();
+            println!("handheld static props: class {} uses the original mesh path", ties.classes[ci].o_class);
+        }
+        if !render_unbaked {
+            commands.insert_resource(lod_state);
+            st.build = t0.elapsed();
+            return st;
+        }
+    }
 
     // Images (mip chain, raw GS alpha) and materials per (texture, wrap, blend).
-    let fallback = images.add(Image::new_fill(
+    let fallback_image = Image::new_fill(
         Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         TextureDimension::D2,
         &[255, 0, 255, 0x80],
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
-    ));
+    );
+    #[cfg(feature = "vertex-data-textures")]
+    let fallback_image = { let mut image = fallback_image; crate::world_atlas::array_view(&mut image); image };
+    let fallback = images.add(fallback_image);
     let mut image_cache: HashMap<(usize, SamplerKey), (Handle<Image>, AlphaRange, u32)> = HashMap::new();
     let mut image_for = |tex: usize, skey: SamplerKey, images: &mut Assets<Image>| {
         image_cache
@@ -490,6 +623,8 @@ fn spawn_ties_on(
                     img.texture_descriptor.mip_level_count = levels.len() as u32;
                     img.data = Some(rgba);
                     img.sampler = ImageSampler::Descriptor(skey.descriptor());
+                    #[cfg(feature = "vertex-data-textures")]
+                    crate::world_atlas::array_view(&mut img);
                     (images.add(img), range, levels.len() as u32 - 1)
                 }
                 None => {
@@ -503,6 +638,8 @@ fn spawn_ties_on(
     let mut batches: HashSet<(AssetId<Mesh>, AssetId<TieMaterial>)> = HashSet::new();
 
     for (ii, inst) in ties.instances.iter().enumerate() {
+        #[cfg(feature = "vertex-data-textures")]
+        if baked_world && !baked::needs_original_mesh(level.particles.level, inst.o_class) { continue; }
         let Some(ci) = ties.class_of[ii] else { st.no_class += 1; continue };
         if inst.draw_distance == 0 { st.zero_distance += 1; continue; }
         st.placed += 1;
@@ -523,7 +660,9 @@ fn spawn_ties_on(
             for l in 0..3 { st.triangles[l] += part.triangles[l]; }
             // Af of every slot the part reads (fat-vertex morph colours are blends of two of them).
             let vertex_alpha = AlphaRange::of((0..SLOTS).filter(|&s| part.slots & (1 << s) != 0).map(|s| colors[s][3]));
-            let (image, texel_alpha, mxl) = image_for(part.texture, part.skey, images);
+            let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
+                (atlas.image.clone(), part.atlas_alpha.unwrap(), 7)
+            } else { image_for(part.texture, part.skey, images) };
             for pass in gs_state::draws(gs_state::AREF_WORLD, texel_alpha, vertex_alpha) {
                 let mat = mats
                     .entry((part.texture, part.skey, pass))
@@ -534,7 +673,10 @@ fn spawn_ties_on(
                             params: TieParams { misc: Vec4::new(crate::game_camera::NEAR, mxl as f32, tint, 0.0) },
                             instances: inst_buffer.clone(),
                             lods: lod_buffer.clone(),
+                            #[cfg(feature = "vertex-data-textures")]
+                            fixed_lod_bank: lod_state.fixed_lod_bank.clone(),
                             pass,
+                            original_textures: false,
                         })
                     })
                     .clone();
@@ -561,9 +703,9 @@ fn spawn_ties_on(
         let slots = parts[&ci].iter().fold(0u64, |m, p| m | p.slots);
         st.clamped_slots += (0..SLOTS).filter(|&s| slots & (1 << s) != 0 && c[s][..3].contains(&243)).count();
     }
-    st.draw_batches = batches.len();
-    st.images = image_cache.len();
-    st.blended_materials = mats.keys().filter(|k| k.2 != GsPass::Opaque).count();
+    st.draw_batches += batches.len();
+    st.images += image_cache.len() + usize::from(atlas.is_some() && !baked_world);
+    st.blended_materials += mats.keys().filter(|k| k.2 != GsPass::Opaque).count();
     st.build = t0.elapsed();
     st
 }

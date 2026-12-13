@@ -107,14 +107,42 @@ pub fn update_hero_shadow(
     dirs: &mut ShadowDirs,
     h: &HeroShadowIn,
     hero_light: [f32; 3],
-    mut line: impl FnMut([f32; 3], [f32; 3]) -> Option<f32>,
+    line: impl FnMut([f32; 3], [f32; 3]) -> Option<f32>,
 ) {
-    if matches!(h.group, 0x12 | 0x15 | 0x16) || h.state == 0x7d {
-        m.mode &= !mode::CLASS_F;
-        return;
+    hero_shadow(m.bsphere, pitch, dirs, h, hero_light, line).apply(m);
+}
+
+/// The hero's shadow writes. The collision queries can run against the
+/// pre-update moby table, then the caller can publish just these fields.
+pub enum HeroShadow {
+    Hidden,
+    Visible { lo: f32, hi: f32 },
+}
+
+impl HeroShadow {
+    pub fn apply(self, m: &mut Moby) {
+        match self {
+            Self::Hidden => m.mode &= !mode::CLASS_F,
+            Self::Visible { lo, hi } => {
+                m.mode |= mode::CLASS_F;
+                m.bbd = DIR_HERO as u8;
+                (m.shadow_lo, m.shadow_hi) = (lo, hi);
+            }
+        }
     }
-    m.mode |= mode::CLASS_F;
-    m.bbd = DIR_HERO as u8;
+}
+
+pub fn hero_shadow(
+    sphere: [f32; 4],
+    pitch: &mut f32,
+    dirs: &mut ShadowDirs,
+    h: &HeroShadowIn,
+    hero_light: [f32; 3],
+    mut line: impl FnMut([f32; 3], [f32; 3]) -> Option<f32>,
+) -> HeroShadow {
+    if matches!(h.group, 0x12 | 0x15 | 0x16) || h.state == 0x7d {
+        return HeroShadow::Hidden;
+    }
     let target = if h.air_ticks != 0 || h.group == 4 { HERO_PITCH_AIR } else { HERO_PITCH_GROUND };
     let step = wrap(target - *pitch).clamp(-HERO_PITCH_STEP, HERO_PITCH_STEP);
     *pitch = wrap(*pitch + step);
@@ -129,11 +157,9 @@ pub fn update_hero_shadow(
     } else if h.liquid_z > 1.0 {
         h.liquid_z
     } else {
-        m.shadow_lo = 0.0;
-        m.shadow_hi = 0.0;
-        return;
+        return HeroShadow::Visible { lo: 0.0, hi: 0.0 };
     };
-    let (c, r) = ([m.bsphere[0] / 1024.0, m.bsphere[1] / 1024.0, m.bsphere[2] / 1024.0], m.bsphere[3] / 1024.0);
+    let (c, r) = ([sphere[0] / 1024.0, sphere[1] / 1024.0, sphere[2] / 1024.0], sphere[3] / 1024.0);
     let (mut lo, mut hi) = (seed, seed);
     for o in HERO_PROBES {
         let s = [c[0] + c_phi * o[0] * r, c[1] + s_phi * o[1] * r, c[2] + o[2] * r];
@@ -145,8 +171,8 @@ pub fn update_hero_shadow(
             hi = hi.max(z);
         }
     }
-    m.shadow_lo = lo - 0.12;
-    m.shadow_hi = (hi + 0.24).min(m.shadow_lo + 3.0);
+    let lo = lo - 0.12;
+    HeroShadow::Visible { lo, hi: (hi + 0.24).min(lo + 3.0) }
 }
 
 /// *ShadowSetGround* 0x26eff8: the slab `[z − 0.2, z + 0.2]` about a ground height the class found itself.
@@ -219,8 +245,9 @@ pub fn probe_down_with(m: &mut Moby, line: impl FnOnce([f32; 3], [f32; 3]) -> Op
 }
 
 /// [`probe_down_slab`] on moby `id` inside the moby loop (`CollLine_Fix` against the world and the mobys, flags
-/// [`PROBE_FLAGS`], no moby ignored).
+/// [`PROBE_FLAGS`], no moby ignored). The slab is only consumed by the shadow renderer.
 pub fn probe_down(w: &mut World, id: MobyId) {
+    if !w.svc.actor_shadow_probes { return; }
     let v = |p: [f32; 3]| crate::moby_update::services::pv([p[0], p[1], p[2], 0.0]);
     let slab = probe_down_slab(w.m(id).position, |a, b| w.coll_line(v(a), v(b), PROBE_FLAGS, None).map(|o| o.point[2]));
     let m = w.mm(id);
@@ -234,24 +261,24 @@ pub fn probe_down(w: &mut World, id: MobyId) {
 ///    about 14 % of the way down to hit₁ (the length mixes the horizontal and the 3-D normalisation: a game quirk).
 ///
 /// `lo = min(hits) − 0.25`, `hi = min(max(hits) + 0.25, lo + 4)`.
-pub fn probe_along_dir(m: &mut Moby, dir0: [f32; 3], mut line: impl FnMut([f32; 3], [f32; 3]) -> Option<f32>) {
+pub fn probe_along_dir(m: &mut Moby, dir0: [f32; 3], line: impl FnMut([f32; 3], [f32; 3]) -> Option<f32>) {
+    (m.shadow_lo, m.shadow_hi) = probe_along_dir_slab(m.bsphere, dir0, line);
+}
+
+pub fn probe_along_dir_slab(sphere: [f32; 4], dir0: [f32; 3], mut line: impl FnMut([f32; 3], [f32; 3]) -> Option<f32>) -> (f32, f32) {
     let hl = (dir0[0] * dir0[0] + dir0[1] * dir0[1]).sqrt();
     let d = if hl > 0.0 { dir0.map(|x| x / hl) } else { [0.0; 3] };
-    let (c, r) = ([m.bsphere[0] / 1024.0, m.bsphere[1] / 1024.0, m.bsphere[2] / 1024.0], m.bsphere[3] / 1024.0);
+    let (c, r) = ([sphere[0] / 1024.0, sphere[1] / 1024.0, sphere[2] / 1024.0], sphere[3] / 1024.0);
     let s1 = [c[0] - d[0] * 0.75 * r, c[1] - d[1] * 0.75 * r, c[2]];
-    let Some(h1) = line(s1, [s1[0], s1[1], s1[2] - 8.0]) else {
-        m.shadow_hi = 0.0;
-        m.shadow_lo = 0.0;
-        return;
-    };
+    let Some(h1) = line(s1, [s1[0], s1[1], s1[2] - 8.0]) else { return (0.0, 0.0) };
     let s2 = [c[0] + d[0] * 0.75 * r, c[1] + d[1] * 0.75 * r, c[2] + r * 0.5];
     let len = (s2[2] - h1) / -d[2];
     let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let e2 = if n > 0.0 { std::array::from_fn(|k| s2[k] + d[k] / n * len) } else { s2 };
     let h2 = line(s2, e2).unwrap_or(h1);
-    m.shadow_lo = h1.min(h2) - 0.25;
+    let lo = h1.min(h2) - 0.25;
     let hi = h1.max(h2) + 0.25;
-    m.shadow_hi = if m.shadow_lo + 4.0 < hi { m.shadow_lo + 4.0 } else { hi };
+    (lo, if lo + 4.0 < hi { lo + 4.0 } else { hi })
 }
 
 #[cfg(test)]
@@ -375,5 +402,29 @@ mod tests {
         assert!(close(drop, (a2[2] - 59.0) / n), "the second probe reaches 1/7.14 = 14 % of the way: {drop}");
         probe_along_dir(&mut m, dir0, |_, _| None);
         assert_eq!((m.shadow_lo, m.shadow_hi), (0.0, 0.0));
+    }
+
+    #[test]
+    fn actor_probe_obeys_shadow_setting() {
+        use crate::moby_runtime::MobyTable;
+        use crate::moby_update::services::{ClassTable, Services};
+
+        let mut moby = ratchet();
+        set_ground(&mut moby, 12.0);
+        let slab = (moby.shadow_lo, moby.shadow_hi);
+        let mut table = MobyTable::new(vec![moby], 0);
+        let hero = crate::hero::Hero::new();
+        let mut rng = crate::rng::Rng::default();
+        let classes = ClassTable::default();
+        let mut services = Services::new();
+        let mut world = World::new(&mut table, &hero, &mut rng, &classes, &mut services, 0);
+
+        world.svc.actor_shadow_probes = false;
+        probe_down(&mut world, 0);
+        assert_eq!((world.m(0).shadow_lo, world.m(0).shadow_hi), slab);
+
+        world.svc.actor_shadow_probes = true;
+        probe_down(&mut world, 0);
+        assert_eq!((world.m(0).shadow_lo, world.m(0).shadow_hi), (0.0, 0.0));
     }
 }

@@ -78,6 +78,8 @@ use rc_game::hud::{Draw, HudAssets, HudState, Inputs, Rot};
 use std::path::Path;
 
 const SHADER_PATH: &str = "shaders/hud.wgsl";
+#[cfg(feature = "vertex-data-textures")]
+pub(crate) mod retained;
 /// Render layer of the offscreen HUD camera and its mesh.
 pub const HUD_LAYER: usize = 29;
 /// Render layer of the static layer's camera and meshes ([`Hud2dHook::statics`]).
@@ -527,6 +529,26 @@ impl Material2d for HudMaterial {
     }
 }
 
+/// Exact alpha-above-one composition needs two additional full-screen HUD draws, even with no reticle.
+/// Default to the pre-merge opaque approximation for these pixels while retaining additive HUD fixes.
+/// Startup-only opt-in keeps the composite shader and spawned overflow nodes consistent.
+fn exact_hud_alpha() -> bool {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXACT.get_or_init(|| std::env::var("RC_HUD_EXACT_ALPHA").as_deref() == Ok("1"))
+}
+
+// Experimental switches keep local/native comparisons on one frozen binary.
+fn skip_empty_static() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RC_HUD_SKIP_EMPTY_STATIC").as_deref() == Ok("1"))
+}
+fn early_black_reject() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RC_HUD_EARLY_BLACK").as_deref() == Ok("1"))
+}
+#[derive(Component)]
+struct HudStaticNode;
+
 /// The UI node that puts the 512×416 HUD image on the main camera (premultiplied → straight alpha), scaled as the
 /// HUD option says ([`scaling`]).
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -543,7 +565,9 @@ impl UiMaterial for HudComposite {
     fn specialize(descriptor: &mut RenderPipelineDescriptor, _key: UiMaterialKey<Self>) {
         if let Some(f) = descriptor.fragment.as_mut() {
             f.entry_point = Some("composite".into());
+            if early_black_reject() { f.shader_defs.push(ShaderDefVal::Bool("HUD_EARLY_BLACK".into(), true)); }
             f.shader_defs.push(ShaderDefVal::Bool("HUD_COMPOSITE".into(), true));
+            if exact_hud_alpha() { f.shader_defs.push(ShaderDefVal::Bool("HUD_EXACT_ALPHA".into(), true)); }
             // Premultiplied: the additive draws (coverage 0) add (hud.wgsl `composite`).
             for t in f.targets.iter_mut().flatten() { t.blend = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING); }
         }
@@ -622,6 +646,7 @@ pub fn scaling(h: crate::graphics::Hud) -> Vec4 { Vec4::new(if h == crate::graph
 
 /// Applies a changed HUD option to both composites.
 fn apply_scaling(gfx: Res<crate::graphics::GraphicsSettings>, mut a: ResMut<Assets<HudComposite>>, mut b: ResMut<Assets<HudStaticComposite>>, mut c: ResMut<Assets<HudCompositeOver>>) {
+    let _system_time = crate::performance::system_scope("hud_render.apply_scaling");
     if !gfx.is_changed() { return; }
     let v = scaling(gfx.hud);
     for (_, m) in a.iter_mut() { if m.scaling != v { m.scaling = v; } }
@@ -635,6 +660,7 @@ impl UiMaterial for HudStaticComposite {
     fn specialize(descriptor: &mut RenderPipelineDescriptor, _key: UiMaterialKey<Self>) {
         if let Some(f) = descriptor.fragment.as_mut() {
             f.entry_point = Some("composite_static".into());
+            if early_black_reject() { f.shader_defs.push(ShaderDefVal::Bool("HUD_EARLY_BLACK".into(), true)); }
             f.shader_defs.push(ShaderDefVal::Bool("HUD_COMPOSITE".into(), true));
             for t in f.targets.iter_mut().flatten() { t.blend = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING); }
         }
@@ -883,6 +909,12 @@ impl Plugin for HudPlugin {
         // A runtime level change (crate::level_switch): the level's HUD is built again by `setup`.
         app.add_systems(crate::level_switch::LevelUnload, (crate::level_switch::reset::<Hud2dHook>, crate::level_switch::reset::<SceneLayer>, crate::level_switch::reset::<HudFeed>, crate::level_switch::remove::<HudRuntime>, crate::level_switch::remove::<crate::hud_images::HudImages>));
         if std::env::var("RC_HUD").is_ok_and(|v| v.trim() == "0") { return; }
+        #[cfg(feature = "vertex-data-textures")]
+        {
+            crate::determinism::ensure_pipeline_status(app);
+            app.add_systems(PreUpdate, retained::prepare_visibility);
+            app.add_systems(Last, retained::synchronize.after(bevy::asset::AssetEventSystems));
+        }
         app.add_plugins((Material2dPlugin::<HudMaterial>::default(), UiMaterialPlugin::<HudComposite>::default(), UiMaterialPlugin::<HudCompositeOver>::default(), UiMaterialPlugin::<HudStaticComposite>::default()))
             .add_systems(crate::level_switch::LevelStartup, setup)
             .add_systems(Update, (target_main_camera, tick_and_build, apply_fx_cuts).chain().in_set(HudBuild))
@@ -919,10 +951,12 @@ fn setup(
     );
     img.sampler = bevy::image::ImageSampler::nearest();
     let atlas_handle = images.add(img);
+    #[cfg(feature = "vertex-data-textures")]
+    let atlas_id = atlas_handle.id();
     commands.insert_resource(crate::hud_images::HudImages::new(atlas_handle.clone(), dyn_y));
     let target = images.add(Image::new_target_texture(W as u32, H as u32, TextureFormat::Rgba16Float, None));
 
-    commands.spawn((
+    let hud_camera = commands.spawn((
         Camera2d,
         Camera { order: -10, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
         RenderTarget::Image(target.clone().into()),
@@ -932,8 +966,12 @@ fn setup(
         DebandDither::Disabled,
         RenderLayers::layer(HUD_LAYER),
         Name::new("hud camera (512x416 offscreen)"),
-    ));
+    )).id();
     let mesh = meshes.add(empty_mesh());
+    #[cfg(feature = "vertex-data-textures")]
+    commands.entity(hud_camera).insert(retained::Retained::new(vec![mesh.id()], atlas_id));
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let _ = hud_camera;
     commands.spawn((
         Mesh2d(mesh.clone()),
         MeshMaterial2d(materials.add(HudMaterial { atlas: atlas_handle.clone(), additive: false })),
@@ -948,15 +986,18 @@ fn setup(
     // The whole frame (crate::display): the 512×416 screen in its middle, wider in 16:9 ([`HudRuntime::extra`]).
     let hud_node = commands.spawn((full(), MaterialNode(composites.add(HudComposite { image: target.clone(), scaling: sc })), GlobalZIndex(i32::MAX), HudCompositeNode, Name::new("hud composite"))).id();
     // Its pixels with an alpha above 1, right after it, in two nodes in this order ([`HudCompositeOver`]).
-    for (out, z) in [(false, -2), (true, -1)] {
-        commands.spawn((full(), MaterialNode(over_composites.add(HudCompositeOver { image: target.clone(), scaling: sc, out })), ZIndex(z), ChildOf(hud_node), Name::new("hud composite (alpha above 1)")));
+    println!("hud composite: exact alpha {}", exact_hud_alpha());
+    if exact_hud_alpha() {
+        for (out, z) in [(false, -2), (true, -1)] {
+            commands.spawn((full(), MaterialNode(over_composites.add(HudCompositeOver { image: target.clone(), scaling: sc, out })), ZIndex(z), ChildOf(hud_node), Name::new("hud composite (alpha above 1)")));
+        }
     }
     // The 512×416 screen's box inside it: the parent of the canvases composed with the HUD (crate::screen_canvas).
     commands.spawn((full(), crate::display::UiBoxed, HudBoxNode, ChildOf(hud_node), Name::new("hud box")));
     // The static layer: its own 512×416 target, three meshes in pass order (Transparent2d sorts by z), a node over
     // the HUD composite's other children (the canvases composed over the HUD).
     let static_target = images.add(Image::new_target_texture(W as u32, H as u32, TextureFormat::Rgba16Float, None));
-    commands.spawn((
+    let static_camera = commands.spawn((
         Camera2d,
         Camera { order: -9, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
         RenderTarget::Image(static_target.clone().into()),
@@ -966,7 +1007,7 @@ fn setup(
         DebandDither::Disabled,
         RenderLayers::layer(STATIC_LAYER),
         Name::new("hud static camera (512x416 offscreen)"),
-    ));
+    )).id();
     let (mix, add) = (materials.add(HudMaterial { atlas: atlas_handle.clone(), additive: false }), materials.add(HudMaterial { atlas: atlas_handle, additive: true }));
     let static_meshes = [0usize, 1, 2].map(|k| {
         let m = meshes.add(empty_mesh());
@@ -980,7 +1021,11 @@ fn setup(
         ));
         m
     });
-    commands.spawn((full(), MaterialNode(static_composites.add(HudStaticComposite { image: static_target.clone(), scaling: sc })), ZIndex(1), ChildOf(hud_node), Name::new("hud static composite")));
+    #[cfg(feature = "vertex-data-textures")]
+    commands.entity(static_camera).insert(retained::Retained::new(static_meshes.iter().map(Handle::id).collect(), atlas_id));
+    #[cfg(not(feature = "vertex-data-textures"))]
+    let _ = static_camera;
+    commands.spawn((full(), MaterialNode(static_composites.add(HudStaticComposite { image: static_target.clone(), scaling: sc })), ZIndex(1), ChildOf(hud_node), HudStaticNode, Name::new("hud static composite")));
 
     let assets = HudAssets::new(&lh.hud, lh.glyphs, lh.messages.clone());
     let frame_sizes = assets.frame_sizes.clone();
@@ -1038,6 +1083,7 @@ fn tick_and_build(
     (hook, dbg): (Res<Hud2dHook>, Option<Res<crate::debug_hud::DebugHud>>),
     scene: Res<SceneLayer>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut static_nodes: Query<&mut Visibility, With<HudStaticNode>>,
     (state, session, held): GameInputs,
     mut feed: ResMut<HudFeed>,
     (mut play, mut audio): (Option<ResMut<crate::gameplay::Play>>, Option<ResMut<crate::audio_out::AudioOut>>),
@@ -1220,6 +1266,13 @@ fn tick_and_build(
     // Only the meshes whose inputs changed ([`Built`]).
     if rt.built[0].update(&rt.hud2d.prims, &rt.hud2d.fine, &rt.hud2d.add, &dyns, e) {
         let _ = meshes.insert(&rt.mesh, build_mesh(&rt.hud2d.prims, &rt.hud2d.fine, &rt.hud2d.add, &rt.atlas_frames, &rt.atlas_fx, &dyns, e));
+    }
+    // Keep the offscreen clear/retention path running. Only omit composition when
+    // all three current-frame source lists are empty; restore it in this Update
+    // before visibility propagation when an effect appears again.
+    let visibility = if skip_empty_static() && hook.statics.iter().all(Vec::is_empty) { Visibility::Hidden } else { Visibility::Inherited };
+    for mut current in &mut static_nodes {
+        if *current != visibility { *current = visibility; }
     }
     for ((m, prims), b) in rt.static_meshes.iter().zip(&hook.statics).zip(&mut rt.built[1..]) {
         if b.update(prims, &[], &[], &dyns, e) { let _ = meshes.insert(m, build_mesh(prims, &[], &[], &rt.atlas_frames, &rt.atlas_fx, &dyns, e)); }

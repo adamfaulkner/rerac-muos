@@ -71,7 +71,7 @@ pub(crate) fn decompose(m: &Rows, k: f32) -> ([f32; 3], [f32; 4], [f32; 3], f32)
 fn key_times(seq: &MobySequence) -> Vec<f32> {
     let mut t = 0.0f32;
     let mut out = Vec::with_capacity(seq.frames.len());
-    for f in &seq.frames {
+    for f in seq.frames.iter() {
         out.push(t);
         let r = if seq.header.rate_override != 0.0 { seq.header.rate_override } else { f.header.rate };
         let ticks = if r > 0.0 && r.is_finite() { (1.0 / r).max(1e-3) } else { 1.0 };

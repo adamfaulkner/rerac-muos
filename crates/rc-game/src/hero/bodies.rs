@@ -594,8 +594,7 @@ pub fn after_update(
     // The body's pose snapshot into its slot (the joint points and the draw read it when its key A is a snapshot).
     let snap = anim.body_snapshot();
     if anim.bound_body() == Some(body) {
-        let hero = h.clone();
-        hits.world(table, &hero, rng, counter, &mut |w| {
+        hits.world(table, h, rng, counter, &mut |w| {
             if w.svc.snapshots.len() <= body { w.svc.snapshots.resize(body + 1, None); }
             w.svc.snapshots[body] = snap.clone();
         });
@@ -609,10 +608,9 @@ pub fn after_update(
     if h.mode == body::CLANK { clank::after_update(h, table, body, hits, sounds, rng, counter); }
     // Body 3: the hero's draw callback `0x229440` (registered once a frame by `0x229400`): the disguise's glow quads.
     if h.mode == body::DISGUISE {
-        let hero = h.clone();
-        hits.world(table, &hero, rng, counter, &mut |w| {
+        hits.world(table, h, rng, counter, &mut |w| {
             w.svc.draw_callbacks.register(crate::moby_update::classes::draw_callbacks::Callback::DisguiseGlow, body);
-            w.svc.draw_callbacks.disguise = Some((hero.gadgets.disguise.glow_points, hero.gadgets.disguise.tint));
+            w.svc.draw_callbacks.disguise = Some((h.gadgets.disguise.glow_points, h.gadgets.disguise.tint));
         });
     }
     if h.mode == body::GIANT { giant::after_update(h, table, ratchet, body, anim, hits, rng, counter); }
@@ -623,9 +621,8 @@ pub fn after_update(
         let shown = table.mobys.get(body).is_some_and(|m| m.mode & crate::moby_runtime::mode::HIDDEN == 0);
         if shown {
             let list = if h.mode == body::CLANK { 7 } else { 6 };
-            let hero = h.clone();
             let mut point = None;
-            hits.world(table, &hero, rng, counter, &mut |w| {
+            hits.world(table, h, rng, counter, &mut |w| {
                 point = Some(w.joint_point(body, list));
                 w.svc.draw_callbacks.register(crate::moby_update::classes::draw_callbacks::Callback::HeroGlow, body);
             });
@@ -635,8 +632,7 @@ pub fn after_update(
     // The hits the states queued, on the moby world (`0x26e830`, `coll_sphere_mobys`).
     let pending = std::mem::take(&mut h.bodies.hits);
     if !pending.is_empty() {
-        let hero = h.clone();
-        hits.world(table, &hero, rng, counter, &mut |w| {
+        hits.world(table, h, rng, counter, &mut |w| {
             for &hit in &pending {
                 match hit {
                     BodyHit::Sphere { r, damage, push, centre, flags, b18, b19, sphere_flags } => {

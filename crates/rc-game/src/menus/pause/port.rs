@@ -84,6 +84,11 @@ pub mod text {
     pub const RES_1080: i32 = -0x134;
     pub const RES_1440: i32 = -0x135;
     pub const RES_2160: i32 = -0x136;
+    pub const RES_360: i32 = -0x137;
+    pub const RES_300: i32 = -0x138;
+    pub const RES_240: i32 = -0x139;
+    pub const RES_192: i32 = -0x13a;
+    pub const RES_160: i32 = -0x13b;
     pub const FULLSCREEN: i32 = -0x140;
     pub const ASPECT: i32 = -0x150;
     pub const ASPECT_4_3: i32 = -0x151;
@@ -123,6 +128,11 @@ pub mod text {
             RES_1080 => b"1080p",
             RES_1440 => b"1440p",
             RES_2160 => b"2160p",
+            RES_360 => b"360p",
+            RES_300 => b"300p",
+            RES_240 => b"240p",
+            RES_192 => b"192p",
+            RES_160 => b"160p",
             FULLSCREEN => b"Fullscreen",
             ASPECT => b"Aspect ratio",
             ASPECT_4_3 => b"4:3",
@@ -158,7 +168,7 @@ pub enum Setting {
     /// The moby shadows (docs/plan/shadows.md): value 0 on (the game's look, the default), 1 off.
     Shadows,
     /// The render resolution (the engine's game frame): value 0 fits the window, 1..5 a height of 416 (the PS2's lines), 720, 1080, 1440 or 2160 (the width
-    /// follows the Aspect row).
+    /// follows the Aspect row); 6..9 are handheld heights 360, 300, 240 and 192.
     Resolution,
     /// The window: value 0 windowed, 1 fullscreen.
     Fullscreen,
@@ -192,7 +202,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry { setting: Setting::Hud, label: text::HUD, values: &[text::ORIGINAL, text::SHARP_PIXELS] },
     Entry { setting: Setting::Shadows, label: text::SHADOWS, values: &[text::ON, text::OFF] },
     Entry { setting: Setting::Aspect, label: text::ASPECT, values: &[text::ASPECT_4_3, text::ASPECT_16_10, text::ASPECT_16_9, text::ASPECT_FILL] },
-    Entry { setting: Setting::Resolution, label: text::RESOLUTION, values: &[text::RES_WINDOW, text::RES_416, text::RES_720, text::RES_1080, text::RES_1440, text::RES_2160] },
+    Entry { setting: Setting::Resolution, label: text::RESOLUTION, values: &[text::RES_WINDOW, text::RES_416, text::RES_720, text::RES_1080, text::RES_1440, text::RES_2160, text::RES_360, text::RES_300, text::RES_240, text::RES_192, text::RES_160] },
     Entry { setting: Setting::Fullscreen, label: text::FULLSCREEN, values: &[text::OFF, text::ON] },
 ];
 

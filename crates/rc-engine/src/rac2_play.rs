@@ -93,7 +93,7 @@ fn tick(
         return;
     };
     let p = &mut *p;
-    let Some(coll) = lv.collision.as_ref() else { return };
+    let Some(coll) = lv.collision.as_deref() else { return };
     let input = match &script.0 {
         Some(s) => s.at(p.ticks),
         None if *source == CameraSource::Play => frame.0,
@@ -141,7 +141,7 @@ fn start(lv: &crate::level_load::LoadedLevel) -> Option<Play> {
     let inst = &m.instances[instance];
     let scale = m.placed.get(instance).copied().flatten().map_or(1.0, |pl| pl.scale);
     let hero = Hero::spawn(inst.position, inst.rotation[2]);
-    let camera = FollowCamera::new(&cam_input(&hero, lv.collision.as_ref(), [0.0; 2]));
+    let camera = FollowCamera::new(&cam_input(&hero, lv.collision.as_deref(), [0.0; 2]));
     println!("rac2: Ratchet at ({:.1}, {:.1}, {:.1}), yaw {:.2}: game tick on", inst.position[0], inst.position[1], inst.position[2], inst.rotation[2]);
     Some(Play {
         anim: RatchetAnim::new(&m.anim[class]),

@@ -76,14 +76,26 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
+#[cfg(feature = "vertex-data-textures")]
+use bevy::mesh::{MeshVertexAttribute, VertexAttributeValues, VertexFormat};
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat};
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
+use bevy::render::render_resource::{Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat};
 use bevy::shader::ShaderRef;
 use rc_formats::water as wf;
 use rc_game::moby_update::classes::draw_callbacks::Callback;
 
 const SHADER_PATH: &str = "shaders/fx_prim.wgsl";
+#[cfg(feature = "vertex-data-textures")]
+const SMALL_FX_VERTICES: usize = 16;
+#[cfg(feature = "vertex-data-textures")]
+const SMALL_FX_BYTES: usize = SMALL_FX_VERTICES * 3 * 16;
+#[cfg(feature = "vertex-data-textures")]
+const LARGE_FX_VERTICES: usize = 320;
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_FX_LOCAL_INDEX: MeshVertexAttribute = MeshVertexAttribute::new("FxLocalIndex", 0x4658_4c49, VertexFormat::Uint32);
 /// Transparent3d sort bias of the list-1 callback draws: after the mobys, before the particles (1e6).
 pub const LIST1_BIAS: f32 = 9.0e5;
 /// The list-2 callback draws here (after the particles and the fire fields' band 2e6).
@@ -118,26 +130,84 @@ impl FxPrimParams {
 pub struct FxPrimKey {
     opaque: bool,
     subtract: bool,
+    grid_height: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    retained: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    large_bank: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    pool_scroll: bool,
 }
 
 impl From<&FxPrimMaterial> for FxPrimKey {
-    fn from(m: &FxPrimMaterial) -> Self { FxPrimKey { opaque: m.params.is_opaque(), subtract: m.params.is_subtract() } }
+    fn from(m: &FxPrimMaterial) -> Self { FxPrimKey {
+        opaque: m.params.is_opaque(), subtract: m.params.is_subtract(),
+        grid_height: m.grid_height,
+        #[cfg(feature = "vertex-data-textures")]
+        retained: m.retained,
+        #[cfg(feature = "vertex-data-textures")]
+        large_bank: m.large_bank,
+        #[cfg(feature = "vertex-data-textures")]
+        pool_scroll: m.pool_scroll,
+    } }
 }
 
 /// One draw group of a callback: an FX texture, the fog, one of the two ALPHA equations, its Transparent3d order.
 /// Drawn by crate::display_blend's effect pass (the entity carries `DisplayEffect`).
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(FxPrimKey)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(FxPrimKey))]
 pub struct FxPrimMaterial {
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
-    #[uniform(2)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(2))]
     pub fog: TfragFog,
-    #[uniform(3)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub params: FxPrimParams,
+    /// A retained horizontal liquid grid reads its live world height from
+    /// params.misc.z instead of embedding it in every vertex.
+    pub grid_height: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    pub vertex_bank: Handle<crate::render_data::ShaderBuffer>,
+    #[cfg(feature = "vertex-data-textures")]
+    pub retained: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    pub large_bank: bool,
+    /// Pool meshes can share an animation bank without rewriting vertices.
+    #[cfg(feature = "vertex-data-textures")]
+    pub pool_scroll: bool,
     /// Transparent3d sort bias (the callback list's band + the draw's position in it).
     pub order: f32,
+}
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(FxPrimMaterial, FxPrimTextureBindings, FxPrimKey,
+    |material: &FxPrimMaterial| FxPrimKey::from(material),
+    {
+        #[texture(0)] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(2)] fog: TfragFog,
+        #[uniform(3)] params: FxPrimParams,
+    },
+    {},
+    { 4 => vertex_bank: bevy::render::render_resource::ShaderStages::VERTEX }
+);
+
+#[cfg(feature = "vertex-data-textures")]
+#[derive(Resource)]
+pub struct FxDummyBank(pub Handle<crate::render_data::ShaderBuffer>);
+
+#[cfg(feature = "vertex-data-textures")]
+fn init_dummy_bank(mut commands: Commands, mut buffers: ResMut<Assets<crate::render_data::ShaderBuffer>>) {
+    commands.insert_resource(FxDummyBank(new_vertex_bank(&mut buffers, &[0; SMALL_FX_BYTES])));
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn new_vertex_bank(buffers: &mut Assets<crate::render_data::ShaderBuffer>, bytes: &[u8]) -> Handle<crate::render_data::ShaderBuffer> {
+    use bevy::render::render_resource::BufferUsages;
+    let mut bank = crate::render_data::ShaderBuffer::new(bytes, RenderAssetUsages::default());
+    bank.buffer_description.usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
+    buffers.add(bank)
 }
 
 impl Material for FxPrimMaterial {
@@ -154,6 +224,15 @@ impl Material for FxPrimMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
+        if key.bind_group_data.grid_height { descriptor.vertex.shader_defs.push("RERAC_GRID_HEIGHT".into()); }
+        #[cfg(feature = "vertex-data-textures")]
+        if key.bind_group_data.retained {
+            descriptor.vertex.shader_defs.push("RERAC_RETAINED_FX".into());
+            if key.bind_group_data.large_bank { descriptor.vertex.shader_defs.push("RERAC_LARGE_FX".into()); }
+        }
+        #[cfg(feature = "vertex-data-textures")]
+        if key.bind_group_data.pool_scroll { descriptor.vertex.shader_defs.push("RERAC_POOL_SCROLL".into()); }
         descriptor.primitive.cull_mode = None;
         if key.bind_group_data.opaque {
             crate::gs_state::GsPass::Opaque.specialize(descriptor);
@@ -164,11 +243,15 @@ impl Material for FxPrimMaterial {
             crate::display_blend::specialize(descriptor);
             if key.bind_group_data.subtract { crate::display_blend::specialize_subtract(descriptor); }
         }
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+        #[allow(unused_mut)]
+        let mut attributes = vec![
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
             Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
             Mesh::ATTRIBUTE_COLOR.at_shader_location(2),
-        ])?];
+        ];
+        #[cfg(feature = "vertex-data-textures")]
+        if key.bind_group_data.retained { attributes.push(ATTRIBUTE_FX_LOCAL_INDEX.at_shader_location(3)); }
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
         Ok(())
     }
 }
@@ -207,6 +290,44 @@ pub struct PrimBuf {
 }
 
 impl PrimBuf {
+    /// Grid vertices already carry world coordinates; retain their horizontal
+    /// geometry and supply height separately to the grid shader variant.
+    pub(crate) fn flatten_grid_height(&mut self) {
+        for position in &mut self.pos { position[1] = 0.0; }
+    }
+    /// Exact Position/UV/Color values for the retained small-FX shader. A
+    /// fixed 16-vertex bank keeps the material binding and GPU allocation
+    /// stable as the callback changes only its vertex values.
+    #[cfg(feature = "vertex-data-textures")]
+    fn retained_bytes(&self, capacity: usize) -> Option<Vec<u8>> {
+        if self.pos.len() > capacity || self.uv.len() != self.pos.len()
+            || self.color.len() != self.pos.len() { return None; }
+        let mut bytes = vec![0u8; capacity * 3 * 16];
+        for (i, ((pos, uv), color)) in self.pos.iter().zip(&self.uv).zip(&self.color).enumerate() {
+            let lanes = [pos[0], pos[1], pos[2], 0.0, uv[0], uv[1], 0.0, 0.0,
+                color[0], color[1], color[2], color[3]];
+            for (j, lane) in lanes.iter().enumerate() {
+                bytes[(i * 12 + j) * 4..(i * 12 + j + 1) * 4].copy_from_slice(&lane.to_le_bytes());
+            }
+        }
+        Some(bytes)
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    fn same_topology(&self, mesh: &Mesh) -> bool {
+        mesh.count_vertices() == self.pos.len()
+            && matches!(mesh.try_indices_option(), Ok(Some(Indices::U32(v))) if *v == self.idx)
+            && matches!(mesh.try_attribute_option(ATTRIBUTE_FX_LOCAL_INDEX), Ok(Some(VertexAttributeValues::Uint32(v)))
+                if v.len() == self.pos.len() && v.iter().copied().eq(0..v.len() as u32))
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    fn write_retained(self, mesh: &mut Mesh) {
+        let count = self.pos.len() as u32;
+        self.write(mesh);
+        mesh.insert_attribute(ATTRIBUTE_FX_LOCAL_INDEX, (0..count).collect::<Vec<_>>());
+    }
+
     fn vertex(&mut self, p: [f32; 3], st: [f32; 2], c: u32) -> u32 {
         let b = self.pos.len() as u32;
         self.pos.push(crate::tfrag_render::game_to_bevy(p).to_array());
@@ -250,6 +371,8 @@ impl PrimBuf {
     }
 
     pub fn write(self, mesh: &mut Mesh) {
+        #[cfg(feature = "vertex-data-textures")]
+        mesh.remove_attribute(ATTRIBUTE_FX_LOCAL_INDEX);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.pos);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv);
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.color);
@@ -278,7 +401,16 @@ pub struct FxGroup {
 }
 
 /// One slot's entity, mesh, material and whether it is shown.
-type FxSlot = (Entity, Handle<Mesh>, Handle<FxPrimMaterial>, bool);
+struct FxSlot {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    material: Handle<FxPrimMaterial>,
+    shown: bool,
+    #[cfg(feature = "vertex-data-textures")]
+    bank: Handle<crate::render_data::ShaderBuffer>,
+    #[cfg(feature = "vertex-data-textures")]
+    large_bank: Option<Handle<crate::render_data::ShaderBuffer>>,
+}
 
 /// The persistent entities of the callback draws: slot k = the k-th draw of the list this tick (Bevy's mesh
 /// allocator keeps no slab for an empty mesh, so an entity is made when its slot first has primitives).
@@ -294,10 +426,19 @@ pub struct FxSlots {
 /// The assets the slots need.
 pub struct FxAssets<'a> {
     pub meshes: &'a mut Assets<Mesh>,
+    #[cfg(feature = "vertex-data-textures")]
+    pub buffers: &'a mut Assets<crate::render_data::ShaderBuffer>,
     pub images: &'a mut Assets<Image>,
     pub materials: &'a mut Assets<FxPrimMaterial>,
     pub fx: Option<&'a [Option<rc_formats::texture::Texture>]>,
     pub fog: TfragFog,
+}
+
+#[cfg(feature = "vertex-data-textures")]
+fn large_fx_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_LARGE_RETAINED_FX").as_deref() == Ok("1"));
+    *ENABLED
 }
 
 impl FxSlots {
@@ -311,6 +452,15 @@ impl FxSlots {
 
     /// Shows `groups` in slots 0.. (bias `band + slot`) and hides the rest.
     pub fn show(&mut self, commands: &mut Commands, vis: &mut Query<&mut Visibility>, a: &mut FxAssets, groups: Vec<FxGroup>, band: f32, name: &str) {
+        #[cfg(feature = "vertex-data-textures")]
+        let large = large_fx_enabled();
+        #[cfg(not(feature = "vertex-data-textures"))]
+        let large = false;
+        self.show_with_large(commands, vis, a, groups, band, name, large);
+    }
+
+    fn show_with_large(&mut self, commands: &mut Commands, vis: &mut Query<&mut Visibility>, a: &mut FxAssets,
+        groups: Vec<FxGroup>, band: f32, name: &str, _large_enabled: bool) {
         let n = groups.len();
         for (k, g) in groups.into_iter().enumerate() {
             let img = self.image(a, g.fx);
@@ -319,23 +469,81 @@ impl FxSlots {
             if show {
                 let img = img.expect("checked");
                 let params = if g.subtract { FxPrimParams::subtract() } else { FxPrimParams::blend(g.additive) };
+                #[cfg(feature = "vertex-data-textures")]
+                let capacity = if _large_enabled && g.prims.pos.len() > SMALL_FX_VERTICES
+                    && g.prims.pos.len() <= LARGE_FX_VERTICES { LARGE_FX_VERTICES } else { SMALL_FX_VERTICES };
                 match &mut self.slots[k] {
-                    Some((_, mesh, mat, _)) => {
-                        g.prims.update(a.meshes, mesh);
-                        let need = a.materials.get(&*mat).is_none_or(|m| m.texture != img || m.params.misc != params.misc || m.fog != a.fog);
+                    Some(slot) => {
+                        #[cfg(feature = "vertex-data-textures")]
+                        let (retained, large, selected_bank) = {
+                            let payload = g.prims.retained_bytes(capacity);
+                            if let Some(bytes) = payload.as_ref() {
+                                if !a.meshes.get(&slot.mesh).is_some_and(|m| g.prims.same_topology(m)) {
+                                    if let Some(mut mesh) = a.meshes.get_mut(&slot.mesh) { g.prims.write_retained(&mut mesh); }
+                                }
+                                let large = capacity == LARGE_FX_VERTICES;
+                                let bank = if large {
+                                    slot.large_bank.get_or_insert_with(|| new_vertex_bank(a.buffers, bytes)).clone()
+                                } else { slot.bank.clone() };
+                                crate::asset_write::set_buffer(a.buffers, &bank, bytes);
+                                (true, large, bank)
+                            } else {
+                                g.prims.update(a.meshes, &slot.mesh);
+                                (false, false, slot.bank.clone())
+                            }
+                        };
+                        #[cfg(not(feature = "vertex-data-textures"))]
+                        g.prims.update(a.meshes, &slot.mesh);
+                        let need = a.materials.get(&slot.material).is_none_or(|m| {
+                            m.texture != img || m.params.misc != params.misc || m.fog != a.fog
+                                || {
+                                    #[cfg(feature = "vertex-data-textures")]
+                                    { m.retained != retained || m.large_bank != large || m.vertex_bank != selected_bank }
+                                    #[cfg(not(feature = "vertex-data-textures"))]
+                                    { false }
+                                }
+                        });
                         if need {
-                            if let Some(mut m) = a.materials.get_mut(&*mat) {
+                            if let Some(mut m) = a.materials.get_mut(&slot.material) {
                                 m.texture = img;
                                 m.params = params;
                                 m.fog = a.fog;
+                                #[cfg(feature = "vertex-data-textures")]
+                                { m.retained = retained; m.large_bank = large; m.vertex_bank = selected_bank; }
                             }
                         }
                     }
                     None => {
+                        #[cfg(feature = "vertex-data-textures")]
+                        let payload = g.prims.retained_bytes(capacity);
                         let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+                        #[cfg(feature = "vertex-data-textures")]
+                        if payload.is_some() { g.prims.write_retained(&mut m); } else { g.prims.write(&mut m); }
+                        #[cfg(not(feature = "vertex-data-textures"))]
                         g.prims.write(&mut m);
+                        #[cfg(feature = "vertex-data-textures")]
+                        let vertices = m.count_vertices();
                         let mesh = a.meshes.add(m);
-                        let mat = a.materials.add(FxPrimMaterial { texture: img, fog: a.fog, params, order: band + k as f32 });
+                        #[cfg(feature = "vertex-data-textures")]
+                        let large = payload.is_some() && capacity == LARGE_FX_VERTICES;
+                        #[cfg(feature = "vertex-data-textures")]
+                        let bank = new_vertex_bank(a.buffers, if large { &[0; SMALL_FX_BYTES] } else { payload.as_deref().unwrap_or(&[0; SMALL_FX_BYTES]) });
+                        #[cfg(feature = "vertex-data-textures")]
+                        let large_bank = if large { Some(new_vertex_bank(a.buffers, payload.as_ref().unwrap())) } else { None };
+                        #[cfg(feature = "vertex-data-textures")]
+                        if payload.is_some() {
+                            println!("retained FX: {name} slot {k}, {vertices} vertices, capacity {capacity}; stable mesh topology");
+                        }
+                        let mat = a.materials.add(FxPrimMaterial { texture: img, fog: a.fog, params, grid_height: false, order: band + k as f32,
+                            #[cfg(feature = "vertex-data-textures")]
+                            vertex_bank: large_bank.clone().unwrap_or_else(|| bank.clone()),
+                            #[cfg(feature = "vertex-data-textures")]
+                            retained: payload.is_some(),
+                            #[cfg(feature = "vertex-data-textures")]
+                            large_bank: large,
+                            #[cfg(feature = "vertex-data-textures")]
+                            pool_scroll: false,
+                        });
                         let e = commands
                             .spawn((
                                 Mesh3d(mesh.clone()),
@@ -348,7 +556,12 @@ impl FxSlots {
                             ))
                             .id();
                         if let Some(l) = &self.layer { commands.entity(e).insert(l.clone()); }
-                        self.slots[k] = Some((e, mesh, mat, true));
+                        self.slots[k] = Some(FxSlot { entity: e, mesh, material: mat, shown: true,
+                            #[cfg(feature = "vertex-data-textures")]
+                            bank,
+                            #[cfg(feature = "vertex-data-textures")]
+                            large_bank,
+                        });
                         continue;
                     }
                 }
@@ -360,10 +573,10 @@ impl FxSlots {
 }
 
 fn set_visible(vis: &mut Query<&mut Visibility>, s: &mut Option<FxSlot>, show: bool) {
-    let Some((e, _, _, shown)) = s else { return };
-    if *shown == show { return; }
-    *shown = show;
-    if let Ok(mut v) = vis.get_mut(*e) { *v = if show { Visibility::Inherited } else { Visibility::Hidden }; }
+    let Some(slot) = s else { return };
+    if slot.shown == show { return; }
+    slot.shown = show;
+    if let Ok(mut v) = vis.get_mut(slot.entity) { *v = if show { Visibility::Inherited } else { Visibility::Hidden }; }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -769,6 +982,8 @@ impl Plugin for FxDrawPlugin {
             // A runtime level change (crate::level_switch): the slots' entities are gone.
             .add_systems(crate::level_switch::LevelUnload, crate::level_switch::reset::<FxDraw>)
             .add_systems(PostUpdate, draw_list1.before(bevy::asset::AssetEventSystems));
+        #[cfg(feature = "vertex-data-textures")]
+        app.add_systems(Startup, init_dummy_bank);
     }
 }
 
@@ -796,12 +1011,15 @@ fn draw_list1(
     fog: Option<Res<GameFog>>,
     level: Res<crate::Level>,
     mut meshes: ResMut<Assets<Mesh>>,
+    #[cfg(feature = "vertex-data-textures")]
+    mut buffers: ResMut<Assets<crate::render_data::ShaderBuffer>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<FxPrimMaterial>>,
     mut vis: Query<&mut Visibility>,
     scene: Option<Res<crate::scene_render::SceneRuntime>>,
     attach: Option<Res<crate::moby_attach::MobyAttach>>,
 ) {
+    let _system_time = crate::performance::system_scope("fx_draw.draw_list1");
     let Some(cam_t) = cams.iter().next() else { return };
     let counter = play.as_deref().map(|p| p.game.counter);
     let fog = fog.map(|f| f.uniform).unwrap_or_else(|| TfragFog::new(&level.0.fog));
@@ -927,7 +1145,10 @@ fn draw_list1(
         }
     }
     let tex = level.0.particles.textures.as_ref().map(|t| t.fx_textures.as_slice());
-    let mut a = FxAssets { meshes: &mut meshes, images: &mut images, materials: &mut materials, fx: tex, fog };
+    let mut a = FxAssets { meshes: &mut meshes,
+        #[cfg(feature = "vertex-data-textures")]
+        buffers: &mut buffers,
+        images: &mut images, materials: &mut materials, fx: tex, fog };
     let st = &mut *state;
     st.slots.show(&mut commands, &mut vis, &mut a, g1, LIST1_BIAS, "list-1 callback");
     st.slots2.show(&mut commands, &mut vis, &mut a, g2, LIST2_BIAS, "list-2 callback");
@@ -936,6 +1157,127 @@ fn draw_list1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn retained_small_fx_words_and_topology_match_mesh() {
+        let mut p = PrimBuf::default();
+        p.quad([[1.25, -2.0, 3.5]; 4], [[0.25, 0.75]; 4], [0x807f_4020; 4]);
+        let bytes = p.retained_bytes(SMALL_FX_VERTICES).unwrap();
+        assert_eq!(bytes.len(), SMALL_FX_BYTES);
+        let word = |vertex: usize, lane: usize| {
+            f32::from_le_bytes(bytes[(vertex * 12 + lane) * 4..(vertex * 12 + lane + 1) * 4].try_into().unwrap())
+        };
+        for vertex in 0..4 {
+            for (lane, value) in [p.pos[vertex][0], p.pos[vertex][1], p.pos[vertex][2], 0.0,
+                p.uv[vertex][0], p.uv[vertex][1], 0.0, 0.0,
+                p.color[vertex][0], p.color[vertex][1], p.color[vertex][2], p.color[vertex][3]].iter().enumerate() {
+                assert_eq!(word(vertex, lane), *value);
+            }
+        }
+        assert!(bytes[4 * 48..].iter().all(|&b| b == 0));
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let same = PrimBuf { pos: p.pos.clone(), uv: p.uv.clone(), color: p.color.clone(), idx: p.idx.clone() };
+        same.write_retained(&mut mesh);
+        assert!(p.same_topology(&mesh));
+        assert!(matches!(mesh.attribute(ATTRIBUTE_FX_LOCAL_INDEX), Some(VertexAttributeValues::Uint32(v)) if v == &[0, 1, 2, 3]));
+        p.pos[0][0] += 1.0;
+        assert!(p.same_topology(&mesh), "changing vertices keeps the immutable mesh");
+        p.idx.swap(0, 1);
+        assert!(!p.same_topology(&mesh), "changing draw order rebuilds the mesh");
+        for _ in 0..4 { p.quad([[0.0; 3]; 4], [[0.0; 2]; 4], [0x8080_8080; 4]); }
+        assert!(p.retained_bytes(SMALL_FX_VERTICES).is_none(), "larger effects use the mesh path");
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn retained_large_fx_preserves_words_and_capacity_boundary() {
+        let mut p = PrimBuf::default();
+        for i in 0..80 {
+            p.quad([[i as f32, -2.0, 3.5]; 4], [[0.25, 0.75]; 4], [0x807f_4020; 4]);
+        }
+        assert_eq!(p.pos.len(), LARGE_FX_VERTICES);
+        assert!(p.retained_bytes(SMALL_FX_VERTICES).is_none());
+        let bytes = p.retained_bytes(LARGE_FX_VERTICES).unwrap();
+        assert_eq!(bytes.len(), 15360);
+        for vertex in [0, 15, 16, 119, 199, 319] {
+            let lanes = [p.pos[vertex][0], p.pos[vertex][1], p.pos[vertex][2], 0.0,
+                p.uv[vertex][0], p.uv[vertex][1], 0.0, 0.0,
+                p.color[vertex][0], p.color[vertex][1], p.color[vertex][2], p.color[vertex][3]];
+            for (lane, value) in lanes.iter().enumerate() {
+                assert_eq!(&bytes[(vertex * 12 + lane) * 4..][..4], &value.to_le_bytes());
+            }
+        }
+        p.quad([[0.0; 3]; 4], [[0.0; 2]; 4], [0x8080_8080; 4]);
+        assert!(p.retained_bytes(LARGE_FX_VERTICES).is_none());
+    }
+
+    #[cfg(feature = "vertex-data-textures")]
+    #[test]
+    fn retained_large_fx_slot_transitions_and_reveal() {
+        use bevy::ecs::system::RunSystemOnce;
+        #[derive(Resource, Default)]
+        struct State { slots: FxSlots, count: Option<usize>, marker: f32 }
+        fn show(mut commands: Commands, mut state: ResMut<State>, mut vis: Query<&mut Visibility>,
+            mut meshes: ResMut<Assets<Mesh>>, mut buffers: ResMut<Assets<crate::render_data::ShaderBuffer>>,
+            mut images: ResMut<Assets<Image>>, mut materials: ResMut<Assets<FxPrimMaterial>>) {
+            let mut prims = PrimBuf::default();
+            for i in 0..state.count.unwrap_or(0) / 4 {
+                prims.quad([[i as f32 + state.marker, 2.0, 3.0]; 4], [[0.25, 0.75]; 4], [0x8080_8080; 4]);
+            }
+            let groups = state.count.map(|_| vec![FxGroup { fx: 0, additive: false, subtract: false, prims }]).unwrap_or_default();
+            let textures = [Some(rc_formats::texture::Texture { width: 1, height: 1, rgba: vec![255; 4] })];
+            let mut assets = FxAssets { meshes: &mut meshes, buffers: &mut buffers, images: &mut images,
+                materials: &mut materials, fx: Some(&textures), fog: TfragFog::default() };
+            state.slots.show_with_large(&mut commands, &mut vis, &mut assets, groups, LIST1_BIAS, "test", true);
+        }
+        let mut world = World::new();
+        world.init_resource::<State>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<crate::render_data::ShaderBuffer>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<FxPrimMaterial>>();
+        let mut small = None;
+        let mut large = None;
+        for (step, count) in [Some(200), Some(200), Some(16), Some(200), Some(320), Some(324), Some(120), None, Some(16)].into_iter().enumerate() {
+            world.resource_mut::<State>().count = count;
+            world.resource_mut::<State>().marker = step as f32 + 1.0;
+            world.run_system_once(show).unwrap();
+            let state = world.resource::<State>();
+            let slot = state.slots.slots[0].as_ref().unwrap();
+            let material = world.resource::<Assets<FxPrimMaterial>>().get(&slot.material).unwrap();
+            assert_eq!(slot.shown, count.is_some());
+            assert_eq!(*world.get::<Visibility>(slot.entity).unwrap(),
+                if count.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+            if let Some(count) = count {
+                let is_large = (17..=320).contains(&count);
+                assert_eq!(material.retained, count <= 320);
+                assert_eq!(material.large_bank, is_large);
+                let mesh = world.resource::<Assets<Mesh>>().get(&slot.mesh).unwrap();
+                assert_eq!(mesh.count_vertices(), count);
+                if step == 1 {
+                    assert!(matches!(mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+                        Some(VertexAttributeValues::Float32x3(v)) if v[0][0] == 1.0),
+                        "unchanged topology should retain the original mesh");
+                }
+                if count <= 320 {
+                    assert!(matches!(mesh.attribute(ATTRIBUTE_FX_LOCAL_INDEX), Some(VertexAttributeValues::Uint32(v))
+                        if v.iter().copied().eq(0..count as u32)));
+                    let bytes = world.resource::<Assets<crate::render_data::ShaderBuffer>>()
+                        .get(&material.vertex_bank).unwrap().data.as_ref().unwrap();
+                    assert_eq!(bytes.len(), if is_large { LARGE_FX_VERTICES * 48 } else { SMALL_FX_BYTES });
+                    assert_eq!(&bytes[..4], &(step as f32 + 1.0).to_le_bytes(), "bank must contain this update");
+                }
+                if is_large {
+                    if let Some(id) = large { assert_eq!(material.vertex_bank.id(), id); }
+                    else { large = Some(material.vertex_bank.id()); }
+                } else {
+                    if let Some(id) = small { assert_eq!(material.vertex_bank.id(), id); }
+                    else { small = Some(material.vertex_bank.id()); }
+                }
+            }
+        }
+    }
 
     /// `0x2781d0`: a square of side 2·size centred on the point pulled toward the camera, facing it, upright (z up),
     /// corners in the table's order with its ST, one colour.

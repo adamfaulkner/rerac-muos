@@ -60,13 +60,16 @@
 //! distance, so they sort after every other translucent item (and Opaque3d / AlphaMask3d run first).
 //! Textures: the level's part textures as one 2D array, uploaded once (no paging emulation).
 //!
-//! **Buffers.** Each blend group has one persistent mesh of [`POOL_RECORDS`] quads (a vertex carries only its
-//! sprite index and corner, [`quad_mesh`]) and one storage buffer of sprites ([`SpriteBuffer`]: the count, then
+//! **Buffers.** Each blend group selects a persistent mesh large enough for its level-lifetime peak sprite count
+//! (a vertex carries only its sprite index and corner, [`quad_mesh`]) and one storage buffer of sprites
+//! ([`SpriteBuffer`]: the count, then
 //! per sprite the centre, the corner vectors a and b, RGBA and the tag), rewritten each frame in draw order.
-//! Quads past the count are dropped by the vertex shader. Nothing is re-inserted into `Assets<Mesh>`, so the
-//! mesh allocator and material specialisation never see a change; the triangles, their order and every
-//! vertex value are the ones a per-frame mesh of the same sprites would have.
+//! Quads past the count are dropped by the vertex shader. Meshes are built once and a group only grows to a
+//! larger shared mesh; nothing is re-inserted into `Assets<Mesh>`, and a delayed extracted frame still has enough
+//! quads for its sprite count. The active triangles, their order and values match the full-capacity mesh.
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::game_camera::{game_eye, game_rows, TAN_HALF_FOV_X, NTSC_Y_RATIO};
 use crate::tfrag_render::game_to_bevy;
 use bevy::asset::RenderAssetUsages;
@@ -76,10 +79,10 @@ use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, Primit
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor,
+    Extent3d, RenderPipelineDescriptor,
     SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::particle_tex::ParticleTextures;
 use rc_game::particles::{rec, type06, BSphereView, Owner, Particles, FLAG_DRAWN, PART_TYPES, POOL_RECORDS};
@@ -128,13 +131,13 @@ impl SpriteBuffer {
     }
 
     /// The buffer contents with this frame's count.
-    pub(crate) fn contents(&mut self) -> Vec<u8> {
+    pub(crate) fn contents(&mut self) -> &[u8] {
         self.bytes[0..4].copy_from_slice(&self.count.to_le_bytes());
-        self.bytes.clone()
+        &self.bytes
     }
 
     /// A GPU buffer of this capacity (kept in the main world too: it is rewritten every frame).
-    pub(crate) fn asset(&mut self) -> ShaderBuffer { ShaderBuffer::new(&self.contents(), RenderAssetUsages::default()) }
+    pub(crate) fn asset(&mut self) -> ShaderBuffer { ShaderBuffer::new(self.contents(), RenderAssetUsages::default()) }
 }
 
 /// A persistent mesh of `capacity` sprite quads: vertex `4q + k` carries `q << 2 | k`, and quad q is the
@@ -147,10 +150,23 @@ pub(crate) fn quad_mesh(capacity: u32) -> Mesh {
         .with_inserted_indices(Indices::U32(idx))
 }
 
+/// Draw only the occupied range's bucket. A short opening burst may be much
+/// larger than sustained occupancy, so the bucket can shrink after 60 frames.
+const PARTICLE_MESH_CAPACITIES: [u32; 8] = [128, 256, 384, 512, 768, 1024, 1536, POOL_RECORDS as u32];
+
 /// 0x1607ec = W/2 / (tan_x · 210000), with the view's tan_x (`UpdateViewContext` 0x219580 recomputes it from
 /// 0x16cf70 whenever the field of view changes: scenes, first person). Game pixels: the game's own tangent: the
 /// projection's tan_x without the 16:9 widening (crate::display; the shader converts game pixels across).
 fn size_to_pixels(tan_x: f32) -> f32 { 256.0 / (tan_x * 210000.0) }
+
+/// The sprite rotation is a byte, so every possible angle can be computed once.
+fn sprite_angles() -> &'static [(f32, f32); 256] {
+    static ANGLES: std::sync::OnceLock<[(f32, f32); 256]> = std::sync::OnceLock::new();
+    ANGLES.get_or_init(|| std::array::from_fn(|i| {
+        let theta = i as f32 * (std::f32::consts::TAU / 256.0);
+        (theta.sin(), theta.cos())
+    }))
+}
 
 /// The view's (tan_x, tan_y) = 0x16cf70 / 0x16cf74: the main camera's game projection (the default field of view
 /// when it has none).
@@ -159,6 +175,93 @@ pub(crate) fn view_tans(p: Option<&Projection>) -> (f32, f32) {
         Some(Projection::Custom(c)) => c.get::<crate::game_camera::GameProjection>().map_or((TAN_HALF_FOV_X, TAN_HALF_FOV_X * NTSC_Y_RATIO), |g| (g.tan_x, g.tan_y)),
         _ => (TAN_HALF_FOV_X, TAN_HALF_FOV_X * NTSC_Y_RATIO),
     }
+}
+
+#[cfg(test)]
+mod angle_tests {
+    #[test]
+    fn sprite_angles_match_original_for_every_byte() {
+        for (i, &(sin, cos)) in super::sprite_angles().iter().enumerate() {
+            let theta = i as f32 * (std::f32::consts::TAU / 256.0);
+            assert_eq!(sin.to_bits(), theta.sin().to_bits());
+            assert_eq!(cos.to_bits(), theta.cos().to_bits());
+        }
+    }
+
+    #[test]
+    fn child_spark_reduction_preserves_roots_depth_and_other_effects() {
+        let mut child = [0u8; 64];
+        child[0] = 11; child[3] = 0x48; child[0x3a] = 1;
+        let omit = |r: &rc_game::particles::Record, alpha, depth, minimum| super::omit_child_spark(1, r, alpha, depth, minimum);
+        assert!(omit(&child, 100, 10.0, 0.0));
+        assert!(!omit(&child, 100, 10.0, 60.0));
+        assert!(!omit(&child, 127, 10.0, 0.0));
+        for (field, value) in [(0, 13), (1, 1), (1, 2), (1, 3), (3, 0x44), (0x3a, 0)] {
+            let mut protected = child; protected[field] = value;
+            assert!(!omit(&protected, 100, 10.0, 0.0));
+        }
+        assert!(!super::omit_child_spark(0, &child, 100, 10.0, 0.0));
+    }
+
+    #[test]
+    fn particle_sort_matches_stable_order_for_unique_pool_slots() {
+        let mut items: Vec<_> = (0..1024).map(|i| {
+            let index = (i * 317) % 1024;
+            super::ParticleItem { bucket: (index % 23) as u32, index,
+                c: bevy::prelude::Vec3::splat(index as f32), alpha: index as u32 }
+        }).collect();
+        let mut previous = items.clone();
+        previous.sort_by(|a, b| b.bucket.cmp(&a.bucket).then(b.index.cmp(&a.index)));
+        super::sort_particle_items(&mut items);
+        for (actual, expected) in items.iter().zip(&previous) {
+            assert_eq!((actual.bucket, actual.index, actual.c, actual.alpha),
+                (expected.bucket, expected.index, expected.c, expected.alpha));
+        }
+    }
+
+    #[test]
+    fn rejected_particle_depth_quads_cannot_reach_alpha_threshold() {
+        for alpha in 0..=126u32 {
+            for texel in 0..=128u32 {
+                assert!((texel * alpha) / 128 < 128);
+            }
+            let color = alpha << 24;
+            assert!(super::depth_pass_rejected(0, color, 0xff00_0000));
+            assert!(super::depth_pass_rejected(1, color, 0xff00_0000));
+            assert!(super::depth_pass_rejected(2, color, color));
+            assert!(super::depth_pass_rejected(3, color, color));
+            assert!(!super::depth_pass_rejected(2, color, 127 << 24));
+            assert!(!super::depth_pass_rejected(3, 127 << 24, color));
+        }
+    }
+
+    #[test]
+    fn particle_depth_draw_reappears_when_an_eligible_quad_arrives() {
+        assert!(!super::particle_pass_visible(0, true, false));
+        assert!(!super::particle_pass_visible(10, true, false));
+        assert!(super::particle_pass_visible(10, false, false)); // color-only B remains visible
+        assert!(super::particle_pass_visible(10, true, true));
+        assert!(!super::particle_pass_visible(10, true, false)); // then hidden again
+    }
+
+    #[test]
+    fn distant_spark_reduction_keeps_critical_particles_and_stable_selection() {
+        let mut rec = [0u8; rc_game::particles::RECORD_SIZE];
+        rec[0] = 11; rec[3] = 0x48; rec[0x3a] = 1;
+        let omitted = (0..2048).filter(|&i| super::omit_child_spark(i, &rec, 126, 60.0, 60.0)).count();
+        assert!((1000..=1048).contains(&omitted));
+        let id = (0..2048).find(|&i| super::omit_child_spark(i, &rec, 126, 60.0, 60.0)).unwrap();
+        for _ in 0..10 { assert!(super::omit_child_spark(id, &rec, 126, 60.0, 60.0)); }
+        assert!(!super::omit_child_spark(id, &rec, 127, 60.0, 60.0));
+        assert!(!super::omit_child_spark(id, &rec, 126, 59.99, 60.0));
+        assert!(!super::omit_child_spark(id, &rec, 126, f32::NAN, 60.0));
+        for (offset, value) in [(0, 15), (1, 1), (1, 2), (1, 3), (3, 0x44), (0x3a, 0)] {
+            let mut protected = rec;
+            protected[offset] = value;
+            assert!(!super::omit_child_spark(id, &protected, 126, 60.0, 60.0));
+        }
+    }
+
 }
 /// gp−0x6a84: global particle far, 500 units in 20.12 (before the first `GameFog`).
 const GLOBAL_FAR12: i32 = rc_game::fog_zones::PARTICLE_FAR12;
@@ -187,7 +290,7 @@ pub fn load(core: &rc_formats::level::LevelCore, index: &[u8], core_data: &[u8],
     let mut owners = Vec::new();
     // The emitters: the instances whose class runs the emitter update 0x2bd100 in the level's class table
     // (crate::gameplay::level_ports; class 27 on Novalis, no other level has the function).
-    let emitter = |oc: i32| crate::gameplay::level_ports().external(oc as i16) == Some(crate::gameplay::EMITTER_UPDATE);
+    let emitter = |oc: i32| crate::gameplay::level_ports_for(level).external(oc as i16) == Some(crate::gameplay::EMITTER_UPDATE);
     {
         let instances = rc_formats::gameplay::parse_moby_instances(gameplay)?;
         let pvars = rc_formats::gameplay::parse_pvars(gameplay)?;
@@ -229,13 +332,53 @@ pub struct ParticleSim {
 #[derive(Component)]
 struct ParticleDraw {
     additive: bool,
+    depth_pass: bool,
+}
+
+#[cfg_attr(test, derive(Clone))]
+struct ParticleItem { bucket: u32, index: usize, c: Vec3, alpha: u32 }
+
+fn sort_particle_items(items: &mut [ParticleItem]) {
+    // Each item comes from a distinct pool index, so the comparator defines
+    // a total order and an unstable sort produces the same draw order.
+    items.sort_unstable_by(|a, b| b.bucket.cmp(&a.bucket).then(b.index.cmp(&a.index)));
+}
+
+fn depth_pass_rejected(kind: u32, color1: u32, color2: u32) -> bool {
+    let a = color1 >> 24;
+    let b = if kind >= 2 { color2 >> 24 } else { a };
+    a.max(b) < 127
+}
+
+/// Optional visual reduction only: keep root sparks, particles closer than the
+/// selected distance, normal blends, depth writers, non-sprites and other types. Pool-slot hashing
+/// keeps the decision stable for each particle's lifetime, without RNG changes.
+fn omit_child_spark(index: usize, r: &rc_game::particles::Record, alpha: u32, depth: f32, minimum_depth: f32) -> bool {
+    r[0] == 11 && r[1] & 3 == 0 && r[3] == 0x48 && r[0x3a] > 0
+        && alpha < 127 && depth >= minimum_depth
+        && (index as u32).wrapping_mul(0x9e37_79b9) >> 31 != 0
+}
+
+fn particle_pass_visible(count: u32, depth_pass: bool, has_depth: bool) -> bool {
+    count != 0 && (!depth_pass || has_depth)
 }
 
 /// The sprite buffers of the two blend groups [normal (0x44), additive (0x48)] and their GPU copies.
 #[derive(Resource)]
 struct ParticleMesh {
+    items: Vec<ParticleItem>,
     sprites: [SpriteBuffer; 2],
     buffers: [Handle<ShaderBuffer>; 2],
+    #[cfg(feature = "vertex-data-textures")]
+    last_snapshots: [Option<std::sync::Weak<crate::vertex_data::UploadSnapshot>>; 2],
+    meshes: [Handle<Mesh>; 8],
+    mesh_bucket: [usize; 2],
+    occupancy_frames: u32,
+    occupancy_sum: [u64; 2],
+    occupancy_max: [u32; 2],
+    depth_rejected_sum: [u64; 2],
+    empty_depth_frames: [u32; 2],
+    reduced_sparks_sum: u64,
 }
 
 /// Pipeline key: only draw A writes Z.
@@ -252,22 +395,34 @@ impl From<&ParticleMaterial> for ParticleKey {
 const DRAW_A: u8 = 0;
 const DRAW_B: u8 = 1;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(ParticleKey)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(ParticleKey))]
 pub struct ParticleMaterial {
-    #[texture(0, dimension = "2d_array")]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0, dimension = "2d_array"))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub textures: Handle<Image>,
     /// x = draw (0 = A: modulated A ≥ 0x80, Z write; 1 = B: the rest), y = AREF (0x80).
-    #[uniform(2)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(2))]
     pub params: Vec4,
     /// This group's sprites ([`SpriteBuffer`]).
-    #[storage(3, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(3, read_only, visibility(vertex)))]
     pub sprites: Handle<ShaderBuffer>,
     pub draw: u8,
     /// Transparent3d position among the four particle draws (normal A, normal B, additive B, additive A).
     pub slot: u8,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(ParticleMaterial, ParticleMaterialTextureBindings, ParticleKey, |material: &ParticleMaterial| ParticleKey::from(material),
+    {
+        #[texture(0, dimension = "2d_array")] #[sampler(1)] textures: Handle<Image>,
+        #[uniform(2)] params: Vec4,
+    },
+    {
+        3 => sprites: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
+);
 
 impl Material for ParticleMaterial {
     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }
@@ -283,6 +438,7 @@ impl Material for ParticleMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         if let Some(ds) = descriptor.depth_stencil.as_mut() { ds.depth_write_enabled = Some(key.bind_group_data.z_write); }
         crate::display_blend::specialize(descriptor);
@@ -302,7 +458,9 @@ impl Plugin for ParticlePlugin {
             .add_systems(crate::level_switch::LevelStartup, setup)
             .add_systems(crate::level_switch::LevelUnload, (crate::level_switch::remove::<ParticleSim>, crate::level_switch::remove::<ParticleMesh>))
             .add_systems(FixedUpdate, tick)
-            .add_systems(PostUpdate, build_sprites.after(crate::fog_state::FogSet));
+            .add_systems(PostUpdate, build_sprites.after(crate::fog_state::FogSet)
+                .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+                .before(bevy::asset::AssetEventSystems));
     }
 }
 
@@ -323,7 +481,7 @@ fn setup(
     sys.pool.level_init();
     sys.level = lp.level;
     // The world mesh the sparks' lines test (type 25).
-    sys.coll = level.0.collision.clone().map(std::sync::Arc::new);
+    sys.coll = level.0.collision.clone();
     // The height grid the weather particles read (types 0, 73, `SpawnImpactSparks`).
     sys.grid = lp.grid.clone().map(std::sync::Arc::new);
     let stats = std::env::var("RC_PART_STATS").is_ok_and(|v| v.trim() == "1");
@@ -358,8 +516,10 @@ fn setup(
         if (t.width, t.height) == (w, h) { rgba.extend_from_slice(&t.rgba) } else { rgba.extend(std::iter::repeat_n(0u8, (w * h * 4) as usize)) }
     }
     for a in rgba.iter_mut().skip(3).step_by(4) { *a = if *a == 0xff { 0x80 } else { *a / 2 }; }
+    let layers = crate::render_compat::array_texture_layers(tex.textures.len() as u32);
+    rgba.resize(layers as usize * (w * h * 4) as usize, 0);
     let mut img = Image::new_uninit(
-        Extent3d { width: w, height: h, depth_or_array_layers: tex.textures.len() as u32 },
+        Extent3d { width: w, height: h, depth_or_array_layers: layers },
         TextureDimension::D2,
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
@@ -374,10 +534,15 @@ fn setup(
         ..default()
     });
     let textures = images.add(img);
-    // One quad per pool record: every record can be drawn, and the two groups split them.
-    let mesh = meshes.add(quad_mesh(POOL_RECORDS as u32));
+    // Reuse a small set of immutable meshes; each blend group grows its draw
+    // capacity independently as needed, retaining the pool-sized fallback.
+    let mesh_buckets = PARTICLE_MESH_CAPACITIES.map(|count| meshes.add(quad_mesh(count)));
+    let mesh = mesh_buckets[0].clone();
     let mut sprites = [SpriteBuffer::new(POOL_RECORDS as u32), SpriteBuffer::new(POOL_RECORDS as u32)];
-    let buffers = [shader_buffers.add(sprites[0].asset()), shader_buffers.add(sprites[1].asset())];
+    let mut sprite_assets = [sprites[0].asset(), sprites[1].asset()];
+    #[cfg(feature = "vertex-data-textures")]
+    for asset in &mut sprite_assets { asset.enable_sparse_texture_updates(); }
+    let buffers = sprite_assets.map(|asset| shader_buffers.add(asset));
     // (group, draw, slot): normal A, normal B, additive B, additive A (see the module doc).
     for (additive, draw, slot) in [(false, DRAW_A, 0u8), (false, DRAW_B, 1), (true, DRAW_B, 2), (true, DRAW_A, 3)] {
         let mat = materials.add(ParticleMaterial {
@@ -393,12 +558,17 @@ fn setup(
             Transform::IDENTITY,
             NoFrustumCulling,
             Visibility::Hidden,
-            ParticleDraw { additive },
+            ParticleDraw { additive, depth_pass: draw == DRAW_A },
             crate::display_blend::DisplayEffect,
             Name::new(format!("particles {} draw {}", if additive { "0x48" } else { "0x44" }, if draw == DRAW_A { "A (Z)" } else { "B" })),
         ));
     }
-    commands.insert_resource(ParticleMesh { sprites, buffers });
+    commands.insert_resource(ParticleMesh {
+        items: Vec::new(), sprites, buffers, meshes: mesh_buckets, mesh_bucket: [0; 2],
+        #[cfg(feature = "vertex-data-textures")]
+        last_snapshots: [None, None],
+        occupancy_frames: 0, occupancy_sum: [0; 2], occupancy_max: [0; 2], depth_rejected_sum: [0; 2], empty_depth_frames: [0; 2], reduced_sparks_sum: 0,
+    });
 }
 
 /// The game-space camera of a Bevy transform: eye and (forward, left, up) rows.
@@ -416,6 +586,7 @@ type MainCamera<'w, 's> = Query<'w, 's, (&'static Transform, Option<&'static Pro
 /// One 60 Hz game tick: the emitters (moby loop), then `UpdateParts`.
 /// `pub(crate)` so the sky star step (`crate::sky_stars`) can run after it on the same tick (it shares `rng`).
 pub(crate) fn tick(sim: Option<ResMut<ParticleSim>>, cams: MainCamera) {
+    let _system_time = crate::performance::system_scope("particle_render.tick");
     let Some(mut sim) = sim else { return };
     if sim.external { return; }
     let t = cams.iter().next().map(|(t, _)| *t);
@@ -448,6 +619,7 @@ fn step(sim: &mut ParticleSim, cam_t: Option<&Transform>) {
 /// read is [`Particles::camera`]: the caller may set it from the tick's camera, else it is the camera as last
 /// drawn (written by `build_sprites`).
 pub(crate) fn update_parts(sim: &mut ParticleSim, rng: Option<&mut Rng>) {
+    let _system_time = crate::performance::system_scope("particle_render.update_parts");
     let state = match rng {
         Some(r) => {
             sim.sys.update_parts(r);
@@ -481,10 +653,12 @@ fn build_sprites(
     mesh: Option<ResMut<ParticleMesh>>,
     cams: MainCamera,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
-    mut draws: Query<(&mut Visibility, &ParticleDraw)>,
+    mut draws: Query<(&mut Visibility, &mut Mesh3d, &ParticleDraw, &MeshMaterial3d<ParticleMaterial>)>,
+    materials: Res<Assets<ParticleMaterial>>,
     fog: Option<Res<crate::game_camera::GameFog>>,
     frame: Res<crate::display::GameFrame>,
 ) {
+    let _system_time = crate::performance::system_scope("particle_render.build_sprites");
     let (Some(mut sim), Some(mut mesh)) = (sim, mesh) else { return };
     let Some((t, proj)) = cams.iter().next() else { return };
     let (eye, [fwd, left, up]) = camera(t);
@@ -497,8 +671,13 @@ fn build_sprites(
     let (sec_x, sec_y) = ((1.0 + tx * tx).sqrt(), (1.0 + ty * ty).sqrt());
     let n_layers = sim.sys.defs.as_ref().map_or(0, |d| d.header[1].max(0) as u32);
 
-    struct Item { bucket: u32, index: usize, c: Vec3, alpha: u32 }
-    let mut items = Vec::new();
+    let ParticleMesh {
+        items, sprites: groups, buffers: handles, meshes: mesh_buckets, mesh_bucket,
+        #[cfg(feature = "vertex-data-textures")]
+        last_snapshots,
+        occupancy_frames, occupancy_sum, occupancy_max, depth_rejected_sum, empty_depth_frames, reduced_sparks_sum,
+    } = &mut *mesh;
+    items.clear();
     let (mut culled, mut other) = (0usize, 0u64);
     let hw = (sim.sys.pool.hw + 1).max(0) as usize;
     let global_far12 = fog.map_or(GLOBAL_FAR12, |f| f.particle_far12);
@@ -526,7 +705,7 @@ fn build_sprites(
             r[1] |= FLAG_DRAWN;
             other += 1;
             let m = ((far12 - z12) >> 4).min(z12 - near12).min(0x1000) as u32;
-            items.push(Item { bucket: ((z12 >> 10) as u32).min(1023), index: i, c: mid, alpha: m });
+            items.push(ParticleItem { bucket: ((z12 >> 10) as u32).min(1023), index: i, c: mid, alpha: m });
             continue;
         }
         let d = Vec3::from_array(rec::pos(r)) - eye;
@@ -547,18 +726,34 @@ fn build_sprites(
         r[1] |= FLAG_DRAWN;
         let m = ((far12 - z12) >> 4).min(z12 - near12).min(0x1000) as u32;
         let alpha = (r[7] as u32 * m) >> 12;
-        items.push(Item { bucket: ((z12 >> 10) as u32).min(1023), index: i, c, alpha });
+        items.push(ParticleItem { bucket: ((z12 >> 10) as u32).min(1023), index: i, c, alpha });
     }
     // Buckets 1023 → 0; head insertion puts the later (higher) index first inside a bucket.
-    items.sort_by(|a, b| b.bucket.cmp(&a.bucket).then(b.index.cmp(&a.index)));
+    sort_particle_items(items);
     sim.drawn = items.len();
     sim.culled = culled;
     sim.other_kinds += other;
 
-    let ParticleMesh { sprites: groups, buffers: handles } = &mut *mesh;
     for g in groups.iter_mut() { g.clear(); }
-    for it in &items {
+    let angles = sprite_angles();
+    static TRACK_DEPTH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(crate::performance::diagnostics_enabled);
+    let track_depth = *TRACK_DEPTH;
+    static REDUCE_DISTANT_SPARKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_REDUCE_DISTANT_SPARKS").as_deref() == Ok("1"));
+    // Experimental render-only reduction: the simulated pool and FLAG_DRAWN
+    // remain unchanged. Roots, other effects and all potential depth writers stay.
+    static REDUCE_CHILD_SPARKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("RC_REDUCE_CHILD_SPARKS").as_deref() == Ok("1"));
+    let minimum_spark_depth = if *REDUCE_CHILD_SPARKS { Some(0.0) }
+        else if *REDUCE_DISTANT_SPARKS { Some(60.0) } else { None };
+    let mut depth_rejected = [0u64; 2];
+    let mut has_depth = [false; 2];
+    for it in items.iter() {
         let r = &sim.sys.pool.recs[it.index];
+        if minimum_spark_depth.is_some_and(|depth| omit_child_spark(it.index, r, it.alpha, it.c.z, depth)) {
+            *reduced_sparks_sum += 1;
+            continue;
+        }
         let kind = r[1] & 3;
         if kind > 1 {
             // Kind 2 (L3): a one-pixel Gouraud line, untextured, ALPHA 0x44, the raw colours. Kind 3 (L4): the
@@ -569,6 +764,9 @@ fn build_sprites(
             let fade = |c: u32| (c & 0x00ff_ffff) | (((c >> 24) * it.alpha) >> 12).min(0xff) << 24;
             let layer = if (r[2] as u32) < n_layers { r[2] as u32 } else { 0 };
             let (additive, rgba1, rgba2) = if kind == 2 { (false, c1, c2) } else { (r[3] == 0x48, fade(c1), fade(c2)) };
+            let rejected = depth_pass_rejected(kind as u32, rgba1, rgba2);
+            has_depth[additive as usize] |= !rejected;
+            if track_depth && rejected { depth_rejected[additive as usize] += 1; }
             let tag = layer | (additive as u32) << 16 | (kind as u32) << 18;
             let (w1, k) = (rec::ff(r, 0x1c), rec::ff(r, 0x2c));
             groups[additive as usize].push_raw([p1[0], p1[1], p1[2], w1], [p2[0], p2[1], p2[2], k], [rgba1, tag, rgba2, 0]);
@@ -576,31 +774,97 @@ fn build_sprites(
         }
         let size = f32::from_bits(rec::u32(r, 0xc));
         let flat = r[1] & 3 == 1;
-        let theta = r[8] as f32 * (std::f32::consts::TAU / 256.0);
+        let (sin, cos) = angles[r[8] as usize];
         let (a, b) = if flat {
             // Kind 1 (L2): world corners p ± (c, s), p ± (−s, c) in the XY plane, (c, s) = (cos θ, sin θ)·size/420000.
             let k = size / 420_000.0;
-            let (s, c) = (theta.sin() * k, theta.cos() * k);
+            let (s, c) = (sin * k, cos * k);
             ([c, s], [-s, c])
         } else {
             let q = size * size_px / (it.c.z + 0.5);
-            let (s, c) = (theta.sin() * q, theta.cos() * q);
+            let (s, c) = (sin * q, cos * q);
             ([c, 1.0625 * s], [-s, 1.0625 * c])
         };
         let centre = game_to_bevy(rec::pos(r)).to_array();
         let rgba = (rec::u32(r, 4) & 0x00ff_ffff) | it.alpha.min(0xff) << 24;
         let layer = if (r[2] as u32) < n_layers { r[2] as u32 } else { 0 };
         let additive = r[3] == 0x48;
+        let rejected = depth_pass_rejected(kind as u32, rgba, rgba);
+        has_depth[additive as usize] |= !rejected;
+        if track_depth && rejected { depth_rejected[additive as usize] += 1; }
         let tag = layer | (additive as u32) << 16 | (flat as u32) << 17;
         // GS strip v0 v1 v2 v3 = S+a, S+b, S−b, S−a (quad_mesh).
         groups[additive as usize].push(centre, a, b, rgba, tag);
     }
-    for (mut v, d) in &mut draws {
-        let vis = if groups[d.additive as usize].len() == 0 { Visibility::Hidden } else { Visibility::Inherited };
+    for g in 0..2 {
+        // A new frame can grow immediately. Only shrink after a complete
+        // 60-frame window fits the smaller mesh; this also covers delayed
+        // extraction of the preceding frames by the render world.
+        let window_peak = if *occupancy_frames == 59 {
+            groups[g].len().max(occupancy_max[g])
+        } else {
+            groups[g].len()
+        };
+        let needed = PARTICLE_MESH_CAPACITIES.iter().position(|&cap| window_peak <= cap)
+            .unwrap_or(PARTICLE_MESH_CAPACITIES.len() - 1);
+        mesh_bucket[g] = if *occupancy_frames == 59 { needed } else { mesh_bucket[g].max(needed) };
+    }
+    let mut skipped_depth = [false; 2];
+    for (mut v, mut draw_mesh, d, material) in &mut draws {
+        let group = d.additive as usize;
+        // Match the shader's guard and sprite source. A changed or missing
+        // material must not inherit this group's rejection decision.
+        let guarded_depth = d.depth_pass && materials.get(&material.0)
+            .is_some_and(|m| m.sprites.id() == handles[group].id()
+                && m.params.x < 0.5 && m.params.y >= 128.0);
+        if track_depth && guarded_depth && groups[group].len() != 0 && !has_depth[group] { skipped_depth[group] = true; }
+        let vis = if particle_pass_visible(groups[group].len(), guarded_depth, has_depth[group]) {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
         if *v != vis { *v = vis; }
+        let selected = &mesh_buckets[mesh_bucket[group]];
+        if draw_mesh.0.id() != selected.id() { draw_mesh.0 = selected.clone(); }
     }
     for (g, sprites) in groups.iter_mut().enumerate() {
         if sprites.len() == 0 { continue; }
-        crate::asset_write::set_buffer(&mut buffers, &handles[g], &sprites.contents());
+        // Building a frame only rewrites its header and occupied prefix; the
+        // unused tail is left intact, including across empty frames.
+        #[cfg(feature = "vertex-data-textures")]
+        {
+            let end = SPRITE_HEADER + sprites.len() as usize * SPRITE_RECORD;
+            crate::asset_write::set_buffer_with_dirty_ranges(
+                &mut buffers, &handles[g], sprites.contents(), &[0..end], &mut last_snapshots[g],
+            );
+        }
+        #[cfg(not(feature = "vertex-data-textures"))]
+        crate::asset_write::set_buffer(&mut buffers, &handles[g], sprites.contents());
+    }
+    *occupancy_frames += 1;
+    for g in 0..2 {
+        occupancy_sum[g] += groups[g].len() as u64;
+        occupancy_max[g] = occupancy_max[g].max(groups[g].len());
+        depth_rejected_sum[g] += depth_rejected[g];
+        if skipped_depth[g] { empty_depth_frames[g] += 1; }
+    }
+    if *occupancy_frames == 60 {
+        println!("particle sprites: normal mean {:.1} max {} mesh {}, additive mean {:.1} max {} mesh {} over 60 frames",
+            occupancy_sum[0] as f64 / 60.0, occupancy_max[0], PARTICLE_MESH_CAPACITIES[mesh_bucket[0]],
+            occupancy_sum[1] as f64 / 60.0, occupancy_max[1], PARTICLE_MESH_CAPACITIES[mesh_bucket[1]]);
+        if track_depth {
+            println!("particle A-pass early rejection: normal mean {:.1}, additive mean {:.1} quads per frame over 60 frames",
+                depth_rejected_sum[0] as f64 / 60.0, depth_rejected_sum[1] as f64 / 60.0);
+            println!("particle A-pass draw skipped: normal {} frames, additive {} frames over 60 frames", empty_depth_frames[0], empty_depth_frames[1]);
+        }
+        if minimum_spark_depth.is_some() {
+            println!("particle child-spark reduction: omitted mean {:.1} sprites per frame over 60 frames", *reduced_sparks_sum as f64 / 60.0);
+        }
+        *reduced_sparks_sum = 0;
+        *occupancy_frames = 0;
+        *occupancy_sum = [0; 2];
+        *occupancy_max = [0; 2];
+        *depth_rejected_sum = [0; 2];
+        *empty_depth_frames = [0; 2];
     }
 }

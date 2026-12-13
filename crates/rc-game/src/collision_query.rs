@@ -32,6 +32,7 @@ use rc_formats::collision::{Collision, CollisionCell};
 
 pub mod mobys;
 pub use mobys::{coll_sphere_mobys, pose_joints, CollMoby, MobyGrid, MobyScene, MobySource, OwnedScene, PoseCache, TableMobys};
+pub(crate) use mobys::{sphere_touches_moby_matching, touch_sphere_moby_poses};
 
 /// `0x3f7fdf3b` = 0.99951: the sphere/capsule "best distance" shrink factor. The initial best is
 /// `K * r^2`, and each accepted face sets `best = K * d^2`, so a later face must be closer.
@@ -271,18 +272,34 @@ fn line_cell_list(a1024: V3, b1024: V3) -> Option<Vec<(F, [i32; 3])>> {
         if ia == ib { return None; }
         return Some(vec![(0, s)]);
     }
+    #[cfg(not(feature = "native-math"))]
     let d = vsub(b1024, a1024);
     let mut lists: [Vec<F>; 3] = Default::default();
     let mut dir = [0i32; 3];
     for k in 0..3 {
+        if s[k] == e[k] { continue; }
+        #[cfg(not(feature = "native-math"))]
         let q = div(ONE, d[k]); // vdiv Q, vf0w, vf1x
+        #[cfg(feature = "native-math")]
+        let q = {
+            let distance = f64::from(f32::from_bits(b1024[k])) - f64::from(f32::from_bits(a1024[k]));
+            f32_toward_zero(1.0 / f64::from(f32_toward_zero(distance)))
+        };
         let (mut at, end, step) = if e[k] - s[k] >= 0 { (s[k], e[k], 1) } else { (s[k] + 1, e[k] + 1, -1) };
         dir[k] = step;
         while at != end {
             at += step;
             // Plane k*4 in x1024 units, t = (plane - a) * (1/d), float bits clamped to [0, 1.0]
             // as signed integers (pminw/pmaxw): negatives -> +0.
+            #[cfg(not(feature = "native-math"))]
             let t = mul(sub(itof0(at << 12), a1024[k]), q);
+            #[cfg(feature = "native-math")]
+            let t = {
+                // Keep the reciprocal and product rounded toward zero. A
+                // rounded-up 1.0 ends the walk before it tests this cell.
+                let distance = f64::from(at << 12) - f64::from(f32::from_bits(a1024[k]));
+                f32_toward_zero(f64::from(f32_toward_zero(distance)) * f64::from(q)).to_bits()
+            };
             lists[k].push((t as i32).min(ONE as i32).max(0) as u32);
         }
     }
@@ -336,17 +353,300 @@ pub fn coll_line_m(mesh: &Collision, scene: Option<&MobyScene>, p0: [f32; 3], p1
     let fl = flags.0;
     let (a, b) = (p0.map(f32::to_bits), p1.map(f32::to_bits));
     if !in_world(a, b) { return None; }
+    if let Some(result) = line_cache::query(mesh, scene, a, b, fl, ignore) { return result; }
     let a1024 = vmuls(a, K1024);
     let b1024 = vmuls(b, K1024);
     let list = line_cell_list(a1024, b1024)?;
     let d = vsub(b1024, a1024); // vf13
     let mut best_t = ONE; // vf24.x
-    let mut best = if fl & 0x1 != 0 { None } else { line_world(mesh, fl, a1024, b1024, d, &list, &mut best_t) };
+    let mut best = if fl & 0x1 != 0 { None } else {
+        let sample = line_profile::start(mesh, a, b, fl);
+        let best = line_world(mesh, fl, a1024, b1024, d, &list, &mut best_t);
+        if let Some((start, repeated)) = sample { line_profile::finish(start, repeated); }
+        best
+    };
     if let Some(sc) = scene {
         best = mobys::line_pass(sc, fl, a1024, b1024, d, &list, ignore, &mut best_t, best);
     }
     best.map(|b| output(b, best_t, None))
 }
+
+/// Only a caller that owns the immutable level mesh may enable this cache.
+/// A strong Arc held with the entries prevents in-place mutation through
+/// Arc::get_mut; Arc::make_mut creates a different identity on the next scope.
+pub fn immutable_line_cache_scope(mesh: &std::sync::Arc<Collision>) -> line_cache::Scope {
+    line_cache::Scope::new(mesh)
+}
+
+mod line_cache {
+    use super::*;
+    use std::{cell::RefCell, collections::HashMap, marker::PhantomData, rc::Rc, sync::Arc};
+
+    const MAX_ENTRIES: usize = 512;
+    const MAX_CELLS: usize = 16;
+    // A vertical ground probe can cross the whole 256-cell world. Keep the
+    // existing cache's worst-case cell budget rather than growing it for those
+    // long rays, evicting old entries when necessary.
+    const MAX_VERTICAL_CELLS: usize = 256;
+    const MAX_TOTAL_CELLS: usize = MAX_ENTRIES * MAX_CELLS;
+    type Key = [u32; 7];
+
+    #[derive(Clone)]
+    struct Seed {
+        a: V3, b: V3, d: V3,
+        cells: Arc<[(F, [i32; 3])]>,
+        best_t: F, best: Option<Best>,
+    }
+
+    struct Entry {
+        key: Key,
+        seed: Seed,
+        older: Option<usize>,
+        newer: Option<usize>,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        mesh: Option<Arc<Collision>>,
+        active: bool,
+        entries: HashMap<Key, usize>,
+        slots: Vec<Option<Entry>>,
+        free: Vec<usize>,
+        oldest: Option<usize>,
+        newest: Option<usize>,
+        cells: usize,
+        ticks: u32,
+        hits: u64,
+        misses: u64,
+        long: u64,
+        evictions: u64,
+    }
+
+    impl Cache {
+        fn unlink(&mut self, index: usize) {
+            let entry = self.slots[index].as_ref().expect("live cache slot");
+            let (older, newer) = (entry.older, entry.newer);
+            if let Some(i) = older { self.slots[i].as_mut().expect("older cache slot").newer = newer; }
+            else { self.oldest = newer; }
+            if let Some(i) = newer { self.slots[i].as_mut().expect("newer cache slot").older = older; }
+            else { self.newest = older; }
+        }
+
+        fn append_newest(&mut self, index: usize) {
+            let older = self.newest;
+            if let Some(i) = older { self.slots[i].as_mut().expect("newest cache slot").newer = Some(index); }
+            else { self.oldest = Some(index); }
+            let entry = self.slots[index].as_mut().expect("live cache slot");
+            entry.older = older;
+            entry.newer = None;
+            self.newest = Some(index);
+        }
+
+        fn touch(&mut self, index: usize) {
+            if self.newest == Some(index) { return; }
+            self.unlink(index);
+            self.append_newest(index);
+        }
+
+        fn evict_oldest(&mut self) -> bool {
+            let Some(index) = self.oldest else { return false };
+            self.unlink(index);
+            let entry = self.slots[index].take().expect("oldest cache slot");
+            self.entries.remove(&entry.key);
+            self.cells -= entry.seed.cells.len();
+            self.free.push(index);
+            self.evictions += 1;
+            true
+        }
+    }
+
+    thread_local! { static CACHE: RefCell<Cache> = RefCell::new(Cache::default()); }
+
+    /// Thread-local scope: raw mutable test fixtures never opt in.
+    pub struct Scope { _not_send: PhantomData<Rc<()>> }
+    impl Scope {
+        pub fn new(mesh: &Arc<Collision>) -> Self {
+            CACHE.with(|slot| {
+                let mut cache = slot.borrow_mut();
+                if !cache.mesh.as_ref().is_some_and(|old| Arc::ptr_eq(old, mesh)) {
+                    cache.entries.clear();
+                    cache.slots.clear();
+                    cache.free.clear();
+                    cache.oldest = None;
+                    cache.newest = None;
+                    cache.cells = 0;
+                    cache.mesh = Some(mesh.clone());
+                    cache.ticks = 0;
+                    (cache.hits, cache.misses, cache.long, cache.evictions) = (0, 0, 0, 0);
+                }
+                debug_assert!(!cache.active, "nested immutable line cache scope");
+                cache.active = true;
+                cache.ticks += 1;
+                if cache.ticks == 120 && std::env::var("RC_CPU_DIAGNOSTICS").as_deref() == Ok("1") {
+                    println!("performance static-line cache: {} hits, {} misses, {} long rays, {} evictions, {} entries / 120 ticks",
+                        cache.hits, cache.misses, cache.long, cache.evictions, cache.entries.len());
+                    cache.ticks = 0;
+                    (cache.hits, cache.misses, cache.long, cache.evictions) = (0, 0, 0, 0);
+                }
+            });
+            Self { _not_send: PhantomData }
+        }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) { CACHE.with(|slot| slot.borrow_mut().active = false); }
+    }
+
+    fn lookup(mesh: &Collision, key: Key) -> Option<Option<Seed>> {
+        CACHE.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            if !cache.active || !cache.mesh.as_ref().is_some_and(|owner| std::ptr::eq(owner.as_ref(), mesh)) {
+                return None;
+            }
+            if let Some(index) = cache.entries.get(&key).copied() {
+                cache.touch(index);
+                let seed = cache.slots[index].as_ref().expect("live cache slot").seed.clone();
+                cache.hits += 1;
+                Some(Some(seed))
+            } else {
+                cache.misses += 1;
+                Some(None)
+            }
+        })
+    }
+
+    fn insert(key: Key, seed: Seed) {
+        CACHE.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            let vertical = key[0] == key[3] && key[1] == key[4];
+            let limit = if vertical { MAX_VERTICAL_CELLS } else { MAX_CELLS };
+            if seed.cells.len() > limit { cache.long += 1; return; }
+            while cache.entries.len() >= MAX_ENTRIES || cache.cells + seed.cells.len() > MAX_TOTAL_CELLS {
+                if !cache.evict_oldest() { return; }
+            }
+            debug_assert!(!cache.entries.contains_key(&key), "cache insertion follows a miss");
+            cache.cells += seed.cells.len();
+            let index = match cache.free.pop() {
+                Some(index) => index,
+                None => { cache.slots.push(None); cache.slots.len() - 1 }
+            };
+            cache.slots[index] = Some(Entry { key, seed, older: None, newer: None });
+            cache.entries.insert(key, index);
+            cache.append_newest(index);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(a: [f32; 3], b: [f32; 3], flags: QueryFlags) -> bool {
+        let a = a.map(f32::to_bits);
+        let b = b.map(f32::to_bits);
+        let key = [a[0], a[1], a[2], b[0], b[1], b[2], flags.0];
+        CACHE.with(|slot| slot.borrow().entries.contains_key(&key))
+    }
+
+    /// Outer None means no immutable owner; inner None is a real no-hit result.
+    pub(super) fn query(mesh: &Collision, scene: Option<&MobyScene>, a: V3, b: V3, fl: u32, ignore: Option<usize>) -> Option<Option<CollOutput>> {
+        let key = [a[0], a[1], a[2], b[0], b[1], b[2], fl];
+        let seed = match lookup(mesh, key)? {
+            Some(seed) => seed,
+            None => {
+                let a1024 = vmuls(a, K1024);
+                let b1024 = vmuls(b, K1024);
+                let Some(list) = line_cell_list(a1024, b1024) else { return Some(None) };
+                let d = vsub(b1024, a1024);
+                let mut best_t = ONE;
+                let best = if fl & 0x1 != 0 { None } else {
+                    let sample = line_profile::start(mesh, a, b, fl);
+                    let best = line_world(mesh, fl, a1024, b1024, d, &list, &mut best_t);
+                    if let Some((start, repeated)) = sample { line_profile::finish(start, repeated); }
+                    best
+                };
+                let seed = Seed { a: a1024, b: b1024, d, cells: list.into(), best_t, best };
+                insert(key, seed.clone());
+                seed
+            }
+        };
+        let mut best_t = seed.best_t;
+        let mut best = seed.best;
+        if let Some(sc) = scene {
+            best = mobys::line_pass(sc, fl, seed.a, seed.b, seed.d, &seed.cells, ignore, &mut best_t, best);
+        }
+        Some(best.map(|hit| output(hit, best_t, None)))
+    }
+}
+
+/// Diagnostic shadow cache: measure the static-world work exact repeated rays
+/// could avoid without changing a collision result or skipping the live moby
+/// pass. The collision mesh is mutable in tests, so this is not a result cache.
+mod line_profile {
+    use rc_formats::collision::Collision;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+    use std::time::Instant;
+
+    const MAX_KEYS: usize = 8192;
+    static ENABLED: LazyLock<bool> = LazyLock::new(||
+        std::env::var_os("RC_PERF_SECONDS").is_some()
+            && std::env::var("RC_CPU_DIAGNOSTICS").as_deref() == Ok("1"));
+
+    #[derive(Default)]
+    struct Profile {
+        seen: HashSet<(usize, [u32; 7])>,
+        ticks: u32,
+        calls: u64,
+        repeats: u64,
+        world_ns: u128,
+        repeated_world_ns: u128,
+        clears: u32,
+    }
+
+    thread_local! { static PROFILE: RefCell<Profile> = RefCell::new(Profile::default()); }
+
+    pub(super) fn start(mesh: &Collision, a: [u32; 3], b: [u32; 3], flags: u32) -> Option<(Instant, bool)> {
+        if !*ENABLED { return None; }
+        let key = (mesh as *const Collision as usize,
+            [a[0], a[1], a[2], b[0], b[1], b[2], flags]);
+        let repeated = PROFILE.with(|profile| {
+            let mut profile = profile.borrow_mut();
+            if profile.seen.len() >= MAX_KEYS {
+                profile.seen.clear();
+                profile.clears += 1;
+            }
+            !profile.seen.insert(key)
+        });
+        Some((Instant::now(), repeated))
+    }
+
+    pub(super) fn finish(start: Instant, repeated: bool) {
+        let ns = start.elapsed().as_nanos();
+        PROFILE.with(|profile| {
+            let mut profile = profile.borrow_mut();
+            profile.calls += 1;
+            profile.world_ns += ns;
+            if repeated {
+                profile.repeats += 1;
+                profile.repeated_world_ns += ns;
+            }
+        });
+    }
+
+    pub(super) fn tick() {
+        if !*ENABLED { return; }
+        PROFILE.with(|profile| {
+            let mut p = profile.borrow_mut();
+            p.ticks += 1;
+            if p.ticks != 120 { return; }
+            println!("performance line world: {:.1} calls/tick, {:.1} exact repeats/tick; {:.3} ms/tick total world walk, {:.3} ms/tick on repeated rays (before cache lookup cost); {} retained keys/{} capacity clears",
+                p.calls as f64 / 120.0, p.repeats as f64 / 120.0,
+                p.world_ns as f64 / 120.0e6, p.repeated_world_ns as f64 / 120.0e6,
+                p.seen.len(), p.clears);
+            (p.ticks, p.calls, p.repeats, p.world_ns, p.repeated_world_ns, p.clears) = (0, 0, 0, 0, 0, 0);
+        });
+    }
+}
+
+/// End one actual game tick's optional static-world line timing window.
+pub fn line_profile_tick() { line_profile::tick(); }
 
 /// The world-mesh walk of `CollLine_Fix` (0x211b58..0x211f94).
 fn line_world(mesh: &Collision, fl: u32, a1024: V3, b1024: V3, d: V3, list: &[(F, [i32; 3])], best_t: &mut F) -> Option<Best> {
@@ -390,12 +690,16 @@ pub(crate) fn line_tri(fl: u32, d: V3, a_rel: V3, b_rel: V3, v0: V3, v1: V3, v2:
     let e1 = vsub(v1, v0);
     let e2 = vsub(v2, v0);
     let n = cross(e2, e1);
-    let dn = dot_x(d, n);
     let s0 = dot_x(vsub(v0, a_rel), n);
+    // These facing tests depend only on the endpoints and normal. Rejected
+    // triangles need neither the direction dot product nor the quotient;
+    // keep the same signed-zero tests and PS2 arithmetic for every survivor.
+    if fl & 0x10 == 0 && !neg(s0) { return None; }
     let s1 = dot_x(vsub(v0, b_rel), n);
-    let q = div(s0, dn);
-    if fl & 0x10 == 0 && (!neg(s0) || s1 as i32 <= 0) { return None; }
+    if fl & 0x10 == 0 && s1 as i32 <= 0 { return None; }
     if !neg(s0 ^ s1) { return None; }
+    let dn = dot_x(d, n);
+    let q = div(s0, dn);
     let p = vmadds(vsub(a_rel, v0), d, q); // P - v0
     let c0 = dot_x(cross(p, e1), n);
     let c1 = dot_x(cross(e2, p), n);
@@ -487,6 +791,11 @@ impl Volume {
     /// sphere: `pushed = ((c - hit) * Q) / 1024 + hit / 1024`; capsule: the same with the axis point
     /// at height `k = clamp(hit.z - c.z, 0, h)` and `k` subtracted again after scaling.
     fn pushed(&self, b: &Best, best: F, capsule: bool) -> V3 {
+        // A coincident contact has no outward displacement. The game's finite
+        // saturated reciprocal kept the zero offset at zero.
+        if cfg!(feature = "native-math") && best & !SIGN == 0 {
+            return vmuls(self.c1024, INV1024);
+        }
         let q = div(self.r1024, sqrt(best));
         let mut v = vsub(self.c1024, b.point);
         let mut k = 0;
@@ -558,6 +867,7 @@ pub(crate) fn sphere_tri(fl: u32, c_rel: V3, v0: V3, v1: V3, v2: V3, best_d: F) 
     let n = cross(e2, e1);
     let s = dot_x(w, n);
     let nn = dot_x(n, n);
+    if nn & !SIGN == 0 { return None; } // A zero-area face has no plane to project onto.
     let q = div(s, nn);
     if fl & 0x10 == 0 && neg(s) { return None; }
     let nq = vmuls(n, q);
@@ -581,6 +891,7 @@ pub(crate) fn capsule_tri(fl: u32, c_rel: V3, h: F, v0: V3, v1: V3, v2: V3, best
     let st = dot_x(top, n);
     if fl & 0x10 == 0 && neg(sb & st) { return None; }
     let nn = dot_x(n, n);
+    if nn & !SIGN == 0 { return None; }
     // Axis point (vf13) and its plane offset N*Q (vf8).
     let axis_from = |pz: F| {
         // 0x213bd8: k = clamp(pz - base.z, 0, h); axis = (base.x, base.y, k + base.z).
@@ -772,6 +1083,9 @@ pub fn coll_sphere_hero_groups(mesh: &Collision, centre: [f32; 3], radius: f32) 
         }
     }
     let b = best?;
+    if cfg!(feature = "native-math") && best_d & !SIGN == 0 {
+        return Some(output_scaled(b, best_d, Some(vmuls(c64, INV64)), INV64));
+    }
     let q = div(r64, sqrt(best_d)); // vrsqrt Q, vf30.x, vf24.x
     let v = vmuls(vmuls(vsub(c64, b.point), q), INV64);
     let pushed = vadd(v, vmuls(b.point, INV64));

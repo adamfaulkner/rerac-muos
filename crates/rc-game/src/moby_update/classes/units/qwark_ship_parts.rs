@@ -277,7 +277,9 @@ pub fn shield_update(w: &mut World, id: MobyId) {
 }
 
 /// The PS2 FPU's view of a word: denormals are 0.
-fn flushed(bits: u32) -> f32 { if (bits >> 23) & 0xff == 0 { 0.0 } else { f32::from_bits(bits) } }
+fn flushed(bits: u32) -> f32 {
+    if !cfg!(feature = "native-math") && (bits >> 23) & 0xff == 0 { 0.0 } else { f32::from_bits(bits) }
+}
 
 /// Level13 `0x2c13b0(speed, top, owner, pos, target, rot, life)` (module doc).
 #[allow(clippy::too_many_arguments)]

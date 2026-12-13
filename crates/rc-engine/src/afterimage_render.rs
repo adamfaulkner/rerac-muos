@@ -18,7 +18,7 @@
 use crate::gameplay::Play;
 use crate::moby_render::{self, ExtraMobys, MobyMaterial, SlotLook};
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass, MobyFrame};
 use rc_formats::moby_light as light;
@@ -33,7 +33,7 @@ impl Plugin for AfterImagePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             PostUpdate,
-            draw.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
+            draw.run_if(crate::travel_render::world_uploads_enabled).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).before(bevy::asset::AssetEventSystems),
         );
     }
 }
@@ -123,7 +123,7 @@ fn draw(
             let Place { rows, position } = place;
             let r3 = [0, 1, 2].map(|i| [rows[i][0], rows[i][1], rows[i][2]]);
             let model = moby_render::extra_model(r3, owner.scale, [position[0], position[1], position[2]]);
-            let look = SlotLook { model, alpha: ghost.alpha, fading: false, mode: GHOST_MODE, glow: 0, shine: 0, e: [[0.0; 3]; 3], late: true };
+            let look = SlotLook { model, alpha: ghost.alpha, fading: false, mode: GHOST_MODE, glow: 0, shine: 0, e: [[0.0; 3]; 3], late: true, low_lod: false };
             g.extra.show_slot(&mut commands, lv, slot as u32, Some((&owner.class, look)), &mut meshes, &mut images, &mut materials, &mut buffers);
             let bits = [0, 1, 2].map(|i| rows[i].map(f32::to_bits));
             let lights = lv.mobys.lighting.as_ref().map(|l| light::moby_lights(&bits, &l.bank, light_word, ambient, 0x80));

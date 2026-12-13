@@ -34,6 +34,8 @@ fn draw(
     fog: Option<Res<GameFog>>,
     level: Res<crate::Level>,
     mut meshes: ResMut<Assets<Mesh>>,
+    #[cfg(feature = "vertex-data-textures")]
+    mut buffers: ResMut<Assets<crate::render_data::ShaderBuffer>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<FxPrimMaterial>>,
     mut vis: Query<&mut Visibility>,
@@ -56,6 +58,9 @@ fn draw(
     }
     let fog = fog.map(|f| f.uniform).unwrap_or_else(|| TfragFog::new(&level.0.fog));
     let tex = level.0.particles.textures.as_ref().map(|t| t.fx_textures.as_slice());
-    let mut a = FxAssets { meshes: &mut meshes, images: &mut images, materials: &mut materials, fx: tex, fog };
+    let mut a = FxAssets { meshes: &mut meshes,
+        #[cfg(feature = "vertex-data-textures")]
+        buffers: &mut buffers,
+        images: &mut images, materials: &mut materials, fx: tex, fog };
     state.slots.show(&mut commands, &mut vis, &mut a, groups, BAND, "walloper");
 }

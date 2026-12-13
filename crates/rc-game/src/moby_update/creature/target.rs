@@ -72,12 +72,13 @@ pub fn acquire_with(w: &World, id: MobyId, range: f32, cuboids: &[i32], region: 
             *kind = 1;
         }
     };
-    for (i, m) in w.table.mobys.iter().enumerate() {
-        if m.state == crate::moby_runtime::state::END { break; }
+    let (state3, cmd) = w.target_decoys();
+    for &i in state3 {
+        let m = w.m(i);
         if DECOY_STATE3.contains(&m.o_class) && m.state == 3 { consider(i, &mut best, &mut kind); }
     }
-    for (i, m) in w.table.mobys.iter().enumerate() {
-        if m.state == crate::moby_runtime::state::END { break; }
+    for &i in cmd {
+        let m = w.m(i);
         if m.o_class == DECOY_CMD && m.state < 0xfd && m.cmd != 0 { consider(i, &mut best, &mut kind); }
     }
     let Some(t) = best else { return Target { kind, ..Target::default() } };

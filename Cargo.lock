@@ -1363,8 +1363,6 @@ dependencies = [
 [[package]]
 name = "bevy_render"
 version = "0.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc86a32b2eef9859e1e7d323c6d1a9150fe77aa17c30fd05abebc12f645929dc"
 dependencies = [
  "async-channel",
  "bevy_app",
@@ -3450,8 +3448,6 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "29.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2bf919621e7975acb27d881bae2fb993e0d45c8e0446e85e6272971e00dc8df"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -4387,12 +4383,17 @@ version = "0.3.9"
 dependencies = [
  "anyhow",
  "bevy",
+ "bevy_utils",
+ "bytemuck",
  "libc",
+ "naga",
+ "naga_oil",
  "rc-data",
  "rc-formats",
  "rc-game",
  "rc-game2",
  "rc-video",
+ "wgpu",
 ]
 
 [[package]]
@@ -4408,6 +4409,7 @@ name = "rc-formats"
 version = "0.3.9"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytemuck",
  "thiserror 2.0.21",
 ]
@@ -4426,18 +4428,6 @@ dependencies = [
  "anyhow",
  "rc-formats",
  "rc-game",
-]
-
-[[package]]
-name = "rc-trace"
-version = "0.3.9"
-dependencies = [
- "anyhow",
- "miniz_oxide 0.8.9",
- "rc-extract",
- "rc-formats",
- "rc-game",
- "ruzstd",
 ]
 
 [[package]]
@@ -4535,10 +4525,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "repo-checks"
-version = "0.3.9"
 
 [[package]]
 name = "rodio"
@@ -5560,6 +5546,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
+ "wgpu-core-deps-emscripten",
  "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
@@ -5572,6 +5559,15 @@ name = "wgpu-core-deps-apple"
 version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5e39e26c4c0e07589e67d18546cf79ff45383659fc72fca4dd293358a0347f3"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-emscripten"
+version = "29.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01e09be551dc939498bdd5f6b2c66e55ab275dad25825267a08605a80fc9f0af"
 dependencies = [
  "wgpu-hal",
 ]
@@ -5597,8 +5593,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97ace1c17727311c22a46e4e3faf56ea6de81af99dcc839bdfb54857b94d448d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6198,10 +6192,6 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
-
-[[package]]
-name = "xtask"
-version = "0.3.9"
 
 [[package]]
 name = "yazi"

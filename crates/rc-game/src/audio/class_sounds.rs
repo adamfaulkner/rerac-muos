@@ -376,7 +376,7 @@ mod tests {
 
     fn class_with(triggers: Vec<u32>) -> MobyAnimClass {
         let header = MobySequenceHeader { frame_count: 20, loop_sound: 0xff, trigger_count: triggers.len() as u8, ..Default::default() };
-        let sequences = vec![Some(MobySequence { header, frames: vec![], triggers })];
+        let sequences = vec![Some(MobySequence { header, frames: vec![].into(), triggers })];
         MobyAnimClass { joint_count: 0, skeleton: vec![], rest: vec![], parent_word: vec![], sequences }
     }
 

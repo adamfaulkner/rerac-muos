@@ -137,17 +137,19 @@ pub fn update(w: &mut World, id: MobyId) {
         if r.help[0x40].count != 0 && r.help[0x41].count == 0 { w.svc.help.request(0x3ed, 0x41); }
     }
     // 7. The crank hint.
-    let list = crate::moby_update::scheduler::build_active_list(w.table, w.camera, &w.svc.groups).0;
     let hero = w.hero.pos.map(|x| f32::from_bits(x.0));
     let hero = [hero[0], hero[1], hero[2]];
+    let mut list = None;
     if w.svc.help.records.help[0x42].count < 2 && in_cuboid(w, id, o::CRANK_CUBOID) && w.hero.prev_state == 0x3b && w.hero.timer == 0 {
-        for &c in &list {
+        let active = crate::moby_update::scheduler::build_active_list(w.table, w.camera, &w.svc.groups).0;
+        for &c in &active {
             if w.m(c).o_class != CRANK || 3.0 <= dist(w.m(c).position, hero) { continue; }
             if w.m(c).pvars.len() >= 4 && p::ff(&w.m(c).pvars, 0) == 1.0 { continue; }
             let n = pvi(w, id, o::CRANK_TRIES) + 1;
             set_pvi(w, id, o::CRANK_TRIES, n);
             if n == 3 || n == 6 { w.svc.help.request(0x3ee, 0x42); }
         }
+        list = Some(active);
     }
     // 8. The swimming hints.
     let swim_a = in_cuboid(w, id, o::SWIM_A);
@@ -172,16 +174,25 @@ pub fn update(w: &mut World, id: MobyId) {
     }
     // 9. The nanotech hints.
     let max_hp = w.svc.counters.max_hp;
-    for &c in &list {
-        if w.m(c).o_class != CLUSTER || 10.0 <= dist(w.m(c).position, hero) || !w.svc.help.idle() { continue; }
-        let r = &w.svc.help.records;
-        if r.help[1].count != 0 || r.help[2].count != 0 || r.moves[13].count != 0 || w.m(c).state == 1 { continue; }
-        if w.hero.health < max_hp {
-            bump(&mut w.svc.help.records.moves[13], level, play);
-            w.svc.help.request(1, 1);
-        } else {
-            let sphere = w.m(c).bsphere.map(|x| x * (1.0 / 1024.0));
-            if w.view.is_some_and(|v| v.check(255.0, sphere) != 0) { w.svc.help.request(2, 2); }
+    if w.svc.help.idle() && w.svc.help.records.help[1].count == 0
+        && w.svc.help.records.help[2].count == 0 && w.svc.help.records.moves[13].count == 0
+        // A hint needs a nearby cluster. This broad table check can only
+        // reject impossible hints; the run list below still decides which
+        // clusters are active and keeps their original order.
+        && w.table.mobys.iter().any(|m| m.o_class == CLUSTER && !(10.0 <= dist(m.position, hero)))
+    {
+        let active = list.get_or_insert_with(|| crate::moby_update::scheduler::build_active_list(w.table, w.camera, &w.svc.groups).0);
+        for &c in active.iter() {
+            if w.m(c).o_class != CLUSTER || 10.0 <= dist(w.m(c).position, hero) || !w.svc.help.idle() { continue; }
+            let r = &w.svc.help.records;
+            if r.help[1].count != 0 || r.help[2].count != 0 || r.moves[13].count != 0 || w.m(c).state == 1 { continue; }
+            if w.hero.health < max_hp {
+                bump(&mut w.svc.help.records.moves[13], level, play);
+                w.svc.help.request(1, 1);
+            } else {
+                let sphere = w.m(c).bsphere.map(|x| x * (1.0 / 1024.0));
+                if w.view.is_some_and(|v| v.check(255.0, sphere) != 0) { w.svc.help.request(2, 2); }
+            }
         }
     }
 }

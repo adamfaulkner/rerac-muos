@@ -43,6 +43,26 @@ pub const SAMPLES_PER_IOP_TICK: usize = 200;
 /// SPU2 voices (two cores of 24).
 pub const SPU_VOICES: usize = 48;
 
+#[derive(Default)]
+struct AudioWorkProfile {
+    ee_calls: u64,
+    ee_ns: u128,
+    renders: u64,
+    samples: u64,
+    voice_samples: u64,
+    render_ns: u128,
+    command_ns: u128,
+    iop_ns: u128,
+    mix_ns: u128,
+}
+
+thread_local! { static AUDIO_WORK_PROFILE: std::cell::RefCell<AudioWorkProfile> = std::cell::RefCell::new(AudioWorkProfile::default()); }
+
+fn audio_profile_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("RC_AUDIO_PROFILE").as_deref() == Ok("1"));
+    *ENABLED
+}
+
 // ---------------------------------------------------------------------------------------------------
 // ADSR
 
@@ -50,7 +70,7 @@ pub const SPU_VOICES: usize = 48;
 /// machine and step rule this mirrors): ADSR1/ADSR2 bit fields select, per phase, linear or exponential
 /// steps of `step << max(0, 11 − shift)` every `2^max(0, shift − 11)` samples, with the exponential
 /// increase slowed ×4 above 0x6000 and the exponential decrease scaled by the level.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Adsr {
     pub adsr1: u16,
     pub adsr2: u16,
@@ -63,6 +83,17 @@ pub struct Adsr {
     exp: bool,
     decrease: bool,
     target: i32,
+    /// Phase-dependent constants reused for each sample.
+    counter_step: u32,
+    base_step: i32,
+}
+
+impl Default for Adsr {
+    fn default() -> Self {
+        Self { adsr1: 0, adsr2: 0, phase: Phase::Stopped, level: 0, counter: 0,
+            shift: 0, step: 0, exp: false, decrease: false, target: 0,
+            counter_step: 0x80_0000, base_step: 0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +144,9 @@ impl Adsr {
             }
             Phase::Stopped => {}
         }
+        let shift = self.shift as i32 - 11;
+        self.counter_step = if shift > 0 { 0x80_0000 >> shift } else { 0x80_0000 };
+        self.base_step = ((self.step as i32) << (11 - self.shift as i32).max(0)) as i16 as i32;
     }
 
     /// Key on: attack from level 0.
@@ -138,10 +172,8 @@ impl Adsr {
     }
 
     fn step(&mut self) {
-        let mut c_step: u32 = 0x80_0000;
-        let s = self.shift as i32 - 11;
-        if s > 0 { c_step >>= s; }
-        let mut step = ((self.step as i32) << (11 - self.shift as i32).max(0)) as i16 as i32;
+        let mut c_step = self.counter_step;
+        let mut step = self.base_step;
         if self.exp {
             if !self.decrease && self.level > 0x6000 { c_step >>= 2; }
             if self.decrease { step = (step * self.level) >> 15; }
@@ -370,12 +402,20 @@ impl SpuVoice {
     }
 
     /// One output sample: (left, right) after envelope and volume.
-    pub fn run(&mut self) -> (i32, i32) {
+    pub fn run(&mut self) -> (i32, i32) { self.run_interpolated::<false>() }
+
+    #[inline]
+    fn run_interpolated<const LINEAR: bool>(&mut self) -> (i32, i32) {
         if self.adsr.phase == Phase::Stopped { return (0, 0); }
         let idx = (self.counter >> 12) as usize;
         let at = |k: isize| -> i32 { if k >= 0 { self.block[k as usize] as i32 } else { self.prev[(3 + k) as usize] as i32 } };
         let k = idx as isize;
-        let s = gauss_interpolate(((self.counter >> 4) & 0xff) as usize, [at(k - 3), at(k - 2), at(k - 1), at(k)]) as i16 as i32;
+        let phase = ((self.counter >> 4) & 0xff) as usize;
+        let s = if LINEAR {
+            ((256 - phase as i32) * at(k - 2) + phase as i32 * at(k - 1)) >> 8
+        } else {
+            gauss_interpolate(phase, [at(k - 3), at(k - 2), at(k - 1), at(k)]) as i16 as i32
+        };
         let sample = ((s * self.adsr.level) >> 15) as i16 as i32;
         let level = |reg: u16| (reg << 1) as i16 as i32;
         let out = (((sample * level(self.vol[0])) >> 15) as i16 as i32, ((sample * level(self.vol[1])) >> 15) as i16 as i32);
@@ -401,15 +441,41 @@ pub struct Spu {
     /// Sound RAM: the level bank's sample chunk.
     pub ram: Arc<[u8]>,
     pub reverb: reverb::ReverbFx,
+    /// Optional two-tap interpolation; timing, decoding and output rate stay unchanged.
+    pub linear_interpolation: bool,
 }
 
 impl Spu {
-    pub fn new(ram: Arc<[u8]>) -> Self { Spu { voices: vec![SpuVoice::default(); SPU_VOICES], master: [0x3fff; 2], ram, reverb: reverb::ReverbFx::default() } }
+    pub fn new(ram: Arc<[u8]>) -> Self { Spu { voices: vec![SpuVoice::default(); SPU_VOICES], master: [0x3fff; 2], ram, reverb: reverb::ReverbFx::default(), linear_interpolation: false } }
 
     pub fn mix(&mut self) -> [i16; 2] {
+        if self.linear_interpolation { self.mix_mode::<true>() } else { self.mix_mode::<false>() }
+    }
+
+    fn mix_mode<const LINEAR: bool>(&mut self) -> [i16; 2] {
         let (mut l, mut r) = (0i32, 0i32);
         let mut send = [0i32; 2];
         for v in &mut self.voices {
+            let (a, b) = v.run_interpolated::<LINEAR>();
+            l += a;
+            r += b;
+            if v.reverb {
+                send[0] += a;
+                send[1] += b;
+            }
+        }
+        self.finish_mix(l, r, send)
+    }
+
+    /// `active` is captured in ascending voice order at an IOP boundary. A
+    /// voice can stop between boundaries, but only commands or an IOP tick can
+    /// start one, so the remaining entries may safely continue to run.
+    #[cfg(test)]
+    fn mix_active(&mut self, active: &[usize]) -> [i16; 2] {
+        let (mut l, mut r) = (0i32, 0i32);
+        let mut send = [0i32; 2];
+        for &index in active {
+            let v = &mut self.voices[index];
             let (a, b) = v.run();
             l += a;
             r += b;
@@ -418,6 +484,35 @@ impl Spu {
                 send[1] += b;
             }
         }
+        self.finish_mix(l, r, send)
+    }
+
+    /// Voices are independent between IOP ticks. Accumulate each voice in
+    /// order, then run reverb and master in sample order for this interval.
+    fn mix_voice_major(&mut self, active: &[usize], n: usize, out: &mut Vec<[i16; 2]>) {
+        if self.linear_interpolation { self.mix_voice_major_mode::<true>(active, n, out); }
+        else { self.mix_voice_major_mode::<false>(active, n, out); }
+    }
+
+    fn mix_voice_major_mode<const LINEAR: bool>(&mut self, active: &[usize], n: usize, out: &mut Vec<[i16; 2]>) {
+        assert!(n <= SAMPLES_PER_IOP_TICK);
+        let mut sums = [[0i32; 4]; SAMPLES_PER_IOP_TICK];
+        for &index in active {
+            let voice = &mut self.voices[index];
+            let reverb = voice.reverb;
+            for sum in &mut sums[..n] {
+                let (l, r) = voice.run_interpolated::<LINEAR>();
+                sum[0] += l;
+                sum[1] += r;
+                if reverb { sum[2] += l; sum[3] += r; }
+            }
+        }
+        for &[l, r, sl, sr] in &sums[..n] {
+            out.push(self.finish_mix(l, r, [sl, sr]));
+        }
+    }
+
+    fn finish_mix(&mut self, mut l: i32, mut r: i32, send: [i32; 2]) -> [i16; 2] {
         if self.reverb.active() {
             let [wl, wr] = self.reverb.run(send);
             l += wl;
@@ -472,6 +567,22 @@ impl LevelAudio {
         music_files: &[Option<Vec<u8>>; 15],
         collision: Option<Collision>,
     ) -> rc_formats::buf::Result<Self> {
+        Self::from_parts_shared(sound_bank, core_index, core, core_data, gameplay,
+            level_header, music_files, collision.map(Arc::new))
+    }
+
+    /// The same loader when an immutable level owner already shares the mesh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_shared(
+        sound_bank: &[u8],
+        core_index: &[u8],
+        core: &rc_formats::level::LevelCore,
+        core_data: &[u8],
+        gameplay: &[u8],
+        level_header: &[u8],
+        music_files: &[Option<Vec<u8>>; 15],
+        collision: Option<Arc<Collision>>,
+    ) -> rc_formats::buf::Result<Self> {
         use rc_formats::sound_bank as sb;
         let bank = Arc::new(sb::parse_bank(sound_bank)?);
         let mut sounds = sb::parse_level_sounds(core_index, core, core_data)?;
@@ -488,7 +599,7 @@ impl LevelAudio {
             if let Some(bytes) = &music_files[k] { *m = Some(Arc::new(MusicTrack::from_vag(bytes)?)); }
         }
         let env_points = sb::parse_env_sample_points(gameplay)?;
-        Ok(LevelAudio { bank, sounds, instances, instance_pvars, music, env_points, collision: collision.map(Arc::new) })
+        Ok(LevelAudio { bank, sounds, instances, instance_pvars, music, env_points, collision })
     }
 }
 
@@ -567,7 +678,34 @@ pub struct AudioSystem {
 }
 
 impl AudioSystem {
+    /// Exchange the IOP/SPU render state with an otherwise idle system for
+    /// the same level. The EE slots and music control remain on the caller.
+    /// A caller using this for asynchronous rendering must restore the state
+    /// before any operation that directly accesses the sound backend.
+    pub fn swap_render_state(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.snd, &mut other.snd);
+        std::mem::swap(&mut self.streams, &mut other.streams);
+        std::mem::swap(&mut self.spu, &mut other.spu);
+        std::mem::swap(&mut self.snd_cmds, &mut other.snd_cmds);
+        std::mem::swap(&mut self.stream_cmds, &mut other.stream_cmds);
+        std::mem::swap(&mut self.snd_replies, &mut other.snd_replies);
+        std::mem::swap(&mut self.stream_replies, &mut other.stream_replies);
+        std::mem::swap(&mut self.stats.samples, &mut other.stats.samples);
+        std::mem::swap(&mut self.stats.max_voices, &mut other.stats.max_voices);
+    }
+
     pub fn new(data: LevelAudio) -> Self {
+        let ram = Arc::from(data.bank.samples.as_slice());
+        Self::with_sample_ram(data, ram)
+    }
+
+    /// A spare render system for the same level. The bank and its immutable
+    /// SPU sample RAM are shared rather than copying the samples again.
+    pub fn render_spare(&self) -> Self {
+        Self::with_sample_ram(self.data.clone(), Arc::clone(&self.spu.ram))
+    }
+
+    fn with_sample_ram(data: LevelAudio, ram: Arc<[u8]>) -> Self {
         let emitters = Emitters::new(data.instances.clone(), &data.instance_pvars);
         let boxes = data
             .instances
@@ -582,7 +720,7 @@ impl AudioSystem {
             .enumerate()
             .filter_map(|(i, s)| reverb::ReverbBox::from_instance(i, s, data.instance_pvars.get(i)?.as_deref()?))
             .collect();
-        let spu = Spu::new(Arc::from(data.bank.samples.as_slice()));
+        let spu = Spu::new(ram);
         let mut rng = crate::rng::Rng::new();
         rng.srand(crate::rng::LEVEL_SEED);
         AudioSystem {
@@ -645,6 +783,7 @@ impl AudioSystem {
     /// occluded sound, the pitch-bend draw per play), `owner_pos` resolves a slot owner (a moby id) to its
     /// position (+0x10; None = deleted).
     pub fn game_frame_with(&mut self, input: &FrameInput, frame: u32, rng: &mut crate::rng::Rng, owner_pos: &dyn Fn(u32) -> Option<[f32; 3]>) {
+        let started = audio_profile_enabled().then(std::time::Instant::now);
         self.stats.frames += 1;
         let l = input.listener;
         if !self.started {
@@ -658,6 +797,9 @@ impl AudioSystem {
         // The reverb boxes (sound instance class 3) test the hero position 0x13f3d0.
         for b in &mut self.reverb_boxes { b.update(input.hero_pos, &mut self.reverb); }
         self.sound_update_with(input, frame, rng, owner_pos);
+        if let Some(started) = started {
+            AUDIO_WORK_PROFILE.with(|p| { let mut p = p.borrow_mut(); p.ee_calls += 1; p.ee_ns += started.elapsed().as_nanos(); });
+        }
     }
 
     /// `sound_update` (0x2a0638) alone, as the page menu's frame runs it (`SceneController` 0x28c990 after
@@ -699,6 +841,8 @@ impl AudioSystem {
     /// The IOP / SPU part: run the queued commands (their replies reach the EE next frame), then `n` samples
     /// with a 989snd tick every 200.
     pub fn render(&mut self, n: usize, out: &mut Vec<[i16; 2]>) {
+        let profiling = audio_profile_enabled();
+        let render_started = profiling.then(std::time::Instant::now);
         let bank = Arc::clone(&self.data.bank);
         for c in std::mem::take(&mut self.snd_cmds) {
             match c {
@@ -722,13 +866,55 @@ impl AudioSystem {
         }
         // A scene's music pause holds a stream these commands keyed too.
         if self.scene.music_paused { self.pause_music(); }
+        let command_ns = render_started.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+        let (mut iop_ns, mut mix_ns, mut voice_samples) = (0u128, 0u128, 0u64);
         out.reserve(n);
-        for _ in 0..n {
-            if self.stats.samples.is_multiple_of(SAMPLES_PER_IOP_TICK as u64) { self.snd.tick(&bank, &mut self.spu); }
-            out.push(self.spu.mix());
-            self.stats.samples += 1;
+        let mut remaining = n;
+        while remaining != 0 {
+            if self.stats.samples.is_multiple_of(SAMPLES_PER_IOP_TICK as u64) {
+                let started = profiling.then(std::time::Instant::now);
+                self.snd.tick(&bank, &mut self.spu);
+                iop_ns += started.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+            }
+            let offset = (self.stats.samples % SAMPLES_PER_IOP_TICK as u64) as usize;
+            let count = remaining.min(SAMPLES_PER_IOP_TICK - offset);
+            if self.spu.voices.len() <= SPU_VOICES {
+                let mut active = [0usize; SPU_VOICES];
+                let mut active_len = 0;
+                for (index, voice) in self.spu.voices.iter().enumerate() {
+                    if voice.active() { active[active_len] = index; active_len += 1; }
+                }
+                if profiling { voice_samples += (active_len * count) as u64; }
+                let started = profiling.then(std::time::Instant::now);
+                self.spu.mix_voice_major(&active[..active_len], count, out);
+                mix_ns += started.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+            } else {
+                // The normal hardware has 48 voices; retain the general path
+                // if a caller supplies an unusual larger vector.
+                let started = profiling.then(std::time::Instant::now);
+                for _ in 0..count { out.push(self.spu.mix()); }
+                mix_ns += started.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
+            }
+            self.stats.samples += count as u64;
+            remaining -= count;
         }
         self.stats.max_voices = self.stats.max_voices.max(self.spu.voices.iter().filter(|v| v.active()).count());
+        if let Some(started) = render_started {
+            let render_ns = started.elapsed().as_nanos();
+            AUDIO_WORK_PROFILE.with(|p| {
+                let mut p = p.borrow_mut();
+                p.renders += 1; p.samples += n as u64; p.voice_samples += voice_samples;
+                p.render_ns += render_ns; p.command_ns += command_ns; p.iop_ns += iop_ns; p.mix_ns += mix_ns;
+                if p.renders >= 120 {
+                    let ms = |ns: u128, calls: u64| ns as f64 / calls.max(1) as f64 / 1e6;
+                    println!("audio work: {} EE calls {:.3}ms/call; {} renders {:.3}ms/call (commands {:.3}, IOP {:.3}, mix {:.3}); {} samples, {:.2} active voices",
+                        p.ee_calls, ms(p.ee_ns, p.ee_calls), p.renders, ms(p.render_ns, p.renders),
+                        ms(p.command_ns, p.renders), ms(p.iop_ns, p.renders), ms(p.mix_ns, p.renders),
+                        p.samples, p.voice_samples as f64 / p.samples.max(1) as f64);
+                    *p = AudioWorkProfile::default();
+                }
+            });
+        }
     }
 
     /// `StartPssMovie` 0x2ad0c0 / `MovieModeUpdate` 0x2ad498 (a PSS movie, game mode 1): `sound_StopAllSounds`
@@ -752,6 +938,7 @@ impl AudioSystem {
         fresh.underwater = self.underwater;
         fresh.checkpoint_track = self.checkpoint_track;
         fresh.spu.reverb.enabled = self.spu.reverb.enabled;
+        fresh.spu.linear_interpolation = self.spu.linear_interpolation;
         // The reverb request and the boxes' pvars are the game's (kept); the effect is switched off (dirty bit 8).
         fresh.reverb = self.reverb;
         fresh.reverb.dirty |= reverb::dirty::OFF;
@@ -864,6 +1051,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn swapped_render_state_preserves_audio_and_reply_order() {
+        use rc_formats::sound_bank::{grain, Bank, Grain, LevelSounds, SfxHeader, Sound};
+        let bytes = [frame(6, 0x77), frame(2, 0x33), frame(3, 0x44)].concat();
+        let ram: Arc<[u8]> = Arc::from(bytes.clone());
+        let data = LevelAudio {
+            bank: Arc::new(Bank { file_type: 3, chunks: [(0, 0); 2], header: SfxHeader::default(),
+                sounds: vec![Sound { vol: 100, vol_group: 0, pan: 0, instance_limit: 0, flags: 0,
+                    first_grain: 0, grains: 0..1 }],
+                grains: vec![Grain { kind: grain::CONTROL_NULL, delay: 5, data: [0; 32] }],
+                vags: Vec::new(), samples: bytes }),
+            sounds: LevelSounds::default(), instances: Vec::new(), instance_pvars: Vec::new(),
+            music: std::array::from_fn(|_| None), env_points: Vec::new(), collision: None,
+        };
+        let mut direct = AudioSystem::new(data.clone());
+        let mut frontend = AudioSystem::new(data.clone());
+        let mut backend = AudioSystem::new(data);
+        for sys in [&mut direct, &mut frontend] {
+            let v = &mut sys.spu.voices[0];
+            v.key_on(VoiceData::Ram(ram.clone()), 0, 0x0b31, 0x00ff, 0x1fc0);
+            v.vol = [0x2fff, 0x1fff];
+            sys.snd_cmds.push(SndCommand::Play { slot: 2, sound: 0, vol: 1024, pan: 0, pm: 0, pb: 0 });
+            sys.snd_cmds.push(SndCommand::Poll { slot: 3, handle: 123 });
+        }
+        let mut heard = false;
+        for count in [800, 317, 483, 800] {
+            let mut expected = Vec::new();
+            direct.render(count, &mut expected);
+            frontend.swap_render_state(&mut backend);
+            assert!(frontend.snd_replies.is_empty());
+            frontend.sfx_option -= 1; // EE-side work does not touch the loan.
+            let mut actual = Vec::new();
+            backend.render(count, &mut actual);
+            frontend.swap_render_state(&mut backend);
+            assert_eq!(actual, expected);
+            assert_eq!(frontend.snd_replies, direct.snd_replies);
+            if count == 800 && direct.stats.samples == 800 {
+                assert!(frontend.snd_replies.iter().any(|r| r.play && r.handle > 0));
+            }
+            assert_eq!(frontend.stats.samples, direct.stats.samples);
+            assert_eq!(frontend.stats.max_voices, direct.stats.max_voices);
+            heard |= actual.iter().any(|&sample| sample != [0, 0]);
+            // Model the EE's reply drain before the next render.
+            frontend.snd_replies.clear();
+            direct.snd_replies.clear();
+        }
+        assert!(heard);
+        assert_eq!(frontend.sfx_option, 0x400 - 4);
+    }
+
+    #[test]
     fn gauss_rows_sum_to_unity() {
         for i in 0..256 {
             let s = GAUSS[0xff - i] as i32 + GAUSS[0x1ff - i] as i32 + GAUSS[0x100 + i] as i32 + GAUSS[i] as i32;
@@ -920,6 +1157,360 @@ mod tests {
         }
         let out: Vec<[i16; 2]> = (0..400).map(|_| spu.mix()).collect();
         assert!(out.iter().any(|s| s[0] == i16::MAX || s[0] == i16::MIN), "twelve loud voices clip");
+    }
+
+    #[test]
+    fn cached_envelope_constants_match_samplewise_reference() {
+        // The former per-sample arithmetic is the reference, including the
+        // signed 16-bit truncation and level-dependent exponential cases.
+        fn reference(a: &mut Adsr) {
+            if a.phase == Phase::Stopped { return; }
+            let mut counter_step: u32 = 0x80_0000;
+            let shift = a.shift as i32 - 11;
+            if shift > 0 { counter_step >>= shift; }
+            let mut step = ((a.step as i32) << (11 - a.shift as i32).max(0)) as i16 as i32;
+            if a.exp {
+                if !a.decrease && a.level > 0x6000 { counter_step >>= 2; }
+                if a.decrease { step = (step * a.level) >> 15; }
+            }
+            a.counter += counter_step;
+            if a.counter >= 0x80_0000 {
+                a.counter = 0;
+                a.level = (a.level + step).clamp(0, 0x7fff);
+            }
+            if a.phase == Phase::Sustain { return; }
+            if (!a.decrease && a.level >= a.target) || (a.decrease && a.level <= a.target) {
+                a.phase = match a.phase {
+                    Phase::Attack => Phase::Decay,
+                    Phase::Decay => Phase::Sustain,
+                    Phase::Release => Phase::Stopped,
+                    p => p,
+                };
+                a.update_settings();
+            }
+        }
+        let mut seed = 0x6524_9831u32;
+        for case in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let adsr1 = seed as u16;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let adsr2 = seed as u16;
+            let phase = [Phase::Attack, Phase::Decay, Phase::Sustain, Phase::Release][case % 4];
+            let level = [0, 1, 0x5fff, 0x6000, 0x6001, 0x7fff, (seed & 0x7fff) as i32][case % 7];
+            let mut expected = Adsr { adsr1, adsr2, phase, level, counter: seed & 0x7f_ffff, ..Default::default() };
+            expected.update_settings();
+            let mut actual = expected;
+            for sample in 0..256 {
+                if sample == 64 { expected.release(); actual.release(); }
+                if sample == 128 { expected.attack(); actual.attack(); }
+                reference(&mut expected);
+                actual.run();
+                assert_eq!(actual, expected, "case {case}, sample {sample}");
+            }
+        }
+        for shift in 0..32u16 {
+            for mode in [0u16, 0x4000, 0x8000, 0xc000] {
+                for phase in [Phase::Attack, Phase::Decay, Phase::Sustain, Phase::Release] {
+                    for level in [0x6000, 0x6001, 0x7fff] {
+                        let adsr1 = (shift << 10) | ((shift.min(15)) << 4) | 0x8300;
+                        let adsr2 = mode | (shift << 8) | shift | 0x00c0;
+                        let mut expected = Adsr { adsr1, adsr2, phase, level, counter: 0x7f_fffe, ..Default::default() };
+                        expected.update_settings();
+                        let mut actual = expected;
+                        for _ in 0..32 {
+                            reference(&mut expected);
+                            actual.run();
+                            assert_eq!(actual, expected, "shift {shift}, mode {mode:#x}, phase {phase:?}, level {level}");
+                        }
+                    }
+                }
+            }
+        }
+        let mut default = Adsr { phase: Phase::Sustain, ..Default::default() };
+        let mut reference_default = default;
+        default.run();
+        reference(&mut reference_default);
+        assert_eq!(default, reference_default);
+    }
+
+    #[test]
+    fn active_voice_batches_match_full_mix_through_stops_and_restarts() {
+        let mut bytes = Vec::new();
+        bytes.extend(frame(6, 0x77));
+        bytes.extend(frame(2, 0x33));
+        bytes.extend(frame(3, 0x44));
+        bytes.extend(frame(1, 0x55)); // one-shot stops inside an IOP block
+        let ram: Arc<[u8]> = Arc::from(bytes);
+        let mut full = Spu::new(ram.clone());
+        full.reverb.set(reverb::mode::STUDIO_C, 1500, 0, 0);
+        for (index, at) in [(0, 0), (7, 48), (31, 0)] {
+            let voice = &mut full.voices[index];
+            voice.key_on(VoiceData::Ram(ram.clone()), at, 0x1000, 0x00ff, 0x1fc0);
+            voice.vol = [0x2fff, 0x1fff];
+            voice.reverb = true;
+        }
+        let mut batched = full.clone();
+        let mut active = Vec::new();
+        let mut heard = false;
+        for sample in 0..1600 {
+            if sample == 400 {
+                for spu in [&mut full, &mut batched] {
+                    spu.voices[7].key_on(VoiceData::Ram(ram.clone()), 48, 0x1000, 0x00ff, 0x1fc0);
+                    spu.voices[7].vol = [0x3fff, 0x2fff];
+                    spu.voices[7].reverb = true;
+                    spu.voices[31].key_off();
+                }
+            }
+            if sample % SAMPLES_PER_IOP_TICK == 0 {
+                active = batched.voices.iter().enumerate().filter_map(|(i, v)| v.active().then_some(i)).collect();
+            }
+            let expected = full.mix();
+            heard |= expected != [0, 0];
+            assert_eq!(batched.mix_active(&active), expected, "sample {sample}");
+        }
+        assert!(heard);
+        for (a, b) in full.voices.iter().zip(&batched.voices) {
+            assert_eq!((a.adsr.phase, a.adsr.level, a.counter, a.nax, a.part_frame),
+                       (b.adsr.phase, b.adsr.level, b.counter, b.nax, b.part_frame));
+        }
+    }
+
+    #[test]
+    fn voice_major_preserves_sample_order_with_reverb_and_restarts() {
+        let mut bytes = Vec::new();
+        bytes.extend(frame(6, 0x77));
+        bytes.extend(frame(2, 0x33));
+        bytes.extend(frame(3, 0x44));
+        bytes.extend(frame(1, 0x55));
+        let ram: Arc<[u8]> = Arc::from(bytes);
+        let mut reference = Spu::new(ram.clone());
+        reference.reverb.set(reverb::mode::STUDIO_C, 1500, 0, 0);
+        for (i, at) in [(0, 0), (7, 48), (31, 0)] {
+            let voice = &mut reference.voices[i];
+            voice.key_on(VoiceData::Ram(ram.clone()), at, 0x1000 + i as u16, 0x00ff, 0x1fc0);
+            voice.vol = [0x2fff, 0x1fff];
+            voice.reverb = i != 7;
+        }
+        let mut candidate = reference.clone();
+        let mut dry = reference.clone();
+        dry.reverb.enabled = false;
+        let mut heard = false;
+        let mut wet_tail = false;
+        for start in (0..12000).step_by(SAMPLES_PER_IOP_TICK) {
+            if start == 400 {
+                for spu in [&mut reference, &mut candidate, &mut dry] {
+                    spu.voices[7].key_on(VoiceData::Ram(ram.clone()), 48, 0x1000, 0x00ff, 0x1fc0);
+                    spu.voices[7].vol = [0x3fff, 0x2fff];
+                    spu.voices[7].reverb = true;
+                    spu.voices[31].key_off();
+                }
+            }
+            if start == 6000 {
+                reference.reverb.auto(8000, 8);
+                candidate.reverb.auto(8000, 8);
+            }
+            if start == 8000 {
+                for spu in [&mut reference, &mut candidate, &mut dry] {
+                    for voice in &mut spu.voices { voice.key_off(); }
+                }
+            }
+            let active: Vec<_> = candidate.voices.iter().enumerate().filter_map(|(i, v)| v.active().then_some(i)).collect();
+            let mut actual = Vec::new();
+            candidate.mix_voice_major(&active, SAMPLES_PER_IOP_TICK, &mut actual);
+            for (i, sample) in actual.iter().enumerate() {
+                let want = reference.mix();
+                let dry_sample = dry.mix();
+                heard |= want != [0, 0];
+                wet_tail |= start >= 8200 && dry_sample == [0, 0] && want != [0, 0];
+                assert_eq!(*sample, want, "sample {}", start + i);
+            }
+        }
+        assert!(heard);
+        assert!(wet_tail, "test must exercise an audible reverb tail");
+        for (a, b) in reference.voices.iter().zip(&candidate.voices) {
+            assert_eq!((a.adsr.phase, a.adsr.level, a.counter, a.nax, a.part_frame),
+                       (b.adsr.phase, b.adsr.level, b.counter, b.nax, b.part_frame));
+        }
+    }
+
+    #[test]
+    fn linear_interpolation_keeps_voice_timing_and_block_mix_order() {
+        let ram: Arc<[u8]> = Arc::from([frame(6, 0x77), frame(2, 0x33), frame(3, 0x44), frame(1, 0x55)].concat());
+        let mut gaussian = Spu::new(ram.clone());
+        gaussian.reverb.set(reverb::mode::STUDIO_C, 1500, 0, 0);
+        for (i, at) in [(0, 0), (7, 48), (31, 0)] {
+            let voice = &mut gaussian.voices[i];
+            voice.key_on(VoiceData::Ram(ram.clone()), at, 0x0b31 + i as u16, 0x00ff, 0x1fc0);
+            voice.vol = [0x2fff, 0x1fff];
+            voice.reverb = true;
+        }
+        let mut reference = gaussian.clone();
+        reference.linear_interpolation = true;
+        let mut blocked = reference.clone();
+        let (mut heard, mut differs) = (false, false);
+        for start in (0..1600).step_by(SAMPLES_PER_IOP_TICK) {
+            if start == 400 {
+                for spu in [&mut gaussian, &mut reference, &mut blocked] {
+                    spu.voices[7].key_on(VoiceData::Ram(ram.clone()), 48, 0x0800, 0x00ff, 0x1fc0);
+                    spu.voices[7].vol = [0x3fff, 0x2fff];
+                    spu.voices[31].key_off();
+                }
+            }
+            let active: Vec<_> = blocked.voices.iter().enumerate().filter_map(|(i, v)| v.active().then_some(i)).collect();
+            let mut samples = Vec::new();
+            blocked.mix_voice_major(&active, SAMPLES_PER_IOP_TICK, &mut samples);
+            for actual in samples {
+                let linear = reference.mix();
+                let normal = gaussian.mix();
+                assert_eq!(actual, linear);
+                heard |= linear != [0, 0];
+                differs |= linear != normal;
+            }
+            for (a, b) in gaussian.voices.iter().zip(&blocked.voices) {
+                assert_eq!((a.adsr, a.counter, a.nax, a.lsa, a.part_frame, a.flags, a.prev, a.block, a.hist.h1, a.hist.h2),
+                    (b.adsr, b.counter, b.nax, b.lsa, b.part_frame, b.flags, b.prev, b.block, b.hist.h1, b.hist.h2));
+            }
+        }
+        assert!(heard && differs, "linear mode must remain audible and actually alter interpolation");
+    }
+
+    #[test]
+    #[ignore]
+    fn linear_interpolation_block_mixer_timing() {
+        let ram: Arc<[u8]> = Arc::from([frame(6, 0x77), frame(2, 0x33), frame(3, 0x44)].concat());
+        let mut base = Spu::new(ram.clone());
+        for (i, voice) in base.voices.iter_mut().take(23).enumerate() {
+            voice.key_on(VoiceData::Ram(ram.clone()), 0, 0x0900 + (i as u16 * 37), 0x00ff, 0x1fc0);
+            voice.vol = [0x2fff, 0x1fff];
+        }
+        let active: Vec<_> = (0..23).collect();
+        for linear in [false, true] {
+            let mut spu = base.clone();
+            spu.linear_interpolation = linear;
+            let mut out = Vec::with_capacity(SAMPLES_PER_IOP_TICK);
+            let start = std::time::Instant::now();
+            for _ in 0..OUTPUT_RATE as usize / SAMPLES_PER_IOP_TICK {
+                out.clear();
+                spu.mix_voice_major(&active, SAMPLES_PER_IOP_TICK, &mut out);
+                std::hint::black_box(&out);
+            }
+            println!("audio interpolation block mixer: 23 voices, linear={linear}, {:.3}ms/48000 samples", start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    #[test]
+    fn render_voice_blocks_preserve_partial_iop_intervals_and_streams() {
+        use rc_formats::sound_bank::{Bank, LevelSounds, SfxHeader};
+        let mut bytes = Vec::new();
+        bytes.extend(frame(6, 0x77));
+        bytes.extend(frame(2, 0x33));
+        bytes.extend(frame(3, 0x44));
+        let ram: Arc<[u8]> = Arc::from(bytes.clone());
+        let data = LevelAudio {
+            bank: Arc::new(Bank { file_type: 3, chunks: [(0, 0); 2], header: SfxHeader::default(),
+                sounds: Vec::new(), grains: Vec::new(), vags: Vec::new(), samples: bytes }),
+            sounds: LevelSounds::default(), instances: Vec::new(), instance_pvars: Vec::new(),
+            music: std::array::from_fn(|_| None), env_points: Vec::new(), collision: None,
+        };
+        for oversized in [false, true] {
+            let mut candidate = AudioSystem::new(data.clone());
+            let mut reference = AudioSystem::new(data.clone());
+            for sys in [&mut candidate, &mut reference] {
+                if oversized { sys.spu.voices.push(SpuVoice::default()); }
+                sys.spu.reverb.set(reverb::mode::STUDIO_C, 1500, 0, 0);
+                let voice = &mut sys.spu.voices[0];
+                voice.key_on(VoiceData::Ram(ram.clone()), 0, 0x13ff, 0x00ff, 0x1fc0);
+                voice.vol = [0x2fff, 0x1fff];
+                voice.reverb = true;
+                let part = |v| StreamPart { data: Arc::from(frame(1, v).to_vec()), looped: false };
+                let voice = &mut sys.spu.voices[7];
+                voice.key_on(VoiceData::Stream { cur: part(0x55), queue: [part(0x66)].into_iter().collect() },
+                    0, 0x1000, 0x00ff, 0x1fc0);
+                voice.vol = [0x1fff, 0x2fff];
+            }
+            let bank = Arc::clone(&reference.data.bank);
+            for (step, count) in [1usize, 198, 1, 201, 7, 399, 200, 0, 93].into_iter().enumerate() {
+                if step == 4 {
+                    candidate.spu.voices[0].key_off();
+                    reference.spu.voices[0].key_off();
+                }
+                let mut actual = Vec::new();
+                candidate.render(count, &mut actual);
+                let mut expected = Vec::new();
+                for _ in 0..count {
+                    if reference.stats.samples.is_multiple_of(SAMPLES_PER_IOP_TICK as u64) {
+                        reference.snd.tick(&bank, &mut reference.spu);
+                    }
+                    expected.push(reference.spu.mix());
+                    reference.stats.samples += 1;
+                }
+                assert_eq!(actual, expected, "step {step}, oversized={oversized}");
+                assert_eq!(candidate.stats.samples, reference.stats.samples);
+            }
+            for (a, b) in candidate.spu.voices.iter().zip(&reference.spu.voices) {
+                assert_eq!((a.adsr.phase, a.adsr.level, a.counter, a.nax, a.part_frame),
+                           (b.adsr.phase, b.adsr.level, b.counter, b.nax, b.part_frame));
+            }
+        }
+    }
+
+    /// Local directional timing, independent of game files or an output device.
+    #[test]
+    #[ignore]
+    fn active_voice_mixer_timing() {
+        use std::time::Instant;
+        let mut bytes = Vec::new();
+        bytes.extend(frame(6, 0x77));
+        bytes.extend(frame(2, 0x33));
+        bytes.extend(frame(3, 0x44));
+        let ram: Arc<[u8]> = Arc::from(bytes);
+        for count in [5, 15, 23] {
+            let mut base = Spu::new(ram.clone());
+            base.reverb.set(reverb::mode::STUDIO_C, 1500, 0, 0);
+            for voice in base.voices.iter_mut().take(count) {
+                voice.key_on(VoiceData::Ram(ram.clone()), 0, 0x1000, 0x00ff, 0x1fc0);
+                voice.vol = [0x2fff, 0x1fff];
+                voice.reverb = true;
+            }
+            let mut reference = base.clone();
+            let start = Instant::now();
+            let mut sum = [0i64; 2];
+            for _ in 0..48_000 {
+                let sample = std::hint::black_box(reference.mix());
+                sum[0] += i64::from(sample[0]); sum[1] += i64::from(sample[1]);
+            }
+            let full = start.elapsed();
+            let mut candidate = base.clone();
+            let start = Instant::now();
+            let mut active = Vec::new();
+            let mut actual = [0i64; 2];
+            for sample in 0..48_000 {
+                if sample % SAMPLES_PER_IOP_TICK == 0 {
+                    active.clear();
+                    active.extend(candidate.voices.iter().enumerate().filter_map(|(i, voice)| voice.active().then_some(i)));
+                }
+                let sample = std::hint::black_box(candidate.mix_active(&active));
+                actual[0] += i64::from(sample[0]); actual[1] += i64::from(sample[1]);
+            }
+            let batched = start.elapsed();
+            assert_eq!(sum, actual);
+            let mut blocked = base;
+            let start = Instant::now();
+            let mut major_sum = [0i64; 2];
+            let mut scratch = Vec::with_capacity(SAMPLES_PER_IOP_TICK);
+            for _ in 0..48_000 / SAMPLES_PER_IOP_TICK {
+                let active: Vec<_> = blocked.voices.iter().enumerate().filter_map(|(i, voice)| voice.active().then_some(i)).collect();
+                scratch.clear();
+                blocked.mix_voice_major(&active, SAMPLES_PER_IOP_TICK, &mut scratch);
+                for &sample in &scratch {
+                    let sample = std::hint::black_box(sample);
+                    major_sum[0] += i64::from(sample[0]); major_sum[1] += i64::from(sample[1]);
+                }
+            }
+            let major = start.elapsed();
+            assert_eq!(sum, major_sum);
+            println!("audio mixer local timing: {count} voices, full {:.3}ms, active {:.3}ms, voice-major {:.3}ms per 48000 samples", full.as_secs_f64() * 1000.0, batched.as_secs_f64() * 1000.0, major.as_secs_f64() * 1000.0);
+        }
     }
 
     fn frame(flags: u8, v: u8) -> [u8; 16] {

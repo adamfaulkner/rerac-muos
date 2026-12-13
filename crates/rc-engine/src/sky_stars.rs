@@ -36,6 +36,8 @@
 //! [`crate::sky_render::SkyStarOrder`] so they sort between the right shells; the shader adds the pixel offsets
 //! in clip space like `particle.wgsl` and sets depth 0 (unused: compare Always, no write).
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::game_camera::game_rows;
 use crate::sky_render::{SkyCamera, SkyStarOrder, ORDER_SPACING, SKY_LAYER};
 use crate::tfrag_render::game_to_bevy;
@@ -46,10 +48,10 @@ use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, RenderPipelineDescriptor,
+    BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, RenderPipelineDescriptor,
     SpecializedMeshPipelineError,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::moby_light::vu0_sin_cos;
 use rc_game::rng::{Rng, LEVEL_SEED};
@@ -104,18 +106,29 @@ pub(crate) struct StarSim {
 #[derive(Component)]
 struct StarDraw(usize);
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
 pub struct SkyStarMaterial {
     /// The sky texture with raw GS alpha (0..0x80), as `sky_render::sky_image` builds it.
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
     /// This group's sprites (`particle_render::SpriteBuffer`; the centre is the star's direction).
-    #[storage(2, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(2, read_only, visibility(vertex)))]
     pub sprites: Handle<ShaderBuffer>,
     /// Sort key: the reserved sky slot plus a sub-slot per group.
     pub bias: f32,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(SkyStarMaterial, SkyStarMaterialTextureBindings, (), |_: &SkyStarMaterial| (),
+    {
+        #[texture(0)] #[sampler(1)] texture: Handle<Image>,
+    },
+    {
+        2 => sprites: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
+);
 
 /// `One, OneMinusSrcAlpha` on premultiplied output: alpha As (0x44) or 0 (0x48) picks the equation.
 const PREMULTIPLIED: BlendState = BlendState {
@@ -137,6 +150,7 @@ impl Material for SkyStarMaterial {
         layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         // ZTST ALWAYS, ZMSK 1 (the state the previous shell left).
         if let Some(ds) = descriptor.depth_stencil.as_mut() {
@@ -291,6 +305,7 @@ fn build_meshes(
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     mut draws: Query<(&mut Visibility, &StarDraw)>,
 ) {
+    let _system_time = crate::performance::system_scope("sky_stars.build_meshes");
     let Some(mut sim) = sim else { return };
     let Some((t, proj)) = cams.iter().next() else { return };
     let [fwd, left, up] = game_rows(t);
@@ -332,7 +347,7 @@ fn build_meshes(
     }
     for (_, sprites, h) in groups.iter_mut() {
         if sprites.len() == 0 { continue; }
-        crate::asset_write::set_buffer(&mut buffers, &*h, &sprites.contents());
+        crate::asset_write::set_buffer(&mut buffers, &*h, sprites.contents());
     }
 }
 

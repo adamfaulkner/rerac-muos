@@ -15,6 +15,19 @@ pub const K1024: F = 0x4480_0000;
 /// 2^-10 (0x3a800000): x1024 space -> world units on output.
 pub const INV1024: F = 0x3a80_0000;
 
+/// Convert a hardware calculation to the f32 just inside its magnitude.
+/// Used where a rounded-up boundary would select a different cell or byte.
+#[cfg(feature = "native-math")]
+#[inline]
+pub(crate) fn f32_toward_zero(value: f64) -> f32 {
+    let nearest = value as f32;
+    if f64::from(nearest).abs() > value.abs() {
+        f32::from_bits(nearest.to_bits() - 1)
+    } else {
+        nearest
+    }
+}
+
 /// Sign bit set (what the kernels test with `bltz`/`bgez` after `qmfc2`/`dsll32`). `-0.0` counts
 /// as negative, exactly like the hardware test.
 #[inline]
@@ -65,6 +78,7 @@ pub fn dot_y(a: V3, b: V3) -> F {
 
 /// `vftoi0`: truncation toward zero, saturating at the i32 range (PS2 treats exponent 255 as an
 /// ordinary number, so there is no NaN case).
+#[cfg(not(feature = "native-math"))]
 pub fn ftoi0(x: F) -> i32 {
     let e = ((x >> 23) & 0xff) as i32;
     if e < 127 { return 0; }
@@ -74,6 +88,10 @@ pub fn ftoi0(x: F) -> i32 {
     let v = if e >= 150 { m << (e - 150) } else { m >> (150 - e) };
     if neg { -(v as i32) } else { v as i32 }
 }
+
+#[cfg(feature = "native-math")]
+#[inline]
+pub fn ftoi0(x: F) -> i32 { f32::from_bits(x) as i32 }
 
 /// `vitof0`. Every integer the kernels convert is below 2^24 in magnitude, where the
 /// conversion is exact (checked in debug builds).
@@ -87,6 +105,7 @@ pub fn itof0(i: i32) -> F {
 /// PS2 treats as a finite number (up to ~6.8e38) and IEEE as Inf/NaN: clamped to `±f32::MAX`.
 #[inline]
 pub fn to_f32(x: F) -> f32 {
+    if cfg!(feature = "native-math") { return f32::from_bits(x); }
     if (x >> 23) & 0xff == 0xff { if neg(x) { -f32::MAX } else { f32::MAX } } else { f32::from_bits(x) }
 }
 
@@ -142,7 +161,10 @@ impl Pf {
     pub const fn b(bits: u32) -> Pf { Pf(bits) }
     /// From an IEEE f32 (identical bits; denormals flush to zero like `mtc1` + any PS2 op would read them).
     #[inline]
-    pub fn f(x: f32) -> Pf { let b = x.to_bits(); if (b >> 23) & 0xff == 0 { Pf(b & SIGN) } else { Pf(b) } }
+    pub fn f(x: f32) -> Pf {
+        let b = x.to_bits();
+        if !cfg!(feature = "native-math") && (b >> 23) & 0xff == 0 { Pf(b & SIGN) } else { Pf(b) }
+    }
     #[inline]
     pub fn to_f32(self) -> f32 { to_f32(self.0) }
     /// `abs.s`
@@ -159,7 +181,7 @@ impl Pf {
     /// `cvt.s.w` (exact below 2^24; larger integers truncate like the hardware).
     #[inline]
     pub fn from_i32(i: i32) -> Pf {
-        if i.unsigned_abs() < 1 << 24 { return Pf((i as f32).to_bits()); }
+        if cfg!(feature = "native-math") || i.unsigned_abs() < 1 << 24 { return Pf((i as f32).to_bits()); }
         // Truncate the magnitude to 24 significant bits (round toward zero).
         let m = i.unsigned_abs();
         let drop = 8 - m.leading_zeros() as i32;
@@ -173,7 +195,9 @@ impl Pf {
     #[inline]
     pub fn sign(self) -> bool { neg(self.0) }
     #[inline]
-    pub fn is_zero(self) -> bool { (self.0 >> 23) & 0xff == 0 }
+    pub fn is_zero(self) -> bool {
+        if cfg!(feature = "native-math") { self.to_f32() == 0.0 } else { (self.0 >> 23) & 0xff == 0 }
+    }
     fn key(self) -> i64 { if self.0 & SIGN != 0 { -((self.0 & MAX) as i64) } else { (self.0 & MAX) as i64 } }
 }
 
@@ -181,10 +205,16 @@ impl std::fmt::Debug for Pf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}({:#010x})", self.to_f32(), self.0) }
 }
 impl PartialEq for Pf {
-    fn eq(&self, o: &Pf) -> bool { self.key() == o.key() || (self.is_zero() && o.is_zero()) }
+    #[inline]
+    fn eq(&self, o: &Pf) -> bool {
+        if cfg!(feature = "native-math") { self.to_f32() == o.to_f32() }
+        else { self.key() == o.key() || (self.is_zero() && o.is_zero()) }
+    }
 }
 impl PartialOrd for Pf {
+    #[inline]
     fn partial_cmp(&self, o: &Pf) -> Option<std::cmp::Ordering> {
+        if cfg!(feature = "native-math") { return self.to_f32().partial_cmp(&o.to_f32()); }
         if self.is_zero() && o.is_zero() { return Some(std::cmp::Ordering::Equal); }
         Some(self.key().cmp(&o.key()))
     }

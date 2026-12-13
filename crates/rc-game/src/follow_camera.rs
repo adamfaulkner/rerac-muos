@@ -45,7 +45,7 @@ use crate::hero::physics::{
     dot3 as dot, fast_add_rotations as add_rot, fast_cos, fast_sin, fast_subtract_rotations as sub_rot, len3 as len,
     set_len3 as norm, to_f32x3, vadd, vscale, vsub, V0, V4,
 };
-use crate::collision_query::{coll_line_m, coll_sphere_m, coll_sphere_mobys, CollMoby, CollOutput, MobyScene, MobySource, QueryFlags};
+use crate::collision_query::{coll_line_m, coll_sphere_m, coll_sphere_mobys, touch_sphere_moby_poses, CollMoby, CollOutput, MobyScene, MobySource, QueryFlags};
 use crate::hero::Hero;
 use crate::pad::{fast_arctan, PadState};
 use crate::ps2v::Pf;
@@ -388,6 +388,13 @@ fn cross(a: V4, b: V4) -> V4 {
 /// Standard `a × b` (`vopmula a,b; vopmsub b,a`).
 fn cross_std(a: V4, b: V4) -> V4 {
     [a[1] * b[2] - b[1] * a[2], a[2] * b[0] - b[2] * a[0], a[0] * b[1] - b[0] * a[1], Pf::ZERO]
+}
+/// Horizontal bearing away from the copied view's forward direction. An
+/// overhead view still defines a bearing through its side row.
+fn camera_back(rows: [V4; 3], up: V4) -> V4 {
+    let back = vscale(rows[0], -Pf::ONE);
+    let heading = vsub(back, vscale(up, dot(back, up)));
+    if len(heading).is_zero() { cross_std(up, rows[1]) } else { heading }
 }
 /// 0x221398: 2-D distance.
 fn dist2d(a: V4, b: V4) -> Pf { crate::hero::physics::dist2(a, b) }
@@ -812,6 +819,10 @@ impl Camera {
 
     /// One `CameraUpdate` (0x20eca8) after the hero update. Returns the published view.
     pub fn update(&mut self, inp: &CamInput) -> CameraView {
+        self.update_with_focus(inp, None)
+    }
+
+    pub(crate) fn update_with_focus(&mut self, inp: &CamInput, has_focus: Option<&dyn Fn(usize) -> bool>) -> CameraView {
         self.hit = None;
         self.g.since_switch += 1;
         self.pre_flags(inp);
@@ -859,7 +870,7 @@ impl Camera {
         } else if self.first_person.active {
             self.first_person_update(inp);
         } else {
-            self.update_type0(inp);
+            self.update_type0(inp, has_focus);
             self.cam.prev_pos = self.cam.pos;
         }
         // `Camera_handleCollWithHero` 0x20d068 for the camera now current (the camera moby; in the game before the
@@ -940,7 +951,11 @@ impl Camera {
         g.delta_v = v;
         g.move_dir = vsub(g.delta, v);
         g.h_speed = len(g.move_dir);
-        g.move_dir = vscale(g.move_dir, Pf::ONE / g.h_speed);
+        if cfg!(feature = "native-math") && g.h_speed.is_zero() {
+            g.move_dir[..3].fill(Pf::ZERO);
+        } else {
+            g.move_dir = vscale(g.move_dir, Pf::ONE / g.h_speed);
+        }
         g.prev_hero = h.pos;
         g.hero_s[0] = h.pos[0];
         g.hero_s[1] = h.pos[1];
@@ -956,7 +971,7 @@ impl Camera {
     }
 
     /// The type-0 update 0x314e00.
-    fn update_type0(&mut self, inp: &CamInput) {
+    fn update_type0(&mut self, inp: &CamInput, has_focus: Option<&dyn Fn(usize) -> bool>) {
         self.platform_carry(inp);
         // 0x3111d8 state tweaks (the camera's reset 0x311010 at the end of the update undoes them each tick).
         // The ledge states (0x1415d4 = 0xd): the auto-yaw behind the hanging hero, yaw rate D+0x1bc = 12°/tick and
@@ -1042,8 +1057,18 @@ impl Camera {
         self.level_cams.focus = 0;
         if let Some(sc) = inp.mobys {
             let feet = to_f32x3(inp.hero.pos);
-            let near = coll_sphere_mobys(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);
-            if near.iter().any(|id| self.world.focus.contains(id)) { self.level_cams.focus = 1; }
+            if let Some(has_focus) = has_focus {
+                if crate::collision_query::sphere_touches_moby_matching(sc, feet, 15.0, QueryFlags(1), inp.hero_moby, has_focus) {
+                    self.level_cams.focus = 1;
+                }
+            } else if self.world.focus.is_empty() {
+                // The hits cannot change focus, but the original query's pose
+                // cache accesses affect subsequent collision queries.
+                touch_sphere_moby_poses(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);
+            } else {
+                let near = coll_sphere_mobys(sc, feet, 15.0, QueryFlags(1), inp.hero_moby);
+                if near.iter().any(|id| self.world.focus.contains(id)) { self.level_cams.focus = 1; }
+            }
         }
         // State 0x81 with L2 / R2 held (0x13cae0 & 3): the leash off, the look from the smoothed target, the spring
         // 0.04 / 0.2 (and D+0x12..0x16 = 0: read only by the yaw-stabiliser branch below). The yaw stabiliser (gp
@@ -1435,9 +1460,15 @@ impl Camera {
         d.pitch_n = interp(cur, p, Pf::ONE, Pf::ONE, rate, &mut d.pitch_n_v);
         let tgt = d.pitch_n * DEG40;
         d.off = rot(d.off, if yi == Pf::ZERO { d.plat_yaw } else { d.yaw_step }, up_s);
+        let mut axis = cross(up_s, d.off);
+        if axis[..3].iter().all(|v| v.is_zero()) {
+            let bearing = camera_back(d.rows, up_s);
+            if d.off[..3].iter().all(|v| v.is_zero()) { d.off = norm(bearing, d.dist - d.red); }
+            axis = cross(up_s, bearing);
+        }
         let e = dot(d.off, up_s);
         let l = len(d.off);
-        let ax = norm(cross(up_s, d.off), Pf::ONE);
+        let ax = norm(axis, Pf::ONE);
         let el = fast_arctan(l, e);
         if el.abs() < tgt.abs() && rate == Pf::b(0x3c23_d70a) { d.pitch_n = el / DEG40; }
         if el < tgt {
@@ -1699,26 +1730,47 @@ impl Camera {
         let ddist = d.dist - d.red;
         let l = len(d.placed);
         let ln = interp(l, ddist, k, dd, Pf::ZERO, &mut d.dist_v);
+        let elevation = |height: Pf, distance: Pf| {
+            if distance.is_zero() { return Pf::ZERO; }
+            let ratio = height / distance;
+            let ratio = if cfg!(feature = "native-math") { ratio.max(-Pf::ONE).min(Pf::ONE) } else { ratio };
+            asin(ratio)
+        };
         let e1 = dot(d.off, up_s);
-        let el_d = asin(e1 / ddist);
+        let el_d = elevation(e1, ddist);
         let e2 = dot(d.placed, up_s);
-        let el_p = asin(e2 / ln);
+        let el_p = elevation(e2, ln);
         let el = ang_interp(el_p, el_d, Pf::b(0x3c75_c28f), Pf::b(0x3e4c_cccd), Pf::ZERO, &mut d.el_v);
         let oh = vsub(d.off, vscale(up_s, e1));
         let ph = vsub(d.placed, vscale(up_s, e2));
-        let m = len(oh) * len(ph);
-        let a = HALF_PI - asin(dot(oh, ph) / m);
-        let mut ys = ang_interp(Pf::ZERO, a, Pf::b(0x3c75_c28f), Pf::b(0x3e4c_cccd), Pf::ZERO, &mut d.yaw_v);
-        let s = dot(cross(ph, up_s), oh);
-        ys = ys * if Pf::ZERO <= s { Pf::ONE } else { Pf::b(0xbf80_0000) };
-        let v = rot(ph, ys, up_s);
-        let v = rot(v, el, cross(up_s, v));
+        let (placed_horizontal, desired_horizontal) = (len(ph), len(oh));
+        let horizontal_product = desired_horizontal * placed_horizontal;
+        let bearing = if horizontal_product.is_zero() {
+            // A camera above the pivot has no yaw. Keep the bearing of the
+            // other offset, or use the copied view's axes if both are vertical.
+            d.yaw_v = Pf::ZERO;
+            if !placed_horizontal.is_zero() {
+                ph
+            } else if !desired_horizontal.is_zero() {
+                oh
+            } else {
+                camera_back(d.rows, up_s)
+            }
+        } else {
+            let cosine = dot(oh, ph) / horizontal_product;
+            let cosine = if cfg!(feature = "native-math") { cosine.max(-Pf::ONE).min(Pf::ONE) } else { cosine };
+            let angle = HALF_PI - asin(cosine);
+            let yaw = ang_interp(Pf::ZERO, angle, Pf::b(0x3c75_c28f), Pf::b(0x3e4c_cccd), Pf::ZERO, &mut d.yaw_v);
+            let sign = if Pf::ZERO <= dot(cross(ph, up_s), oh) { Pf::ONE } else { -Pf::ONE };
+            rot(ph, yaw * sign, up_s)
+        };
+        let v = rot(bearing, el, cross(up_s, bearing));
         d.placed = norm(v, ln);
         let base = vadd(vscale(up_s, d.pivot_h), d.smooth);
         let c = dot(d.placed, up2);
         let l2 = len(d.placed);
         if l2 != Pf::ZERO {
-            let ang = HALF_PI - asin(c / l2);
+            let ang = HALF_PI - elevation(c, l2);
             if ang.abs() < DEG15 {
                 d.placed = rot(d.placed, sub_rot(DEG15, ang.abs()), cross(d.placed, up2));
                 d.el_v = Pf::ZERO;
@@ -2775,6 +2827,31 @@ mod tests {
         assert!((turned - 13.0).abs() < 0.05, "{turned}");
         assert!(0.0 < placed && placed < turned);
         assert!((yaw - placed).abs() < 0.5, "the view follows the placed offset");
+    }
+
+    #[test]
+    fn native_math_overhead_camera_release_recovers_yaw() {
+        let (coll, hero, mut pad) = setup();
+        let mut cam = Camera::new(&CamInput { hero: &hero, pad: &pad, coll: &coll, mobys: None, hero_moby: None }, CameraOptions::default());
+        cam.level_cams.release = 3;
+        let overhead = vadd(hero.pos, [Pf::ZERO, Pf::ZERO, Pf::f(6.0), Pf::ZERO]);
+        cam.follow_switch_in(&CamInput { hero: &hero, pad: &pad, coll: &coll, mobys: None, hero_moby: None }, (cam.cam.rows, overhead));
+        assert_eq!(cam.cam.placed[..3], [Pf::ZERO, Pf::ZERO, Pf::f(4.0)]);
+        let look = crate::pad::PadInput::neutral().rstick(1.0, 0.0);
+        let mut first = None;
+        let mut last = [0.0; 3];
+        for tick in 0..60 {
+            pad.update(Some(&look.bytes()), false);
+            let view = cam.update(&CamInput { hero: &hero, pad: &pad, coll: &coll, mobys: None, hero_moby: None });
+            assert!(view.pos_f32().into_iter().all(f32::is_finite), "tick {tick}");
+            assert!([cam.cam.yaw_v, cam.cam.el_v, cam.cam.dist_v].iter().all(|v| v.to_f32().is_finite()), "tick {tick}");
+            last = to_f32x3(cam.cam.placed);
+            if tick == 15 { first = Some(last); }
+        }
+        let first = first.unwrap();
+        assert!(last[0].hypot(last[1]) > 0.5, "the follow camera pulled back from the pivot: {last:?}");
+        let yaw_change = (first[0] * last[1] - first[1] * last[0]).abs();
+        assert!(yaw_change > 0.1, "the camera responds to yaw input: {first:?} -> {last:?}");
     }
 
     /// The stomp's shake (0.2 along up for 40 ticks): the first update applies 0.2·cos(78)·(39/40)² ≈ −0.163, the

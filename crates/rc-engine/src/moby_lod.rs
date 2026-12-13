@@ -84,6 +84,24 @@ pub struct ProcPick {
     pub shine: u8,
 }
 
+/// Handheld quality tradeoff: opaque actors pop at their existing draw distance
+/// rather than entering the extra distance-blending passes. Explicit game
+/// translucency, glow and additive/fading mode bits retain their original result.
+pub fn coarse_opaque_fade(mut pick: ProcPick, alpha: u8, mode: u16) -> ProcPick {
+    if pick.fading && alpha == 0x80 && mode & 0x218 == 0 {
+        pick.alpha = alpha;
+        pick.fading = false;
+    }
+    pick
+}
+
+/// A quality-scaled selection cannot use a low LOD that has no renderable
+/// geometry. Keep all other visibility, fade and lighting decisions intact.
+pub fn require_low_geometry(mut pick: ProcPick, low_available: bool) -> ProcPick {
+    if !low_available { pick.low_lod = false; }
+    pick
+}
+
 /// Why a moby is not drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cull {
@@ -93,7 +111,9 @@ pub enum Cull {
 }
 
 /// `ftoi0`: truncation toward zero, saturating like the VU.
-fn ftoi0(x: f32) -> i32 { x.clamp(-2147483648.0, 2147483520.0) as i32 }
+fn ftoi0(x: f32) -> i32 {
+    if cfg!(feature = "native-math") { x as i32 } else { x.clamp(-2147483648.0, 2147483520.0) as i32 }
+}
 
 /// The sequence sphere `fun_0020def8` starts from (packed model units): key A's sequence, or while
 /// blending (seq A ≠ seq B) `(B·t + A) − A·t` (`vmulax / vmaddaw / vmsubx`). A snapshot key A (0xff, the
@@ -135,6 +155,18 @@ pub fn moby_proc(v: [f32; 3], r: f32, inp: &ProcInput) -> Result<ProcPick, Cull>
 /// MobyProc with the view's half-angle tangents `tans` (x, y; `UpdateViewContext` writes the frustum planes vf20 /
 /// vf22 from them: a flown ship's wider view, or the 16:9 frame, culls less at the sides).
 pub fn moby_proc_view(v: [f32; 3], r: f32, inp: &ProcInput, tans: (f32, f32)) -> Result<ProcPick, Cull> {
+    moby_proc_prepared(v, r, inp, prepare_view(tans))
+}
+
+/// Values shared by every moby tested against the same camera projection.
+#[derive(Clone, Copy)]
+pub struct PreparedView { tx: f32, ty: f32, kx: f32, ky: f32 }
+
+pub fn prepare_view((tx, ty): (f32, f32)) -> PreparedView {
+    PreparedView { tx, ty, kx: (1.0 + tx * tx).sqrt(), ky: (1.0 + ty * ty).sqrt() }
+}
+
+pub fn moby_proc_prepared(v: [f32; 3], r: f32, inp: &ProcInput, view: PreparedView) -> Result<ProcPick, Cull> {
     // The cap 0x15fff0: 500, 0x90 in the Visibomb's view (crate::visibomb_view::SHORT_FAR).
     let cap = if crate::visibomb_view::SHORT_FAR.load(std::sync::atomic::Ordering::Relaxed) { crate::visibomb_view::SHORT_MOBY_CAP } else { DRAW_DISTANCE_CAP };
     let dd = inp.draw_distance.min(cap);
@@ -143,8 +175,7 @@ pub fn moby_proc_view(v: [f32; 3], r: f32, inp: &ProcInput, tans: (f32, f32)) ->
     let near = NEAR - (v[2] + r);
     if far.is_sign_negative() { return Err(Cull::DrawDistance); }
     if !near.is_sign_negative() { return Err(Cull::Near); }
-    let (tx, ty) = tans;
-    let (kx, ky) = ((1.0 + tx * tx).sqrt(), (1.0 + ty * ty).sqrt());
+    let PreparedView { tx, ty, kx, ky } = view;
     if (tx * v[2] - (v[0].abs() - r * kx)).is_sign_negative() || (ty * v[2] - (v[1].abs() - r * ky)).is_sign_negative() {
         return Err(Cull::Frustum);
     }
@@ -163,8 +194,14 @@ pub fn set_lod_scale(s: f32) { LOD_SCALE.store(s.to_bits(), std::sync::atomic::O
 
 /// The LOD pick: low past `lod_trans << 10` (× the Detail factor) of the clamped depth.
 fn low_lod(depth: i32, lod_trans: u8) -> bool {
-    let d = depth.clamp(0, LOD_DEPTH_MAX);
     let s = f32::from_bits(LOD_SCALE.load(std::sync::atomic::Ordering::Relaxed));
+    low_lod_scaled(depth, lod_trans, s)
+}
+
+fn low_lod_scaled(depth: i32, lod_trans: u8, s: f32) -> bool {
+    // 0xff is the no-low-LOD sentinel, not a distance to scale down.
+    if lod_trans == u8::MAX { return false; }
+    let d = depth.clamp(0, LOD_DEPTH_MAX);
     if s == 1.0 { d - ((lod_trans as i32) << 10) > 0 } else { d as f32 > ((lod_trans as i32) << 10) as f32 * s }
 }
 
@@ -249,6 +286,17 @@ pub fn default_lod_records(n: usize) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn missing_low_geometry_keeps_actor_visible_at_reduced_detail() {
+        for scale in [1.0, 0.5, 0.25, 0.125] {
+            assert!(!low_lod_scaled(LOD_DEPTH_MAX, u8::MAX, scale), "0xff never selects missing low geometry");
+        }
+        assert!(low_lod_scaled(100 * 1024, 64, 0.25), "available low geometry can still be selected earlier");
+        let low = ProcPick { low_lod: true, alpha: 37, fading: true, shine: 12 };
+        assert_eq!(require_low_geometry(low, false), ProcPick { low_lod: false, ..low });
+        assert_eq!(require_low_geometry(low, true), low);
+    }
+
     /// The glow word: on with mode bit 0x10 only; RGB from +0x90, its byte 3 dropped (the vertex alpha replaces it);
     /// a class with a glow colour starts on, one without off.
     #[test]
@@ -265,6 +313,34 @@ mod tests {
 
     fn inp(dd: i32, lod: u8, shine: u8) -> ProcInput {
         ProcInput { position: [0.0; 3], rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], scale: 1.0, draw_distance: dd, lod_trans: lod, shine_distance: shine, alpha: 0x80 }
+    }
+
+    #[test]
+    fn handheld_coarse_fade_preserves_culling_lod_and_explicit_blending() {
+        let k = 1024.0;
+        let mut faded = 0;
+        for raw_alpha in [0, 32, 127, 128] {
+            let mut input = inp(100, 32, 0);
+            input.alpha = raw_alpha;
+            for mode in [0, 8, 0x10, 0x200, 0x208] {
+                for view in [[0.0, 0.0, 1.0], [0.0, 0.0, 60.0*k],
+                    [0.0, 0.0, 95.0*k], [0.0, 0.0, 101.0*k], [200.0*k, 0.0, 90.0*k]]
+                {
+                    let original = moby_proc(view, k, &input);
+                    let coarse = original.map(|pick| coarse_opaque_fade(pick, input.alpha, mode));
+                    match (original, coarse) {
+                        (Ok(a), Ok(b)) if a.fading && raw_alpha == 128 && mode == 0 => {
+                            faded += 1;
+                            assert_eq!((b.low_lod, b.shine), (a.low_lod, a.shine));
+                            assert_eq!((b.alpha, b.fading), (128, false));
+                            assert_eq!(crate::moby_render::MobyBlend::pick(mode, b.fading, b.alpha), crate::moby_render::MobyBlend::Plain);
+                        }
+                        (a, b) => assert_eq!(a, b),
+                    }
+                }
+            }
+        }
+        assert!(faded > 0);
     }
 
     #[test]

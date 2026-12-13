@@ -122,6 +122,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn filtered_run_lists_preserve_group_activation_duplicates_and_class_order() {
+        use crate::moby_runtime::state;
+        use crate::tick::RunListProjection;
+        let (a, b, c) = (info(5, 500, true), info(2, 724, false), info(4, 500, true));
+        let mut ms = vec![hero_moby()];
+        let mut anchor = moby(1, 500, &a, [0.0; 3], 0);
+        anchor.group = 3;
+        anchor.visible = 1;
+        ms.push(anchor);
+        let mut target = moby(2, 724, &b, [500.0, 0.0, 0.0], 0);
+        target.group = 3;
+        target.mode |= mode::NO_UPDATE | mode::TARGETABLE;
+        ms.push(target);
+        let mut swing = moby(3, 500, &c, [1.0, 0.0, 0.0], 0);
+        swing.o_class = crate::hero::swingshot::PULL_CLASS;
+        swing.update_dist = 0xff;
+        ms.push(swing);
+        let mut direct = moby(4, 500, &a, [1.0, 0.0, 0.0], 0);
+        direct.mode |= mode::TARGETABLE;
+        ms.push(direct);
+        let mut end = moby(5, 724, &b, [1.0, 0.0, 0.0], 0);
+        end.state = state::END;
+        ms.push(end);
+        let mut beyond_end = moby(6, 724, &b, [1.0, 0.0, 0.0], 0);
+        beyond_end.group = 3;
+        beyond_end.mode |= mode::TARGETABLE;
+        ms.push(beyond_end);
+        let table = MobyTable::new(ms, 0);
+        let groups = Groups { lists: vec![None, None, None, Some(vec![2, 2, 6, 1])] };
+        let cam = [Pf::ZERO; 4];
+        let full = build_active_list(&table, cam, &groups).0;
+        assert_eq!(full, [2, 2, 6, 3, 4, 1]);
+        for projection in [RunListProjection::HeroTargets, RunListProjection::Targetable] {
+            let expected: Vec<_> = full.iter().copied()
+                .filter(|&id| projection.includes(&table.mobys[id])).collect();
+            let projected = scheduler::build_active_list_filtered(&table, cam, &groups,
+                |m| projection.includes(m));
+            assert_eq!(projected, expected);
+            assert_eq!(scheduler::build_active_list_projected(&table, cam, &groups, projection), expected);
+        }
+
+        // A live but initially irrelevant group can still have an active
+        // anchor. Filtering must reflect a member becoming targetable later,
+        // and group expansion still includes its NO_UPDATE member.
+        let mut anchor = moby(0, 500, &a, [0.0; 3], 0);
+        anchor.group = 4;
+        anchor.visible = 1;
+        let mut member = moby(1, 500, &a, [500.0, 0.0, 0.0], 0);
+        member.group = 4;
+        member.mode |= mode::NO_UPDATE;
+        let mut end = moby(2, 500, &a, [0.0; 3], 0);
+        end.state = state::END;
+        let mut changing = MobyTable::new(vec![anchor, member, end], 0);
+        let changing_groups = Groups { lists: vec![None, None, None, None, Some(vec![1])] };
+        for projection in [RunListProjection::HeroTargets, RunListProjection::Targetable] {
+            let project = |table: &MobyTable| scheduler::build_active_list_filtered(
+                table, cam, &changing_groups, |m| projection.includes(m));
+            assert!(project(&changing).is_empty());
+            assert!(scheduler::build_active_list_projected(&changing, cam, &changing_groups, projection).is_empty());
+            changing.mobys[1].mode |= mode::TARGETABLE;
+            assert_eq!(project(&changing), [1]);
+            assert_eq!(scheduler::build_active_list_projected(&changing, cam, &changing_groups, projection), [1]);
+            changing.mobys[1].state = 0x80;
+            assert!(project(&changing).is_empty());
+            assert!(scheduler::build_active_list_projected(&changing, cam, &changing_groups, projection).is_empty());
+            changing.mobys[1].state = 0;
+            changing.mobys[1].mode &= !mode::TARGETABLE;
+        }
+    }
+
+    #[test]
+    fn activity_cache_rechecks_exact_inputs_and_live_visibility() {
+        let class = info(5, 500, true);
+        let mut m = moby(0, 500, &class, [20.0, 0.0, 0.0], 0);
+        m.update_dist = 16;
+        let mut table = MobyTable::new(vec![m], 0);
+        let groups = Groups::default();
+        let zero = [Pf::ZERO; 4];
+        assert!(build_active_list(&table, zero, &groups).0.is_empty());
+        assert!(build_active_list(&table, zero, &groups).0.is_empty());
+        table.mobys[0].position[0] = 8.0;
+        assert_eq!(build_active_list(&table, zero, &groups).0, [0]);
+        table.mobys[0].position[0] = 20.0;
+        assert_eq!(build_active_list(&table, ph::v4(8.0, 0.0, 0.0), &groups).0, [0]);
+        table.mobys[0].update_dist = 32;
+        assert_eq!(build_active_list(&table, zero, &groups).0, [0]);
+        table.mobys[0].update_dist = 16;
+        table.mobys[0].visible = 1;
+        assert_eq!(build_active_list(&table, zero, &groups).0, [0]);
+        table.mobys[0].visible = 0;
+        assert!(build_active_list(&table, zero, &groups).0.is_empty());
+        // A separate table can reuse this thread's cache only for equal raw inputs.
+        let other = MobyTable::new(vec![moby(0, 500, &class, [1.0, 0.0, 0.0], 0)], 0);
+        assert_eq!(build_active_list(&other, zero, &groups).0, [0]);
+    }
+
     /// The scheduler loop for tests: `n` ticks from `counter`, returns (ticks run).
     fn run(sched: &mut Scheduler, table: &mut MobyTable, hero: &Hero, rng: &mut Rng, classes: &ClassTable, svc: &mut Services, counter: &mut u64, n: usize) {
         for _ in 0..n {
@@ -320,7 +417,7 @@ mod tests {
             trans: vec![],
             payload: vec![0, 0, 0, 0, 0, 0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0],
         };
-        let seq = |n: u8| Some(MobySequence { header: MobySequenceHeader { frame_count: n, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.5); n as usize], triggers: vec![] });
+        let seq = |n: u8| Some(MobySequence { header: MobySequenceHeader { frame_count: n, loop_sound: 0xff, ..Default::default() }, frames: vec![key(0.5); n as usize].into(), triggers: vec![] });
         MobyAnimClass { joint_count: 1, skeleton: vec![moby_anim::IDENTITY], rest: vec![[0.0; 3]], parent_word: vec![0], sequences: vec![seq(2), seq(4)] }
     }
 

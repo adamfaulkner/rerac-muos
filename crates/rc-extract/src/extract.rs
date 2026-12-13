@@ -23,13 +23,15 @@ pub const SPACE_MARGIN: u64 = 64 << 20;
 pub struct Options<'a> {
     /// Skip the PAL copies (`archive::is_pal_copy`).
     pub ntsc_only: bool,
+    /// Write the verified archive only, for runtimes that skip the disk cache.
+    pub archive_only: bool,
     pub threads: usize,
     /// Cooperative cancel for library callers (the binary is cancelled by being killed).
     pub cancel: Option<&'a AtomicBool>,
 }
 
 impl Default for Options<'_> {
-    fn default() -> Self { Options { ntsc_only: false, threads: crate::DEFAULT_THREADS, cancel: None } }
+    fn default() -> Self { Options { ntsc_only: false, archive_only: false, threads: crate::DEFAULT_THREADS, cancel: None } }
 }
 
 pub(crate) fn partial_path(dest: &Path) -> PathBuf {
@@ -156,7 +158,7 @@ pub fn extract(iso_path: &Path, out: &Path, builds: &[Build], opts: &Options, em
     fs::rename(&tmp, &info).map_err(|e| workers::write_error(&info, e))?;
 
     // R&C2 has no Tier 1 cache yet (docs/plan/rac2_bringup.md).
-    if id.game != Game::Rac1 { return Ok((id, summary)); }
+    if opts.archive_only || id.game != Game::Rac1 { return Ok((id, summary)); }
     // Tier 1 after the Tier 0 archive is complete (its stamp hashes `extract-info.json`). The cache is optional and
     // rebuilt from Tier 0 at any time (the game builds missing lumps itself), so a failure here does not fail the
     // extraction: one info line says so. Cancelling still cancels.

@@ -100,7 +100,7 @@ mod tests {
             .into_iter()
             .map(|(fc, lp, triggers)| {
                 let header = MobySequenceHeader { frame_count: fc, loop_sound: lp, trigger_count: triggers.len() as u8, ..Default::default() };
-                Some(MobySequence { header, frames: vec![key(); fc as usize], triggers })
+                Some(MobySequence { header, frames: vec![key(); fc as usize].into(), triggers })
             })
             .collect();
         MobyAnimClass { joint_count: 0, skeleton: vec![], rest: vec![], parent_word: vec![], sequences }

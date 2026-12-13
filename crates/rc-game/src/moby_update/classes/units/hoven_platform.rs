@@ -1,6 +1,6 @@
 //! **Hoven's hover platforms, class 240** (level12 `0x2e3ed8`; census U424; 8 placed). Jet-driven platforms Ratchet
-//! rides (`CarryRiders` on the block at pvar +0x60); each tilts toward him while he stands on it (his offset in the
-//! platform's yaw frame ÷ 3) and blows two jets out of its back while drawn. A linked moby (+0xfc) still alive, or a
+//! rides (`CarryRiders` on the block at pvar +0x60); each tilts toward him while he stands on or hangs from it (his
+//! offset in the platform's yaw frame ÷ 8) and blows two jets out of its back while drawn. A linked moby (+0xfc) still alive, or a
 //! group (+0xdc) with live members, holds it (jets only) until they are gone. The kind (+0xe4) picks the motion:
 //!
 //! * 0 (state 7): along its path (+0xb4) node to node (+0xa4 the step, 1), at the node's w as its speed when not −1
@@ -19,7 +19,7 @@
 //! | `0x2e3ed8` | the platform | [`update`] |
 //! | `0x2e38f0` | Ratchet on it (`HeroOnMoby`) | `World::hero_on_moby` |
 //! | `0x2e3948` | the jets (drawn only): from (−1.5, ±0.8, −0.5) in its frame, a type-21 spark (size 10000, out `(−randf(0, 5·dt), ±2·dt, ±2·dt)` in its frame, 0x4f007fff / 0x1fffffff, `rand_range(ticks 8, ticks 17)`, split 1) and a type-23 puff (0.05, 1.01, 1.03, 30000, spin 6, `(−randf(0, dt), ±dt, ±dt)`, 0x404040) each | [`jets`] (`fx::part21`, `fx::part23`) |
-//! | `0x2e3e28` | the tilt: Ratchet's offset turned by −yaw, (−y / 3, x / 3) (gp−0x52ec); off him: 0 | [`tilt`] |
+//! | `0x2e3e28` | the tilt: Ratchet's offset turned by −yaw, (−y / 8, x / 8) (gp−0x52ec at `0x161914`); off him: 0 | [`tilt`] |
 //! | `0x2e3c08` | the move: the speed toward +0xd0·dt by +0xd4·dt² (braking: slowing when its stopping distance reaches the target), the velocity along the line to the target; x and y rotation approach the tilt by a fifteenth of the difference (gp−0x52e8), `SpringAngle(yaw, 0.005, 0.3, 110°·dt, +0xf8)` | [`steer`] (`hero::physics::turn_spring`) |
 //!
 //! Read from the level12 decomp and disassembly (the jets). [L] State 5's angles are stack leftovers in the game
@@ -107,7 +107,7 @@ fn tilt(w: &World, id: MobyId, on: bool) -> [f32; 2] {
     let d = c::sub(super::hero_pos(w), c::pos(w, id));
     let r = euler_rows(pv([0.0, 0.0, -c::yaw(w, id), 0.0])).map(|row| row.map(|x| f32::from_bits(x.0)));
     let l = turn_by(r, d);
-    [-l[1] / 3.0, l[0] / 3.0]
+    [-l[1] / 8.0, l[0] / 8.0]
 }
 
 /// `FastVecNormalize(len, out, v)`: `v` set to length `len` (a zero vector stays zero).
@@ -338,4 +338,28 @@ pub fn update(w: &mut World, id: MobyId) {
     let m = w.mm(id);
     let (d, r) = (c::sub(m.position, pos0), m.rotation);
     triggers::carry_riders(&mut m.pvars, pv::BLOCK, d, rot0, r);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hero::Hero;
+    use crate::moby_runtime::{Moby, MobyTable};
+    use crate::moby_update::{ClassTable, Services};
+    use crate::rng::Rng;
+
+    #[test]
+    fn tilt_at_the_ledge_uses_the_hoven_overlay_divisor() {
+        let platform = Moby { position: [345.0, 422.5, 60.0, 0.0], ..Default::default() };
+        let mut table = MobyTable::new(vec![platform], 0);
+        let mut hero = Hero::spawn([347.0, 423.0, 58.7], PI);
+        hero.group = 3;
+        hero.ledge_blk.moby = Some(0);
+        let mut rng = Rng::new();
+        let classes = ClassTable::default();
+        let mut services = Services::new();
+        let world = World::new(&mut table, &hero, &mut rng, &classes, &mut services, 1);
+
+        assert_eq!(tilt(&world, 0, world.hero_on_moby(0)), [-0.0625, 0.25]);
+    }
 }

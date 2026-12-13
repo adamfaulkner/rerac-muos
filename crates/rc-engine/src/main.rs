@@ -37,7 +37,14 @@ mod crash_log;
 mod asset_write;
 mod audio_out;
 mod determinism;
+mod ecs_memory;
+#[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+mod heap_reclaim;
+mod mask_order;
+#[cfg(all(target_os = "linux", feature = "vertex-data-textures"))]
+mod prop_simplify;
 mod display;
+mod direct_present;
 mod display_blend;
 mod disc_source;
 mod fly_cam;
@@ -57,6 +64,8 @@ mod level_switch;
 mod media_render;
 mod draw_stats;
 mod frame_pace;
+mod performance;
+mod hidden_world;
 mod graphics;
 mod menu_models;
 mod menu_render;
@@ -65,6 +74,8 @@ mod moby_anim;
 mod moby_attach;
 mod moby_light;
 mod moby_lod;
+mod moby_prewarm;
+mod shader_cache;
 mod moby_render;
 mod moby_spawn;
 mod movie_render;
@@ -84,6 +95,7 @@ mod rac2;
 mod rac2_level;
 mod rac2_play;
 mod saves;
+mod save_states;
 mod scene_render;
 mod sea_render;
 mod screen_canvas;
@@ -101,6 +113,8 @@ mod tfrag_lod;
 mod tfrag_render;
 mod tie_light;
 mod tie_lod;
+#[cfg(any(feature = "vertex-data-textures", test))]
+mod world_lod_cache;
 mod tie_render;
 mod travel_render;
 mod flight_render;
@@ -111,10 +125,22 @@ mod aa_blit;
 mod afterimage_render;
 mod thruster_render;
 mod world_lights;
+mod render_compat;
+#[cfg(any(feature = "vertex-data-textures", test))]
+mod handheld_profile;
+mod ports_play;
+mod handheld_suite;
+mod render_data;
+#[cfg(feature = "vertex-data-textures")]
+mod vertex_data;
+mod world_atlas;
+#[cfg(feature = "vertex-data-textures")]
+mod world_indices;
 
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::RenderPlugin;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -133,11 +159,22 @@ struct ScreenshotRequest {
     min_frames: u32,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<AppExit> {
     input_map::install_sdl_mappings();
     crash_log::install();
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.len() == 1 && arguments[0] == "--platform-input-probe" {
+        return input_map::platform_probe();
+    }
     // `--version-json` exits here; a missing or wrong data folder exits with a clear error (crate::disc_source).
     let root = disc_source::startup();
+    let _fixed_ports_play = ports_play::configure();
+    shader_cache::configure(_fixed_ports_play);
+    #[cfg(feature = "vertex-data-textures")]
+    handheld_profile::configure(std::path::Path::new(&asset_dir()), _fixed_ports_play)?;
+    #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+    heap_reclaim::configure_allocator()?;
+    let initial_window_size = display::startup_window_size()?;
     // Going Commando's data folder: its own front end (crate::rac2).
     // Going Commando runs the same app on its level (crate::rac2_level), its front end over it (crate::rac2).
     let rac2 = disc_source::game(&root) == disc_source::Game::Rac2;
@@ -160,11 +197,50 @@ fn main() -> anyhow::Result<()> {
     println!("{}", fly_cam::CONTROLS);
 
     let mut app = App::new();
+    let mut plugins = DefaultPlugins.build();
+    // The handheld renderer has no Bevy gizmo consumers. Keep the override
+    // so benchmarks and future debug tooling can explicitly restore them.
+    let disable_gizmos = match std::env::var("RC_DISABLE_GIZMOS") {
+        Ok(value) => value == "1",
+        Err(_) => cfg!(all(feature = "vertex-data-textures", target_arch = "aarch64", target_os = "linux")),
+    };
+    if disable_gizmos {
+        println!("experimental: Bevy debug gizmo plugins disabled");
+        plugins = plugins.disable::<bevy::gizmos::GizmoPlugin>()
+            .disable::<bevy::gizmos_render::GizmoRenderPlugin>();
+    }
+    let trim_postprocess = match std::env::var("RC_TRIM_UNUSED_POSTPROCESS") {
+        Ok(value) => value == "1",
+        Err(_) => cfg!(all(feature = "vertex-data-textures", target_arch = "aarch64", target_os = "linux")),
+    };
+    if trim_postprocess {
+        // ReRAC supplies its own post effects and original-AA pass. Retain
+        // writeback for shared-camera MSAA and runtime AA changes.
+        plugins = plugins.disable::<bevy::post_process::PostProcessPlugin>()
+            .disable::<bevy::anti_alias::AntiAliasPlugin>()
+            .add_after::<bevy::core_pipeline::CorePipelinePlugin>(
+                bevy::post_process::msaa_writeback::MsaaWritebackPlugin);
+        println!("experimental: unused Bevy postprocess disabled; MSAA writeback retained");
+    }
+    if std::env::var("RC_TRIM_UNUSED_SCENE_PLUGINS").as_deref() == Ok("1") {
+        // ReRAC loads its own levels and animation; keep PBR but skip its
+        // GLTF integration when GLTF's handler resource is not registered.
+        plugins = plugins.disable::<bevy::animation::AnimationPlugin>()
+            .disable::<bevy::gltf::GltfPlugin>()
+            .disable::<bevy::scene::ScenePlugin>()
+            .disable::<bevy::world_serialization::WorldSerializationPlugin>()
+            .set(bevy::pbr::PbrPlugin { gltf_enable_standard_materials: false, ..default() });
+        println!("experimental: unused Bevy animation and scene plugins disabled");
+    }
+    // Audio-off validation must not open an output device or load ALSA plugins.
+    if !audio_out::enabled() { plugins = plugins.disable::<bevy::audio::AudioPlugin>(); }
     app.add_plugins(
-        DefaultPlugins
+        plugins
+            .add_before::<RenderPlugin>(render_compat::NativeRenderPlugin)
+            .disable::<RenderPlugin>()
             .set(WindowPlugin {
                 // 4:3, as the TV showed the 512x416 GS draw buffer (crate::display; docs/plan/render_pipeline.md).
-                primary_window: Some(Window { title: "ReRAC".into(), resolution: (1024u32, 768u32).into(), ..default() }),
+                primary_window: Some(Window { title: "ReRAC".into(), resolution: (initial_window_size.x, initial_window_size.y).into(), ..default() }),
                 ..default()
             })
             .set(AssetPlugin { file_path: asset_dir(), ..default() })
@@ -181,11 +257,13 @@ fn main() -> anyhow::Result<()> {
     )
     // The game frame every camera renders into and its presentation in the window (before anything spawns a camera,
     // and before the capture, which captures the frame).
+    .add_plugins(render_compat::RenderCompatPlugin)
     .add_plugins(display::DisplayPlugin)
     // Frame-exact ticks / capture and the deterministic phase order, before anything spawns a camera.
     .add_plugins(determinism::DeterminismPlugin)
     // One game tick per drawn frame, at most 60 frames a second (crate::frame_pace).
     .add_plugins(frame_pace::FramePacePlugin)
+    .add_plugins(performance::PerformancePlugin)
     .add_plugins(no_clusters::NoClustersPlugin)
     .add_plugins(graphics::GraphicsPlugin)
     .add_plugins(draw_stats::DrawStatsPlugin)
@@ -195,6 +273,8 @@ fn main() -> anyhow::Result<()> {
     .add_plugins(occlusion::OcclusionPlugin)
     .add_plugins(tfrag_lod::TfragLodPlugin)
     .add_plugins(moby_render::MobyRenderPlugin)
+    .add_plugins(moby_prewarm::MobyPrewarmPlugin)
+    .add_plugins(shader_cache::ShaderCachePlugin)
     .add_plugins(moby_spawn::MobySpawnPlugin)
     .add_plugins(moby_attach::MobyAttachPlugin)
     // The moby shadows: the game's shadow rules and a native shadow-volume pass (crate::shadow_render).
@@ -243,13 +323,27 @@ fn main() -> anyhow::Result<()> {
     .insert_resource(ClearColor(Color::srgb_u8(bg[0], bg[1], bg[2])))
     .insert_resource(Level(level))
     // The runtime level change and the level start's schedules (crate::level_switch), planet travel (crate::travel_render).
-    .add_plugins(level_switch::LevelSwitchPlugin)
+    .add_plugins((level_switch::LevelSwitchPlugin, handheld_suite::SuitePlugin))
     .add_plugins(travel_render::TravelPlugin)
     .add_plugins(flight_render::FlightRenderPlugin)
     .add_plugins(title_world::TitleWorldPlugin)
     .add_systems(Startup, setup_camera)
-    .add_systems(level_switch::LevelStartup, setup)
+    .add_systems(level_switch::LevelStartup, setup.run_if(crate::level_switch::build_boot_world))
     .add_systems(Update, report_fps);
+    if disable_gizmos {
+        // LightPlugin independently registers its own gizmo group, whose
+        // maintenance system still needs the asset resource to exist.
+        use bevy::asset::AssetApp;
+        app.init_asset::<bevy::gizmos::GizmoAsset>();
+    }
+    if std::env::var("RC_TRIM_UNUSED_TEXT").as_deref() == Ok("1")
+        && std::env::var("RC_WHOLE_SYSTEM_TIMINGS").as_deref() != Ok("1") {
+        trim_unused_text(&mut app);
+    }
+    #[cfg(feature = "vertex-data-textures")]
+    app.add_plugins(world_indices::WorldIndicesPlugin);
+    #[cfg(feature = "vertex-data-textures")]
+    disable_unused_picking(&mut app);
     if rac2 && rac2::requested() { app.add_plugins(rac2::FrontEndPlugin::new(&root)?); }
     if rac2 { app.add_plugins(rac2_play::Rac2PlayPlugin); }
     // RC_RENDER_DIAG=1: Bevy's per-pass render timings (CPU only on Metal) and the views rendered, logged every 5 s.
@@ -258,18 +352,94 @@ fn main() -> anyhow::Result<()> {
             bevy::render::diagnostic::RenderDiagnosticsPlugin,
             bevy::diagnostic::LogDiagnosticsPlugin { wait_duration: std::time::Duration::from_secs(5), ..default() },
         ));
+        app.add_systems(level_switch::LevelPostStartup, report_startup_assets);
+        app.add_systems(Last, ecs_memory::main_world);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        app.add_systems(Last, report_allocator);
         if let Some(r) = app.get_sub_app_mut(bevy::render::RenderApp) {
             r.add_systems(bevy::render::Render, count_views.in_set(bevy::render::RenderSystems::Cleanup));
+            r.add_systems(bevy::render::Render, ecs_memory::render_world.in_set(bevy::render::RenderSystems::Cleanup));
         }
     }
 
-    if let Some(path) = std::env::var_os("RC_SCREENSHOT").filter(|_| determinism::screenshot_frame().is_none()) {
+    if let Some(path) = std::env::var_os("RC_SCREENSHOT").filter(|_| determinism::screenshot_frame().is_none() && !performance::enabled()) {
         let secs = std::env::var("RC_SCREENSHOT_DELAY").ok().and_then(|s| s.parse().ok()).unwrap_or(3.0);
         app.insert_resource(ScreenshotRequest { path: path.into(), delay: Duration::from_secs_f32(secs), min_frames: 30 })
             .add_systems(Update, take_screenshot);
     }
-    app.run();
-    Ok(())
+    // Last main plugin; its render sub-app plugin wraps systems after all
+    // render sub-app finish hooks have registered their systems.
+    app.add_plugins(performance::WholeSystemTimingPlugin);
+    // Preserve Bevy's error status for the launcher and lab controller.
+    Ok(app.run())
+}
+
+// ReRAC draws its text with its own glyph renderer. This opt-in local screen
+// retains Bevy's text assets/resources and all non-text UI and input systems.
+fn trim_unused_text(app: &mut App) {
+    use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
+    app.world_mut().schedule_scope(PostUpdate, |world, schedule| {
+        let removed: usize = [
+            schedule.remove_systems_in_set(bevy::text::load_font_assets_into_font_collection, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::text::detect_text_needs_rerender, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::text::apply_text_edits, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::sprite::update_text2d_layout, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::sprite::calculate_bounds_text2d, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::measure_text_system, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::text_system, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::update_editable_text_content_size, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::update_editable_text_styles, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::update_editable_text_layout, world, RemoveSystemsOnly),
+            schedule.remove_systems_in_set(bevy::ui::widget::scroll_editable_text, world, RemoveSystemsOnly),
+        ].into_iter().map(|r| r.expect("remove unused Bevy text system")).sum();
+        println!("experimental: removed {removed} unused Bevy text systems");
+    });
+}
+
+/// Gameplay, menus and the fly camera read raw keyboard, mouse and gamepad
+/// input. No ReRAC system consumes Bevy pointer hits or interactions, so the
+/// picking backends need not scan UI and sprite entities each frame.
+#[cfg(feature = "vertex-data-textures")]
+fn disable_unused_picking(app: &mut App) {
+    app.world_mut().resource_mut::<bevy::picking::PickingSettings>().is_enabled = false;
+    let mut input = app.world_mut().resource_mut::<bevy::picking::input::PointerInputSettings>();
+    input.is_mouse_enabled = false;
+    input.is_touch_enabled = false;
+    app.configure_sets(PreUpdate, bevy::picking::PickingSystems::Backend.run_if(|| false));
+    println!("picking: unused pointer processing and UI/sprite backends disabled; raw controls active");
+}
+
+fn report_startup_assets(
+    level: Res<Level>,
+    images: Res<Assets<Image>>,
+    meshes: Res<Assets<Mesh>>,
+    buffers: Res<Assets<crate::render_data::ShaderBuffer>>,
+) {
+    let image_bytes: usize = images.iter().map(|(_, image)| image.data.as_ref().map_or(0, Vec::len)).sum();
+    let vertex_bytes: usize = meshes.iter().map(|(_, mesh)| mesh.try_attributes().map_or(0, |attributes| attributes.map(|(_, values)| values.get_bytes().len()).sum::<usize>())).sum();
+    let buffer_bytes: usize = buffers.iter().map(|(_, buffer)| buffer.data.as_ref().map_or(0, Vec::len)).sum();
+    let (lumps, lump_bytes, cache_only) = rc_data::global().residency();
+    println!("startup CPU assets: {} images / {image_bytes} image bytes; {} meshes / {vertex_bytes} vertex-attribute bytes; {} shader data assets / {buffer_bytes} bytes (main world only; excludes retained level data, indices, staging and driver)", images.len(), meshes.len(), buffers.len());
+    println!("startup lump cache: {lumps} entries, {lump_bytes} payload bytes, {cache_only} bytes held only by the cache");
+    let animations: usize = level.0.mobys.anim.iter().map(rc_formats::moby_anim::MobyAnimClass::retained_bytes).sum();
+    let decoded_textures: usize = level.0.textures.iter().map(|texture| texture.texture.rgba.capacity()).sum();
+    println!("startup retained level vectors: {animations} reachable animation bytes (shared keys counted per class); {decoded_textures} decoded base texture bytes (excludes other level vectors and mip chains)");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn report_allocator(mut previous: Local<Option<std::time::Instant>>, play: Option<Res<gameplay::Play>>) {
+    if previous.is_some_and(|when| when.elapsed().as_secs() < 5) { return; }
+    // glibc's thread-safe observation takes no pointers and changes no policy.
+    // These allocator fields are not RSS, total live Rust data or GPU memory.
+    let usage = unsafe { libc::mallinfo2() };
+    println!("glibc allocator bytes: arena {}, used {}, free {}, mmap {}, releasable top {} (allocator counters; excludes non-malloc mappings and opaque driver allocations)", usage.arena, usage.uordblks, usage.fordblks, usage.hblkhd, usage.keepcost);
+    if let Some(play) = play {
+        let bytes: usize = play.classes.classes.values().filter_map(|(_, animation)| animation.as_ref()).map(rc_formats::moby_anim::MobyAnimClass::retained_bytes).sum();
+        println!("scheduler animation vectors: {bytes} reachable bytes in {} classes (shared keys counted per class; excludes other holders and allocator metadata)", play.classes.classes.len());
+    } else {
+        println!("scheduler animation vectors: unavailable before Play initialisation");
+    }
+    *previous = Some(std::time::Instant::now());
 }
 
 fn ms(d: Duration) -> f64 { d.as_secs_f64() * 1e3 }
@@ -294,7 +464,7 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TfragMaterial>>,
-    mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
+    mut buffers: ResMut<Assets<crate::render_data::ShaderBuffer>>,
 ) {
     let level = &level.0;
     let s = tfrag_render::spawn_tfrags(&mut commands, level, &mut meshes, &mut images, &mut materials, &mut buffers);
@@ -351,13 +521,17 @@ fn count_views(views: Query<&bevy::render::view::ExtractedView>, mut n: Local<u3
 }
 
 /// Drawn frames per second over 5 s of wall-clock time (the game clock advances by whole ticks: crate::frame_pace).
-fn report_fps(mut acc: Local<Option<(std::time::Instant, u32)>>) {
+fn report_fps(mut acc: Local<Option<(std::time::Instant, u32)>>, mut updates: Local<u64>) {
+    *updates += 1;
     let now = std::time::Instant::now();
     let (start, n) = acc.get_or_insert((now, 0));
     *n += 1;
     let t = (now - *start).as_secs_f32();
     if t >= 5.0 {
         println!("fps: {:.1}", *n as f32 / t);
+        if std::env::var("RC_RENDER_DIAG").as_deref() == Ok("1") {
+            println!("render progress: {} main updates", *updates);
+        }
         *acc = Some((now, 0));
     }
 }

@@ -50,6 +50,8 @@
 //!   GS mip rule `round(log2(z / 32) + K)` per pixel with the block's TEX1 K, and its CLAMP wrap (one ad-gif
 //!   state per class texture slot on every retail class).
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::gs_state::{self, AlphaRange, GsPass};
 use crate::level_load::LoadedLevel;
 use crate::pre_shadow::WorldDrawOrder;
@@ -62,9 +64,9 @@ use bevy::mesh::{Indices, MeshTag, MeshVertexAttribute, MeshVertexBufferLayoutRe
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
+    Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::shrub::{self, LevelShrubClass, ShrubInstance};
 use rc_formats::shrub_light::{instance_centre, vu1_colour_address, vu1_palette_base, vu1_shrub_data, Vu1ShrubData, PALETTE};
@@ -73,6 +75,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const SHADER_PATH: &str = "shaders/shrub.wgsl";
+#[cfg(feature = "vertex-data-textures")]
+mod baked;
 
 /// Global shrub draw-distance cap: the level loader stores 0x43fa0000 (500.0) at `gp-0x675c` (0x1604a4),
 /// which `ShrubProc` `pminw`s every instance distance with (other writers: 40.0 / 500.0 in level01
@@ -81,8 +85,30 @@ pub const DRAW_DISTANCE_CAP: f32 = 500.0;
 /// The loader's minimum draw distance (`0x41800000`).
 pub const DRAW_DISTANCE_MIN: f32 = 16.0;
 
+/// The shrub category includes structural props. These audited classes supply
+/// walkable grates and obstacle-course fences, with collision baked into the level. Keep them
+/// when omitting foliage; ordinary floor overlays still have visible terrain
+/// beneath them and remain optional. See docs/plan/structural-shrub-audit-2026-11-13.md.
+pub(crate) fn draw_shrub_class(level: u32, class: &LevelShrubClass, omit_decorative: bool) -> bool {
+    class.class.header.mode_bits & 1 == 0
+        && (!omit_decorative || matches!((level, class.o_class),
+            (3, 218)  // Kerwan: train-approach grates.
+            | (7, 236 | 237) // Umbris: barbed-wire fence posts and wire.
+            | (10, 554))) // Orxon: circular platform grates.
+}
+
+fn shrub_meshes_enabled(level: &LoadedLevel) -> bool {
+    let omit = std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1");
+    level.shrubs.class_of.iter().flatten().any(|&ci|
+        draw_shrub_class(level.particles.level, &level.shrubs.classes[ci], omit))
+}
+
 /// Per vertex: the palette entry VU1 reads the colour from | TEX1 K (s12, 1/16 units) << 20.
 pub const ATTRIBUTE_SHRUB_INFO: MeshVertexAttribute = MeshVertexAttribute::new("ShrubInfo", 0x5348_5242, VertexFormat::Uint32);
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_SHRUB_TEXTURE: MeshVertexAttribute = MeshVertexAttribute::new("ShrubTexture", 0x5348_5254, VertexFormat::Uint32);
+#[cfg(feature = "vertex-data-textures")]
+const ATTRIBUTE_SHRUB_BAKED: MeshVertexAttribute = MeshVertexAttribute::new("ShrubBaked", 0x5348_5243, VertexFormat::Uint32x4);
 
 /// Shrub classes, instances and their lit palettes after load.
 pub struct LevelShrubs {
@@ -167,28 +193,42 @@ pub struct ShrubParams {
 }
 
 /// Shrub material: texture × palette colour (GS MODULATE), per-instance fog and alpha, per-instance data in storage.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(GsPass)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
+#[cfg_attr(not(feature = "vertex-data-textures"), bind_group_data(GsPass))]
 pub struct ShrubMaterial {
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
-    #[storage(2, read_only)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(2, read_only))]
     /// The shared fog buffer (crate::game_camera::fog_buffer).
-    pub fog: Handle<bevy::render::storage::ShaderBuffer>,
-    #[uniform(3)]
+    pub fog: Handle<crate::render_data::ShaderBuffer>,
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub params: ShrubParams,
     /// One `ShrubInst` per gameplay instance (see shrub.wgsl), indexed by `MeshTag`.
-    #[storage(4, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(4, read_only, visibility(vertex)))]
     pub instances: Handle<ShaderBuffer>,
     /// The per-frame buffer ([`ShrubSway`]): one `vec2<f32>` wind shear `(sx, sy)` per gameplay instance (rewritten
     /// every frame by `update_sway`), then one `vec2` per instance whose x holds its point-light nibble list (u32 bits),
     /// then the point-light bank (8 × 4 `vec2`; crate::world_lights).
-    #[storage(5, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(5, read_only, visibility(vertex)))]
     pub sway: Handle<ShaderBuffer>,
     /// This draw's GS state (crate::gs_state).
     pub pass: GsPass,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(ShrubMaterial, ShrubMaterialTextureBindings, GsPass, |material: &ShrubMaterial| GsPass::from(material),
+    {
+        #[texture(0, dimension = "2d_array")] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(3)] params: ShrubParams,
+    },
+    {
+        4 => instances: bevy::render::render_resource::ShaderStages::VERTEX,
+        5 => sway: bevy::render::render_resource::ShaderStages::VERTEX,
+    },
+    { 2 => fog: bevy::render::render_resource::ShaderStages::VERTEX_FRAGMENT }
+);
 
 impl From<&ShrubMaterial> for GsPass {
     fn from(m: &ShrubMaterial) -> Self { m.pass }
@@ -205,13 +245,25 @@ impl Material for ShrubMaterial {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         key.bind_group_data.specialize_world(descriptor);
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+        let attributes = vec![
             Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
             Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
             ATTRIBUTE_SHRUB_INFO.at_shader_location(2),
-        ])?];
+        ];
+        #[cfg(feature = "vertex-data-textures")]
+        let attributes = {
+            let mut attributes = attributes;
+            attributes.push(ATTRIBUTE_SHRUB_TEXTURE.at_shader_location(3));
+            if layout.0.contains(ATTRIBUTE_SHRUB_BAKED) {
+                descriptor.vertex.shader_defs.push("RERAC_BAKED_SHRUB".into());
+                attributes.push(ATTRIBUTE_SHRUB_BAKED.at_shader_location(4));
+            }
+            attributes
+        };
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
         Ok(())
     }
 }
@@ -222,10 +274,12 @@ impl Plugin for ShrubRenderPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<ShrubMaterial>::default())
             .add_plugins(crate::shrub_billboard::ShrubBillboardPlugin)
-            .add_systems(crate::level_switch::LevelStartup, spawn_system)
+            .add_systems(crate::level_switch::LevelStartup, spawn_system.run_if(crate::level_switch::build_boot_world))
             .add_systems(crate::level_switch::LevelUnload, crate::level_switch::remove::<ShrubSway>)
             .add_systems(Update, cull_system)
             .add_systems(PostUpdate, update_sway);
+        #[cfg(feature = "vertex-data-textures")]
+        app.add_systems(Update, baked::cull);
     }
 }
 
@@ -233,7 +287,7 @@ impl Plugin for ShrubRenderPlugin {
 /// pipeline (hundreds of instances sit beyond their 32-unit draw distance from any view). Conservative by
 /// `CULL_MARGIN`; the vertex shader applies the exact rules to whatever stays visible.
 #[derive(Component, Clone, Copy)]
-struct ShrubCull {
+pub(crate) struct ShrubCull {
     centre: Vec3,
     d: f32,
     f: f32,
@@ -247,9 +301,11 @@ const CULL_MARGIN: f32 = 2.0;
 /// F' = F × scale, or −1 (no billboard: the mesh fades over D's last 8 units) when F' comes within 24 units of D.
 /// shrub.wgsl and shrub_billboard.wgsl apply the same rule.
 pub fn detail_fade(f: f32, d: f32, scale: f32) -> f32 {
-    if f <= 0.0 || scale <= 1.0 { return f; }
-    let fs = f * scale;
-    if fs >= d - 24.0 { -1.0 } else { fs }
+    if f <= 0.0 || scale == 1.0 { return f; }
+    // The billboard stores F as an integer. Match that quantization in the
+    // mesh and CPU culler, including reduced detail's half distances.
+    let fs = (f * scale).trunc();
+    if scale > 1.0 && fs >= d - 24.0 { -1.0 } else { fs }
 }
 
 fn cull_system(
@@ -261,17 +317,22 @@ fn cull_system(
     let (eye, fwd) = (cam.translation, *cam.forward());
     let scale = gfx.detail.lod_scale();
     for (c, mut vis) in &mut q {
-        let z = (c.centre - eye).dot(fwd);
-        let mut show = z <= c.d + CULL_MARGIN;
-        let f = detail_fade(c.f, c.d, scale);
-        if f >= 0.0 {
-            show &= z < f + 8.0 + CULL_MARGIN;
-            if c.variant == 2 { show &= z > f - CULL_MARGIN; }
-        } else if c.variant == 2 {
-            show &= z > c.d - 8.0 - CULL_MARGIN;
-        }
+        let show = should_show(c, eye, fwd, scale);
         vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
     }
+}
+
+pub(crate) fn should_show(c: &ShrubCull, eye: Vec3, fwd: Vec3, scale: f32) -> bool {
+    let z = (c.centre - eye).dot(fwd);
+    let mut show = z <= c.d + CULL_MARGIN;
+    let f = detail_fade(c.f, c.d, scale);
+    if f >= 0.0 {
+        show &= z < f + 8.0 + CULL_MARGIN;
+        if c.variant == 2 { show &= z > f - CULL_MARGIN; }
+    } else if c.variant == 2 {
+        show &= z > c.d - 8.0 - CULL_MARGIN;
+    }
+    show
 }
 
 /// CLAMP_1 wrap state of a shrub ad-gif (`data_lo` = WMS, `data_hi` = WMT; 0 repeat / 1 clamp).
@@ -304,6 +365,7 @@ struct Part {
     skey: SamplerKey,
     mesh: Handle<Mesh>,
     triangles: usize,
+    atlas_alpha: Option<AlphaRange>,
 }
 
 #[derive(Default)]
@@ -331,9 +393,13 @@ struct Stats {
     build: Duration,
 }
 
-fn build_parts(c: &LevelShrubClass, meshes: &mut Assets<Mesh>, st: &mut Stats) -> Vec<Part> {
+fn build_parts(c: &LevelShrubClass, meshes: &mut Assets<Mesh>, st: &mut Stats, atlas: Option<&crate::world_atlas::WorldAtlas>) -> Vec<Part> {
     #[derive(Default)]
-    struct B { pos: Vec<[f32; 3]>, uv: Vec<[f32; 2]>, info: Vec<u32>, idx: Vec<u32>, remap: HashMap<(usize, u16, u32), u32>, tris: usize }
+    struct B {
+        pos: Vec<[f32; 3]>, uv: Vec<[f32; 2]>, info: Vec<u32>, idx: Vec<u32>, remap: HashMap<(usize, u16, u32), u32>, tris: usize,
+        #[cfg(feature = "vertex-data-textures")]
+        meta: Vec<u32>,
+    }
     // Texture slot → (wrap, TEX1 K as s12) of the ad-gif block that selects it. The GS state carries across
     // packets, but on every retail class all blocks naming one slot agree on TEX1 and CLAMP, so the slot is the key.
     let mut state: HashMap<i32, (SamplerKey, u32)> = HashMap::new();
@@ -374,15 +440,35 @@ fn build_parts(c: &LevelShrubClass, meshes: &mut Assets<Mesh>, st: &mut Stats) -
             }
         }
     }
+    let atlas_alpha = atlas.map(|atlas| AlphaRange::of(by_key.keys().flat_map(|(texture, _)| {
+        let alpha = atlas.entries[texture].alpha;
+        [alpha.min, alpha.max]
+    })));
+    let by_key = if let Some(_atlas) = atlas {
+        let mut all = B::default();
+        for ((_texture, _skey), b) in by_key {
+            let base = all.pos.len() as u32;
+            #[cfg(feature = "vertex-data-textures")]
+            all.meta.extend(std::iter::repeat_n(_atlas.entries[&_texture].bits
+                | u32::from(_skey.clamp_s) << 8 | u32::from(_skey.clamp_t) << 9, b.pos.len()));
+            all.pos.extend(b.pos); all.uv.extend(b.uv); all.info.extend(b.info);
+            all.idx.extend(b.idx.into_iter().map(|index| index + base)); all.tris += b.tris;
+        }
+        BTreeMap::from([((usize::MAX, SamplerKey { clamp_s: false, clamp_t: false }), all)])
+    } else { by_key };
     by_key
         .into_iter()
         .map(|((texture, skey), b)| {
+            #[cfg(feature = "vertex-data-textures")]
+            let metadata = if atlas.is_some() { b.meta } else { vec![0; b.pos.len()] };
             let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, b.pos)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, b.uv)
                 .with_inserted_attribute(ATTRIBUTE_SHRUB_INFO, VertexAttributeValues::Uint32(b.info))
                 .with_inserted_indices(Indices::U32(b.idx));
-            Part { texture, skey, mesh: meshes.add(mesh), triangles: b.tris }
+            #[cfg(feature = "vertex-data-textures")]
+            let mesh = mesh.with_inserted_attribute(ATTRIBUTE_SHRUB_TEXTURE, VertexAttributeValues::Uint32(metadata));
+            Part { texture, skey, mesh: meshes.add(mesh), triangles: b.tris, atlas_alpha }
         })
         .collect()
 }
@@ -425,8 +511,8 @@ fn spawn_system(
     mut materials: ResMut<Assets<ShrubMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
-    // `RC_NO_SHRUBS=1`: draw no shrubs (for comparisons).
-    if std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1") { return; }
+    // `RC_NO_SHRUBS=1`: omit decorative shrubs, preserving known structural surfaces.
+    if !shrub_meshes_enabled(&level.0) { return; }
     let (s, sway) = spawn_shrubs(&mut commands, &level.0, &mut meshes, &mut images, &mut materials, &mut buffers);
     let t = &level.0.shrubs;
     println!(
@@ -537,6 +623,7 @@ pub(crate) fn spawn_shrubs_layered(
     buffers: &mut Assets<ShaderBuffer>,
     layer: &bevy::camera::visibility::RenderLayers,
 ) -> usize {
+    if !shrub_meshes_enabled(level) { return 0; }
     let (s, sway) = spawn_shrubs_on(commands, level, meshes, images, materials, buffers, Some(layer));
     commands.insert_resource(sway);
     s.entities
@@ -556,11 +643,25 @@ fn spawn_shrubs_on(
     let mut st = Stats::default();
 
     // In class order (asset ids follow it).
-    let used: BTreeSet<usize> = shrubs.class_of.iter().flatten().copied().filter(|&ci| shrubs.classes[ci].class.header.mode_bits & 1 == 0).collect();
+    let omit = std::env::var("RC_NO_SHRUBS").is_ok_and(|v| v.trim() == "1");
+    let used: BTreeSet<usize> = shrubs.class_of.iter().flatten().copied().filter(|&ci|
+        draw_shrub_class(level.particles.level, &shrubs.classes[ci], omit)).collect();
     st.classes_used = used.len();
+    let mut textures = BTreeSet::new();
+    for &ci in &used {
+        let class = &shrubs.classes[ci];
+        textures.extend(class.class.packets.iter().flat_map(|packet| &packet.draws)
+            .filter_map(|draw| class.texture_table_index(draw.texture as u16)));
+    }
+    let complete = textures.iter().all(|texture| shrubs.mips.contains_key(texture));
+    let atlas = if cfg!(feature = "vertex-data-textures") && complete
+        && std::env::var("RC_SHRUB_ATLAS").as_deref() != Ok("0") {
+        crate::world_atlas::build_refs(textures.iter().map(|texture|
+            (*texture, shrubs.mips[texture].as_slice())), images)
+    } else { None };
     let mut parts: HashMap<usize, Vec<Part>> = HashMap::new();
     for &ci in &used {
-        let p = build_parts(&shrubs.classes[ci], meshes, &mut st);
+        let p = build_parts(&shrubs.classes[ci], meshes, &mut st, atlas.as_ref());
         st.meshes += p.len();
         parts.insert(ci, p);
     }
@@ -594,13 +695,24 @@ fn spawn_shrubs_on(
     let sway_buffer = buffers.add(ShaderBuffer::new(&data, RenderAssetUsages::default()));
     let mut sway = ShrubSway { enabled: sway_enabled(), buffer: sway_buffer.clone(), len: n, instances: Vec::new(), last_tick: None, data };
 
-    let fallback = images.add(Image::new_fill(
+    #[cfg(feature = "vertex-data-textures")]
+    if let Some(atlas) = atlas.as_ref().filter(|_| std::env::var("RC_SHRUB_BAKED").as_deref() != Ok("0")) {
+        baked::spawn(commands, level, &parts, &models, &culls, meshes, materials,
+            atlas, &inst_buffer, &mut sway, layer, &mut st);
+        st.build = t0.elapsed();
+        return (st, sway);
+    }
+
+    let fallback_image = Image::new_fill(
         Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
         TextureDimension::D2,
         &[255, 0, 255, 0x80],
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
-    ));
+    );
+    #[cfg(feature = "vertex-data-textures")]
+    let fallback_image = { let mut image = fallback_image; crate::world_atlas::array_view(&mut image); image };
+    let fallback = images.add(fallback_image);
     let mut image_cache: HashMap<(usize, SamplerKey), (Handle<Image>, AlphaRange, u32)> = HashMap::new();
     let mut image_for = |tex: usize, skey: SamplerKey, images: &mut Assets<Image>| {
         image_cache
@@ -608,6 +720,8 @@ fn spawn_shrubs_on(
             .or_insert_with(|| match shrubs.mips.get(&tex) {
                 Some(levels) => {
                     let (img, range) = mip_image(levels, skey.descriptor());
+                    #[cfg(feature = "vertex-data-textures")]
+                    let img = { let mut image = img; crate::world_atlas::array_view(&mut image); image };
                     (images.add(img), range, levels.len() as u32 - 1)
                 }
                 None => {
@@ -626,7 +740,7 @@ fn spawn_shrubs_on(
     for (ii, inst) in shrubs.instances.iter().enumerate() {
         let Some(ci) = shrubs.class_of[ii] else { st.no_class += 1; continue };
         let c = &shrubs.classes[ci];
-        if c.class.header.mode_bits & 1 != 0 { st.skipped_class += 1; continue; }
+        let Some(class_parts) = parts.get(&ci) else { st.skipped_class += 1; continue; };
         if let Some(f) = billboard_f(c) {
             if f == 0.0 { st.billboard_only += 1; continue; }
             st.billboard_mesh += 1;
@@ -646,9 +760,11 @@ fn spawn_shrubs_on(
         // The lean moves the top by up to ~0.1 of the height outside the mesh AABB: no Bevy frustum test.
         let swayed = mode != 0 && sway.enabled;
         if swayed && exact { st.sway_sheared += 1; }
-        for (pi, part) in parts[&ci].iter().enumerate() {
+        for (pi, part) in class_parts.iter().enumerate() {
             st.triangles += part.triangles;
-            let (image, texel_alpha, mxl) = image_for(part.texture, part.skey, images);
+            let (image, texel_alpha, mxl) = if let Some(atlas) = &atlas {
+                (atlas.image.clone(), part.atlas_alpha.unwrap(), 7)
+            } else { image_for(part.texture, part.skey, images) };
             let lists = [
                 (1u8, gs_state::draws(gs_state::AREF_SHRUB_OPAQUE, texel_alpha, AlphaRange::OPAQUE)),
                 (2u8, gs_state::draws(gs_state::AREF_SHRUB_FADING, texel_alpha, fading)),
@@ -688,7 +804,7 @@ fn spawn_shrubs_on(
         }
     }
     st.draw_batches = batches.len();
-    st.images = image_cache.len();
+    st.images = image_cache.len() + usize::from(atlas.is_some());
     st.blended_materials = mats.keys().filter(|k| k.3 != GsPass::Opaque).count();
     st.build = t0.elapsed();
     (st, sway)

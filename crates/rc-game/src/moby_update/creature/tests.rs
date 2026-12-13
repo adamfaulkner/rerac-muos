@@ -148,6 +148,31 @@ impl Sim {
 }
 
 #[test]
+fn target_candidates_follow_creation_class_changes_and_live_state() {
+    let mut s = Sim::new(577, [120.0, 120.0, 10.0], critter_pvars(), [150.0, 150.0, 10.0]);
+    let mut w = World::new(&mut s.table, &s.hero, &mut s.rng, &s.classes, &mut s.svc, 1);
+    assert_eq!(target::acquire(&w, 1, 20.0).moby, Some(0)); // populate the empty index
+
+    let a = w.create_moby(target::DECOY_STATE3[0]).unwrap();
+    w.mm(a).position = [123.0, 120.0, 10.0, 0.0];
+    w.mm(a).state = 3;
+    assert_eq!(target::acquire(&w, 1, 20.0).moby, Some(a));
+    w.mm(a).state = 1;
+    assert_eq!(target::acquire(&w, 1, 20.0).moby, Some(0));
+    w.mm(a).state = 3;
+
+    let b = w.create_moby(13).unwrap();
+    w.mm(b).position = [121.0, 120.0, 10.0, 0.0];
+    w.mm(b).cmd = 1;
+    crate::moby_update::class_swap::swap(&mut w, b, target::DECOY_CMD);
+    assert_eq!(target::acquire(&w, 1, 20.0).moby, Some(b));
+    w.mm(b).cmd = 0;
+    assert_eq!(target::acquire(&w, 1, 20.0).moby, Some(a));
+    w.delete_moby(a);
+    assert_eq!(target::acquire(&w, 1, 20.0).moby, Some(0));
+}
+
+#[test]
 fn critter_hovers_with_three_draws_per_pick() {
     // Ratchet far away: the hoverer lifts 6 at init (1 draw: the mirror), then picks a hover spot every 120 ticks.
     let mut s = Sim::new(577, [120.0, 120.0, 10.0], critter_pvars(), [150.0, 150.0, 10.0]);

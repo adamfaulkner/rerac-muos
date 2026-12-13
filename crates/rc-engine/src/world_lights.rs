@@ -24,7 +24,7 @@
 
 use crate::tfrag_render::game_to_bevy;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_game::point_lights::{PointLights, WorldLightLists, WorldSpheres};
 
 /// Bytes per slot of the bank.
@@ -115,6 +115,7 @@ fn update(
     ties: Option<ResMut<crate::tie_lod::TieLodState>>,
     shrubs: Option<ResMut<crate::shrub_render::ShrubSway>>,
 ) {
+    let _system_time = crate::performance::system_scope("world_lights.update");
     // A runtime level change (crate::level_switch): the new level's lights.
     if generation.is_changed() { *state = None; }
     let w = state.get_or_insert_with(|| setup(&level, &assets));

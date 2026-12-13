@@ -149,8 +149,15 @@ pub fn fast_arctan(a: Pf, b: Pf) -> Pf {
     let d = f1 - f2;
     if !d.sign() { f1 = b.abs(); f2 = a.abs(); }
     if f2 <= Pf::ZERO { return Pf::ZERO; }
-    let x = (f1 - f2) / (f1 + f2);
     let i = (d.sign() as usize) | (b.sign() as usize) << 1 | (a.sign() as usize) << 2;
+    if f1.is_zero() {
+        // An axis-aligned vector has x = -1 in the polynomial. Preserve each
+        // octant's exact endpoint, including the residual on the positive x axis.
+        const AXIS: [u32; 8] = [0x3440_0000, 0x3fc9_0fd9, 0xb440_0000, 0xbfc9_0fd9,
+            0x4049_0fda, 0x3fc9_0fdc, 0xc049_0fda, 0xbfc9_0fdc];
+        return Pf::b(AXIS[i]);
+    }
+    let x = (f1 - f2) / (f1 + f2);
     let (k, o) = (Pf(T[i].0), Pf(T[i].1));
     // vf1 = (x, x, x, x) (`qmtc2`, `vaddx.yz vf0`, `vmulx.w vf0`: every lane exactly x), then
     // vf1 = (x, x·x², x·x⁴, (x·x⁴)·x²) and vf2 = vf1·x⁸ with x² = x·x, x⁴ = x²·x², x⁸ = x⁴·x⁴.

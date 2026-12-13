@@ -4,7 +4,7 @@
 // Zero / Src): the game's `0.75·Cd` on the frame buffer's display bytes becomes one linear factor on the sRGB
 // target, within 3/255 of the GS byte (hardware_fidelity_layers.md "Result-level reproductions"). Hard edge,
 // binary: overlapping shadows do not darken twice. With MSAA the count target is multisampled and the resolve
-// runs per sample.
+// runs per sample when the adapter supports sample variables.
 
 #import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
 
@@ -25,7 +25,7 @@ fn inside(pos: vec4<f32>, sample: u32) -> f32 {
 #endif
 }
 
-#ifdef MULTISAMPLED
+#ifdef PER_SAMPLE
 @fragment
 fn darken(in: FullscreenVertexOutput, @builtin(sample_index) s: u32) -> @location(0) vec4<f32> {
     if inside(in.position, s) < 0.5 { discard; }
@@ -37,6 +37,33 @@ fn debug(in: FullscreenVertexOutput, @builtin(sample_index) s: u32) -> @location
     let c = inside(in.position, s);
     if abs(c) < 0.5 { discard; }
     return select(vec4<f32>(0.0, 0.0, 1.0, 1.0), vec4<f32>(1.0, 0.0, 0.0, 1.0), c > 0.0);
+}
+#else
+#ifdef MULTISAMPLED
+// Core GLES 3.1 can read multisample textures without exposing gl_SampleID.
+// Apply the fraction of covered samples as one blend factor for the pixel.
+fn coverage(pos: vec4<f32>) -> vec2<f32> {
+    let samples = u32(#{SHADOW_SAMPLES});
+    var covered = vec2<f32>(0.0);
+    for (var s = 0u; s < samples; s += 1u) {
+        let c = inside(pos, s);
+        covered += vec2<f32>(select(0.0, 1.0, c >= 0.5), select(0.0, 1.0, c <= -0.5));
+    }
+    return covered / f32(samples);
+}
+
+@fragment
+fn darken(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let covered = coverage(in.position).x;
+    if covered == 0.0 { discard; }
+    return vec4<f32>(vec3<f32>(mix(1.0, K, covered)), 1.0);
+}
+
+@fragment
+fn debug(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let covered = coverage(in.position);
+    if all(covered == vec2<f32>(0.0)) { discard; }
+    return vec4<f32>(covered.x, 0.0, covered.y, 1.0);
 }
 #else
 @fragment
@@ -52,4 +79,5 @@ fn debug(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if abs(c) < 0.5 { discard; }
     return select(vec4<f32>(0.0, 0.0, 1.0, 1.0), vec4<f32>(1.0, 0.0, 0.0, 1.0), c > 0.0);
 }
+#endif
 #endif

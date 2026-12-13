@@ -50,7 +50,7 @@ use crate::scene_render::ActiveScene;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::ClearColorConfig;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::level::{ClassEntry, TextureEntry};
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass};
@@ -189,6 +189,7 @@ pub struct Travel {
     hero_hidden: bool,
     /// The world view replaced ([`TRAVEL_LAYER`]).
     blank: bool,
+    suite_blank: bool,
     blanked_now: bool,
     /// The last frame's actor poses and the lump they belong to.
     poses: Vec<ActorPose>,
@@ -199,7 +200,9 @@ pub struct Travel {
 impl Travel {
     /// The transition's black screen replaces the world view ([`TRAVEL_LAYER`], [`view_layers`]): crate::title_world
     /// gives the cameras back to it (until then the title world is the last image the transition's fades darken).
-    pub(crate) fn blanked(&self) -> bool { self.blank }
+    pub(crate) fn blanked(&self) -> bool { self.blank || self.suite_blank }
+
+    pub(crate) fn set_suite_blank(&mut self, blank: bool) { self.suite_blank = blank; }
 
     /// The fog of a running level transition (`DoSpaceTransition`), whose loops never run `UpdateFog`: its own block
     /// for the cards and movies, the reset view context's for the flight; None outside a transition (the level's).
@@ -213,6 +216,13 @@ impl Travel {
 #[derive(Component)]
 pub(crate) struct TravelHidden;
 
+/// Outgoing gameplay meshes are retired at frame end while flight retains Play.
+/// Do not queue PostUpdate writes through their cached entity IDs in that interval.
+/// Flight's own actor renderer deliberately does not use this condition.
+pub(crate) fn world_uploads_enabled(travel: Option<Res<Travel>>) -> bool {
+    travel.is_none_or(|travel| !travel.blanked())
+}
+
 pub struct TravelPlugin;
 
 impl Plugin for TravelPlugin {
@@ -224,8 +234,37 @@ impl Plugin for TravelPlugin {
             .add_systems(FixedUpdate, pre_tick.before(GameTick).after(crate::scene_render::SceneFrameSet))
             .add_systems(FixedUpdate, post_tick.after(GameTick).after(crate::scene_render::actor_mobys).before(crate::menu_render::MenuFrameSet))
             .add_systems(Update, hud_layer.after(MenuPrims).before(HudBuild))
-            .add_systems(PostUpdate, (upload_actors, view_layers))
+            .add_systems(PostUpdate, (upload_actors, view_layers).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, force_hidden.after(moby_render::update_moby_occlusion).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        // A bounded lab-only shortcut to exercise a real level transition
+        // without replaying the opening. Never enable it with a writable card.
+        if std::env::var("RC_SAVE_DIR").is_ok_and(|v| v == "0") {
+            if let Some(dest) = std::env::var("RERAC_TEST_TRAVEL_DEST").ok().and_then(|v| v.parse::<u32>().ok()).filter(|v| *v < 19) {
+                let ship = std::env::var("RERAC_TEST_TRAVEL_SHIP").as_deref() == Ok("1");
+                app.insert_resource(TestTravel { dest: dest as i32, frames: 0, requested: false, ship })
+                    .add_systems(FixedUpdate, test_travel.before(pre_tick));
+            }
+        }
+    }
+}
+
+#[derive(Resource)]
+struct TestTravel { dest: i32, frames: u32, requested: bool, ship: bool }
+
+fn test_travel(mut test: ResMut<TestTravel>, mut play: Option<ResMut<Play>>, mm: Res<MenuMode>, travel: Res<Travel>) {
+    if test.requested || play.is_none() || crate::saves::front_end_active()
+        || travel.tr.is_some() || mm.state.mode != Mode::Gameplay { return; }
+    test.frames += 1;
+    if test.frames >= 300 {
+        test.requested = true;
+        println!("travel: isolated test requests destination {}", test.dest);
+        if test.ship {
+            let play = play.as_deref_mut().expect("play checked above");
+            play.svc.travel.autoskip = false;
+            play.svc.travel.take_off = true;
+        } else {
+            request_leave(test.dest);
+        }
     }
 }
 
@@ -362,7 +401,7 @@ fn pre_tick(
                 Request::Demo { scene, frame, gold } => match usize::try_from(scene).ok().and_then(demo_lump) {
                     Some(l) => {
                         let (off, yaw) = if gold { (space::GOLD_DEMO_OFFSET, space::GOLD_DEMO_YAW) } else { (space::VENDOR_DEMO_OFFSET, space::VENDOR_DEMO_YAW) };
-                        with_world(p, level.0.collision.as_ref(), |w| {
+                        with_world(p, level.0.collision.as_deref(), |w| {
                             let fr = space::DemoFrame::of_moby(w, frame, off, yaw);
                             t.mode.demo_start(w, l.clone(), fr, space::DEMO_STREAM);
                         });
@@ -404,7 +443,7 @@ fn ship_travel(t: &mut Travel, p: &mut Play, mm: &mut MenuMode, gs: Option<&mut 
     let ship = p.svc.travel.ship;
     let o2 = p.game.hero.owned.0.get(space::ITEM_O2_MASK).is_some_and(|&b| b != 0);
     let landing = (dest == level).then(|| space::lump_and_stream(space::SUB_LANDING, level, ship, o2, false).0).and_then(space_lump);
-    let revisit = with_world(p, lv.collision.as_ref(), |w| t.mode.travel_to(w, dest, landing.clone(), &mut out));
+    let revisit = with_world(p, lv.collision.as_deref(), |w| t.mode.travel_to(w, dest, landing.clone(), &mut out));
     if !revisit {
         if let Some(g) = gs { crate::saves::memcard_save(p, &mut g.0, false, dest); }
     } else if let Some(l) = landing {
@@ -449,7 +488,7 @@ fn level_entry(t: &mut Travel, p: &mut Play, mm: &mut MenuMode, gs: Option<&mut 
     // 0x13d3f0 = global flag 0x68 (level 14's landing).
     let flag = gs.as_deref().is_some_and(|g| g.0.global.flags[0x68] != 0);
     let mut out = SpaceFrame::default();
-    let lands = with_world(p, lv.collision.as_ref(), |w| t.mode.landing_start(w, lump.clone(), flag, &mut out));
+    let lands = with_world(p, lv.collision.as_deref(), |w| t.mode.landing_start(w, lump.clone(), flag, &mut out));
     if lands {
         mm.state.set(Mode::Ship);
         if let Some(l) = lump { start_actors(t, l); }
@@ -466,7 +505,10 @@ fn level_entry(t: &mut Travel, p: &mut Play, mm: &mut MenuMode, gs: Option<&mut 
 /// The space scene's actors are set up from the lump on the next upload.
 fn start_actors(t: &mut Travel, l: SpaceLump) {
     t.lump = Some(l);
-    t.gfx = ActorGfx::default();
+    // Keep ownership of the previous scene's entities until upload_actors can
+    // despawn them. Dropping this list leaked hidden landing actors on takeoff.
+    // Invalidate even when restarting the same lump so its poses are rebuilt.
+    t.gfx.lump = None;
     t.poses.clear();
 }
 
@@ -507,6 +549,109 @@ fn apply_audio(reqs: &[SpaceAudio]) {
     }
 }
 
+#[cfg(test)]
+mod actor_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn retired_world_uploads_stop_while_flight_continues_and_resume_on_arrival() {
+        #[derive(Resource)]
+        struct CachedWorld(Entity);
+        #[derive(Resource, Default)]
+        struct FlightFrames(u32);
+        fn retire(mut commands: Commands, cached: Res<CachedWorld>, travel: Res<Travel>) {
+            if travel.blanked() { commands.entity(cached.0).despawn(); }
+        }
+        fn upload(mut commands: Commands, cached: Res<CachedWorld>) {
+            // Same deferred command as ExtraMobys::show_slot: this panics if
+            // it runs after Update retires the cached outgoing world entity.
+            commands.entity(cached.0).insert((Visibility::Inherited, Transform::IDENTITY));
+        }
+        let mut app = App::new();
+        let old = app.world_mut().spawn_empty().id();
+        app.insert_resource(CachedWorld(old)).init_resource::<Travel>()
+            .init_resource::<FlightFrames>()
+            .add_systems(Update, retire)
+            .add_systems(PostUpdate, upload.run_if(world_uploads_enabled))
+            .add_systems(PostUpdate, |mut frames: ResMut<FlightFrames>| frames.0 += 1);
+        app.update();
+        assert!(app.world().get::<Transform>(old).is_some());
+        app.world_mut().resource_mut::<Travel>().blank = true;
+        app.update();
+        assert!(app.world().get_entity(old).is_err());
+        assert_eq!(app.world().resource::<FlightFrames>().0, 2);
+        let next = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<CachedWorld>().0 = next;
+        app.world_mut().resource_mut::<Travel>().blank = false;
+        app.update();
+        assert!(app.world().get::<Transform>(next).is_some());
+        assert_eq!(app.world().resource::<FlightFrames>().0, 3);
+    }
+
+    #[test]
+    fn skipped_upload_observes_generation_change_on_resume() {
+        #[derive(Resource)]
+        struct Destination(Entity);
+        fn upload(
+            mut commands: Commands, generation: Res<crate::level_switch::LevelGeneration>,
+            destination: Res<Destination>, mut cached: Local<Option<Entity>>,
+        ) {
+            if generation.is_changed() { *cached = Some(destination.0); }
+            commands.entity(cached.expect("generation initializes cache"))
+                .insert((Visibility::Inherited, Transform::IDENTITY));
+        }
+        let mut app = App::new();
+        let old = app.world_mut().spawn_empty().id();
+        app.insert_resource(Destination(old)).init_resource::<Travel>()
+            .init_resource::<crate::level_switch::LevelGeneration>()
+            .add_systems(PostUpdate, upload.run_if(world_uploads_enabled));
+        app.update();
+        app.world_mut().resource_mut::<Travel>().blank = true;
+        app.world_mut().despawn(old);
+        let next = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<Destination>().0 = next;
+        app.world_mut().resource_mut::<crate::level_switch::LevelGeneration>().0 += 1;
+        app.update();
+        app.update();
+        assert!(app.world().get::<Transform>(next).is_none());
+        app.world_mut().resource_mut::<Travel>().blank = false;
+        app.update();
+        assert!(app.world().get::<Transform>(next).is_some());
+    }
+
+    #[test]
+    fn restarting_ship_scene_retires_previous_actor_entities() {
+        let mut app = App::new();
+        let visible = app.world_mut().spawn(Mesh3d::default()).id();
+        let dormant = app.world_mut().spawn(crate::hidden_world::DormantMesh(Mesh3d::default())).id();
+        let already_retired = app.world_mut().spawn_empty().id();
+        app.world_mut().despawn(already_retired);
+        let unrelated = app.world_mut().spawn_empty().id();
+        let mut travel = Travel::default();
+        travel.gfx.lump = Some((1, false));
+        travel.gfx.frames = 42;
+        travel.gfx.uploaded = Some(42);
+        travel.gfx.actors.push(GfxActor {
+            anim: MobyAnimClass { joint_count: 0, skeleton: vec![], rest: vec![], parent_word: vec![], sequences: vec![] },
+            slot: 0, chunk: None, scale: 1.0, base: 0, slots: 0,
+            entities: vec![visible, dormant, already_retired], glow: None, gold: false,
+        });
+        start_actors(&mut travel, SpaceLump {
+            index: 1, scene: Arc::new(Scene { index: 1, region: Region::Ntsc, chunks: vec![] }),
+        });
+        assert_ne!(travel.gfx.lump, Some((1, false)), "same-lump restart must force a new upload");
+        app.insert_resource(travel);
+        app.add_systems(Update, |mut travel: ResMut<Travel>, mut commands: Commands| {
+            despawn_gfx(&mut travel.gfx, &mut commands);
+        });
+        app.update();
+        assert!(app.world().get_entity(visible).is_err());
+        assert!(app.world().get_entity(dormant).is_err());
+        assert!(app.world().get_entity(unrelated).is_ok());
+        assert!(app.world().resource::<Travel>().gfx.uploaded.is_none());
+    }
+}
+
 /// The main camera's transform and projection (the view of the last drawn frame).
 type ViewCams<'w, 's> = Query<'w, 's, (&'static Transform, &'static Projection), (With<FlyCam>, Without<crate::sky_render::SkyCamera>)>;
 
@@ -525,6 +670,7 @@ fn post_tick(
     mut audio: Option<ResMut<crate::audio_out::AudioOut>>,
     mut flight: ResMut<crate::flight_render::FlightRender>,
     cams: ViewCams,
+    test: Option<Res<TestTravel>>,
 ) {
     let t = &mut *t;
     let Some(mut play) = play else { return };
@@ -545,7 +691,7 @@ fn post_tick(
         match space_lump(k) {
             Some(l) => {
                 let mut out = SpaceFrame::default();
-                with_world(p, lv.collision.as_ref(), |w| t.mode.take_off(w, l.clone(), &mut out));
+                with_world(p, lv.collision.as_deref(), |w| t.mode.take_off(w, l.clone(), &mut out));
                 apply_audio(&out.audio);
                 start_actors(t, l);
                 t.hero_hidden = true;
@@ -565,7 +711,7 @@ fn post_tick(
     let fly = t.mode.sub == space::SUB_FLYAWAY;
     // The view of the last drawn frame (0x16d140): the main camera with its projection's tangents.
     let view = cams.iter().next().map(|(tr, proj)| crate::particle_render::bsphere_view(tr, crate::particle_render::view_tans(Some(proj))));
-    let out = with_world_view(p, lv.collision.as_ref(), view.as_ref(), |w| t.mode.frame(w, pressed, world_ran));
+    let out = with_world_view(p, lv.collision.as_deref(), view.as_ref(), |w| t.mode.frame(w, pressed, world_ran));
     // GameStateUpdate sub 3: `CameraUpdate` after the body (the tick ran without its camera update).
     if fly && world_ran {
         if let Some(coll) = lv.collision.as_ref() { fly_away_camera(p, coll); }
@@ -575,7 +721,13 @@ fn post_tick(
         Some(SpaceEvent::PlanetPage) => {
             // GameStateUpdate's end of the take-off: EnterMenuMode(0) with kind 0xe (the planet select page).
             mm.state.set(Mode::Gameplay);
-            crate::media_render::request_menu(0xe);
+            // Isolated regression: retain actual takeoff and fly-away, replacing
+            // only the planet-page selection. TestTravel cannot exist with a save card.
+            if let Some(test) = test.as_deref().filter(|test| test.ship && test.requested) {
+                request_ship_travel(test.dest);
+            } else {
+                crate::media_render::request_menu(0xe);
+            }
             t.hud_off = false;
             println!("travel: tick {}: the take-off ended: the planet page (kind 0xe)", p.game.counter);
         }
@@ -762,18 +914,19 @@ fn transition_frame(
                 let rigs = crate::flight_render::rigs();
                 let (first, dest) = (tr.plan.first_arrival, tr.plan.dest);
                 let mut out = SpaceFrame::default();
-                with_world(p, lv.collision.as_ref(), |w| t.mode.flight_start(w, variants, first, dest, rigs, &mut out));
+                with_world(p, lv.collision.as_deref(), |w| t.mode.flight_start(w, variants, first, dest, rigs, &mut out));
                 apply_audio(&out.audio);
                 flight.active = true;
                 flight.draw = None;
                 t.lump = None;
-                t.gfx = ActorGfx::default();
+                // upload_actors must still own the outgoing scene's entities
+                // so it can retire them while the flight has no active lump.
                 tr.state = StepState::Flight;
                 return false;
             }
             (StepState::Flight, Step::Flight) => {
                 t.mode.flight.loaded = loaded;
-                let out = with_world(p, lv.collision.as_ref(), |w| t.mode.frame(w, 0, false));
+                let out = with_world(p, lv.collision.as_deref(), |w| t.mode.frame(w, 0, false));
                 t.lump = t.mode.lump.clone();
                 apply_frame(t, p, &out, active);
                 flight.draw = out.flight.clone();
@@ -1070,7 +1223,14 @@ pub(crate) fn gfx_len(g: &ActorGfx) -> usize { g.actors.len() }
 
 /// Despawns every entity of `g` and empties it.
 pub(crate) fn despawn_gfx(g: &mut ActorGfx, commands: &mut Commands) {
-    for a in g.actors.drain(..) { for e in a.entities { commands.entity(e).despawn(); } }
+    let entities: Vec<_> = g.actors.drain(..).flat_map(|a| a.entities).collect();
+    // Handheld world retirement may already have removed world-layer actors.
+    // Retire the remaining owned entities without treating that as an error.
+    commands.queue(move |world: &mut bevy::prelude::World| {
+        for entity in entities {
+            if let Ok(entity) = world.get_entity_mut(entity) { entity.despawn(); }
+        }
+    });
     *g = ActorGfx::default();
 }
 
@@ -1168,7 +1328,7 @@ pub(crate) fn spawn_gfx(
 
 /// Hidden wins over the occlusion system's visibility writes (the hero and his items while mode 6 hides them).
 #[allow(clippy::type_complexity)]
-fn force_hidden(
+pub(crate) fn force_hidden(
     mut commands: Commands,
     t: Res<Travel>,
     hero: Query<(Entity, &Name), (With<MeshMaterial3d<MobyMaterial>>, Without<AttachedTo>, Without<TravelHidden>)>,
@@ -1200,11 +1360,14 @@ type MainCams<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera, Option<&'sta
 /// The world view replaced by the transition's ([`TRAVEL_LAYER`], cleared to black; the sky camera off), and back.
 pub(crate) fn view_layers(
     mut t: ResMut<Travel>,
+    change: Option<Res<LevelChange>>,
     mut commands: Commands,
     mut main: MainCams,
     mut sky: Query<(&mut Camera, &mut RenderLayers), With<crate::sky_render::SkyCamera>>,
 ) {
-    let want = t.blank;
+    // Keep the outgoing frame free of world draws while the restore replaces
+    // its meshes at the end of this frame, after visibility ran.
+    let want = t.blanked() || change.is_some_and(|change| change.restoring());
     if want == t.blanked_now { return; }
     t.blanked_now = want;
     for (e, mut cam, _) in &mut main {

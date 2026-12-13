@@ -742,4 +742,26 @@ mod tests {
         let expect = [0.1 + dt * r0[0] / n, dt * r0[1] / n, dt + dt * r0[2] / n];
         assert!((0..3).all(|k| (v[k] - expect[k]).abs() < 1e-6), "{v:?} vs {expect:?}");
     }
+
+    #[test]
+    fn native_math_falling_bolt_at_the_contact_point_keeps_finite_velocity() {
+        let coll = crate::hero::testkit::floor(100.0, 98, 108, 98, 108);
+        let mut bolt = Moby { o_class: 13, state: 1, pvars: vec![0; 0x80], ..Moby::default() };
+        bolt.position = [410.0, 410.0, 100.0, 0.0];
+        for i in 0..3 { bolt.rows[i][i] = 1.0; }
+        p::set_f(&mut bolt.pvars, 0x68, Pf::f(100.0));
+        p::set_v4f(&mut bolt.pvars, 0x30, [0.0, 0.0, 0.0, 1.0]);
+        p::set_v4(&mut bolt.pvars, 0x20, [Pf::f(0.125), Pf::ZERO, DT2 * Pf::b(0x412c_cccd), Pf::ZERO]);
+        let mut table = MobyTable::new(vec![bolt], 0);
+        let hero = crate::hero::Hero::spawn([423.0, 410.0, 100.0], 0.0);
+        let mut rng = crate::rng::Rng::new();
+        let classes = crate::moby_update::ClassTable::default();
+        let mut svc = Services::new();
+        let mut world = World::new(&mut table, &hero, &mut rng, &classes, &mut svc, 1);
+        world.coll = Some(&coll);
+        update(&mut world, 0);
+        let bolt = world.m(0);
+        assert_eq!(p::v4f(&bolt.pvars, 0)[..3], [410.125, 410.0, 100.0], "the floor contact is the bolt centre");
+        assert_eq!(p::v4f(&bolt.pvars, 0x20)[..3], [0.125, 0.0, 0.0]);
+    }
 }

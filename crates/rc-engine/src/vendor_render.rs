@@ -34,7 +34,7 @@ use crate::screen_canvas::{CanvasId, CanvasView, Canvases};
 use crate::text_render::TextState;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use rc_formats::moby::LevelMobyClass;
 use rc_formats::moby_anim::{self, AnimState, MobyAnimClass, Rows};
 use rc_formats::moby_light::{self, V4};
@@ -263,7 +263,7 @@ fn draw(
     let gadgets = gfx.gadgets.clone();
     let salesman_anim = vr.vendor.as_ref().and_then(|v| v.tables.classes.salesman.as_ref());
     // ---- The screens' 2D primitives (before the menus' fades: the fade covers them).
-    if let Some(lh) = lv.hud.as_ref() {
+    if let Some(lh) = lv.hud.as_ref().filter(|_| !d.screens.is_empty()) {
         let sizes: Vec<(i32, i32)> = lh.frames.iter().map(|t| (t.width as i32, t.height as i32)).collect();
         let mut prims: Vec<Prim> = Vec::new();
         let mut statics: [Vec<Prim>; 3] = Default::default();
@@ -305,15 +305,6 @@ fn draw(
     canvases.show(gfx.popup_canvas, if d.scene.popup_panel.is_some() { canvas_of(screens::POPUP) } else { None });
     // ---- The mobys.
     let mut want: Vec<(u32, SlotDraw)> = Vec::new();
-    // Light set 14 for the vendor's screen mobys.
-    let bank = lv.mobys.lighting.as_ref().map(|l| {
-        let mut bank = l.bank.clone();
-        if let (Some((_, _, rows)), Some(layout)) = (d.vendor, vr.vendor.as_ref().and_then(|v| v.tables.layout.as_ref())) {
-            let dir = vendor::to_world(&rows, [0.0; 3], layout.light_dir);
-            bank.sets[LIGHT_SET] = rc_formats::tfrag_light::DirLightSet { color_a: layout.light_color, dir_a: [dir[0], dir[1], dir[2], 0.0], color_b: [0.0; 4], dir_b: [0.0; 4] };
-        }
-        bank
-    });
     let amb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
     let mut screen_moby = |slot: u32, m: &ScreenMoby, seq_still: u8| {
         let Some((class, anim)) = find_class(lv, &gadgets, salesman_anim, m.class) else { return };
@@ -331,6 +322,15 @@ fn draw(
     if let Some(m) = &d.scene.hologram { screen_moby(SLOT_HOLO, m, 1); }
     if let Some(m) = &d.scene.popup { screen_moby(SLOT_POPUP, m, 0); }
     if let Some(m) = &d.scene.popup_panel { screen_moby(SLOT_POPUP_PANEL, m, 0); }
+    // Light set 14 is only used while a vendor screen moby is present.
+    let bank = if want.is_empty() { None } else { lv.mobys.lighting.as_ref().map(|l| {
+        let mut bank = l.bank.clone();
+        if let (Some((_, _, rows)), Some(layout)) = (d.vendor, vr.vendor.as_ref().and_then(|v| v.tables.layout.as_ref())) {
+            let dir = vendor::to_world(&rows, [0.0; 3], layout.light_dir);
+            bank.sets[LIGHT_SET] = rc_formats::tfrag_light::DirLightSet { color_a: layout.light_color, dir_a: [dir[0], dir[1], dir[2], 0.0], color_b: [0.0; 4], dir_b: [0.0; 4] };
+        }
+        bank
+    }) };
     // The beams of the vendors whose hologram shows (the draw callback 0x2ba9c0 the vendor registers).
     let table = &play.game.mobys;
     let logos: Vec<([f32; 3], f32)> = table.mobys.iter().enumerate()
@@ -338,9 +338,13 @@ fn draw(
         .filter_map(|(id, m)| rc_game::moby_update::classes::vendor::hologram(table, id).filter(|h| h.2).map(|(_, s, _)| ([m.position[0], m.position[1], m.position[2]], s)))
         .collect();
     // Records, palettes, entities.
-    let mut palette = buffers.get(&gfx.extra.palette).and_then(|b| b.data.clone()).unwrap_or_default();
-    let mut records = buffers.get(&gfx.extra.instances).and_then(|b| b.data.clone()).unwrap_or_default();
-    let before = (palette.clone(), records.clone());
+    let mut palette = if want.is_empty() { Vec::new() } else {
+        buffers.get(&gfx.extra.palette).and_then(|b| b.data.clone()).unwrap_or_default()
+    };
+    let mut records = if want.is_empty() { Vec::new() } else {
+        buffers.get(&gfx.extra.instances).and_then(|b| b.data.clone()).unwrap_or_default()
+    };
+    let before = if want.is_empty() { (Vec::new(), Vec::new()) } else { (palette.clone(), records.clone()) };
     let mut now: HashMap<u32, i16> = HashMap::default();
     for (slot, s) in &want {
         let oc = s.class.o_class as i16;
@@ -401,8 +405,8 @@ fn draw(
     let new_tick = gfx.beam_tick != Some(counter) && !logos.is_empty();
     if new_tick { gfx.beam_tick = Some(counter); }
     let mut groups = Vec::new();
-    let layout = vr.vendor.as_ref().and_then(|v| v.tables.layout.clone()).or_else(|| vr.layout());
-    if let Some(l) = layout.as_ref() {
+    let layout = vr.vendor.as_ref().and_then(|v| v.tables.layout.as_ref()).or_else(|| vr.layout_ref());
+    if let Some(l) = layout {
         let quads = |cone: &vendor::layout::Cone, place: &dyn Fn([f32; 3]) -> [f32; 3], scroll: f32| {
             let mut b = crate::fx_draw::PrimBuf::default();
             for q in &cone.quads {
@@ -444,7 +448,10 @@ fn draw(
     }
     let fog = fog.map(|f| f.uniform).unwrap_or_else(|| crate::game_camera::TfragFog::new(&lv.fog));
     let tex = lv.particles.textures.as_ref().map(|t| t.fx_textures.as_slice());
-    let mut a = crate::fx_draw::FxAssets { meshes: &mut meshes, images: &mut images, materials: &mut fx_materials, fx: tex, fog };
+    let mut a = crate::fx_draw::FxAssets { meshes: &mut meshes,
+        #[cfg(feature = "vertex-data-textures")]
+        buffers: &mut buffers,
+        images: &mut images, materials: &mut fx_materials, fx: tex, fog };
     gfx.cone.show(&mut commands, &mut vis, &mut a, groups, crate::fx_draw::LIST1_BIAS + 50.0, "vendor cone");
 }
 

@@ -101,7 +101,7 @@ use bevy::render::render_resource::{
     TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, VertexState,
 };
 use bevy::render::renderer::{RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::render::texture::{GpuImage, OutputColorAttachment};
 use bevy::render::view::{prepare_view_attachments, prepare_view_targets, ExtractedWindows, Msaa, ViewTargetAttachments};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
@@ -353,9 +353,10 @@ fn setup(
     let mut layer_image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
     layer_image.sampler = bevy::image::ImageSampler::nearest();
     let image = images.add(layer_image);
-    // The snapshot: sampled through its sRGB view by the UI, written through a UNORM view (exact bytes).
+    // The snapshot: sampled as sRGB by the UI. Native backends write exact
+    // bytes through a UNORM view; GL writes via sRGB encoding (no VIEW_FORMATS).
     let mut snap_image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
-    snap_image.texture_descriptor.view_formats = &[TextureFormat::Rgba8Unorm];
+    if !crate::render_compat::is_gl() { snap_image.texture_descriptor.view_formats = &[TextureFormat::Rgba8Unorm]; }
     snap_image.sampler = bevy::image::ImageSampler::nearest();
     let snapshot = images.add(snap_image);
     let cam2d = commands
@@ -640,6 +641,7 @@ fn menu_frame(
     mut widgets3d: ResMut<crate::menu_models::GadgetsPreview>,
     (mut fer, movies): (ResMut<crate::saves::FrontEndRt>, Option<Res<crate::movie_render::MovieState>>),
 ) {
+    let _system_time = crate::performance::system_scope("menu_render.menu_frame");
     let (Some(mut rt), Some(mut play), Some(mut gs), Some(mut sess)) = (rt, play, gs, sess) else { return };
     let rt = &mut *rt;
     let (gs, sess) = (&mut gs.0, &mut sess.0);
@@ -1583,6 +1585,7 @@ fn menu_layer(
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     (mut targets, mut image_nodes, hud_nodes): (Query<&mut RenderTarget>, Query<&mut ImageNode>, Query<Entity, With<crate::hud_render::HudCompositeNode>>),
 ) {
+    let _system_time = crate::performance::system_scope("menu_render.menu_layer");
     let Some(mut rt) = rt else { return };
     let rt = &mut *rt;
     // Mode 3, or the card dialog opened from it (its render keeps the page menu: crate::saves).
@@ -1885,6 +1888,7 @@ impl SnapshotPipelines {
         *self.ids.entry((copy, src_srgb, format)).or_insert_with(|| {
             let mut shader_defs = vec![ShaderDefVal::Int("DARKEN".into(), DARKEN)];
             if src_srgb { shader_defs.push("SRC_SRGB".into()); }
+            if format.is_srgb() { shader_defs.push("DST_SRGB".into()); }
             cache.queue_render_pipeline(RenderPipelineDescriptor {
                 label: Some(if copy { "menu snapshot: window copy" } else { "menu snapshot: darken" }.into()),
                 layout: vec![layout.clone()],
@@ -1931,7 +1935,8 @@ fn prepare_snapshot(
     mut offscreen: ResMut<SnapshotOffscreen>,
 ) {
     offscreen.0 = None;
-    for srgb in [false, true] { pipes.id(&cache, false, srgb, TextureFormat::Rgba8Unorm); }
+    let format = if crate::render_compat::is_gl() { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm };
+    for srgb in [false, true] { pipes.id(&cache, false, srgb, format); }
     for w in windows.windows.values() {
         if let Some(f) = w.swap_chain_texture_view_format { pipes.id(&cache, true, f.is_srgb(), f); }
     }
@@ -1997,9 +2002,10 @@ fn snapshot_copy(
         return;
     };
     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("menu snapshot") });
-    match (images.get(*dst), pipes.get(&cache, false, src.view_format.is_srgb(), TextureFormat::Rgba8Unorm)) {
+    let format = if crate::render_compat::is_gl() { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm };
+    match (images.get(*dst), pipes.get(&cache, false, src.view_format.is_srgb(), format)) {
         (Some(dst), Some(pipeline)) => {
-            let view = dst.texture.create_view(&TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..default() });
+            let view = dst.texture.create_view(&TextureViewDescriptor { format: Some(format), ..default() });
             fullscreen_pass(&mut encoder, &device, &cache, &pipes.layout, pipeline, &src.view, &view);
         }
         (None, _) => eprintln!("menus: the snapshot texture is not on the GPU: no snapshot"),

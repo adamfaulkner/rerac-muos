@@ -12,11 +12,26 @@ name = "rerac"
 path = "src/main.rs"
 
 [features]
+# Include the native OpenGL ES backend in ordinary builds. WGPU_BACKEND=gl selects
+# it; wgpu keeps its existing automatic backend preference when unset.
+default = ["gles"]
+gles = ["wgpu/gles"]
+# Exact integer data textures for GLES drivers without vertex SSBOs. The
+# ordinary desktop graph keeps its existing storage-buffer materials.
+vertex-data-textures = ["dep:bevy_utils"]
+# The handheld release uses native floating point for gameplay and rendering.
+native-math = ["rc-formats/native-math", "rc-game/native-math"]
 # `cargo run -p rc-engine --features dev` links Bevy as a dynamic library: seconds, not minutes, per rebuild.
 dev = ["bevy/dynamic_linking"]
 
 [dependencies]
 bevy = "0.19"
+# Preserve diagnostic system names on the handheld without enabling Bevy's
+# broader debug feature (which also changes GPU buffer labeling).
+bevy_utils = { version = "0.19", optional = true, features = ["debug"] }
+# Backend identity is not re-exported by Bevy. Share Bevy's wgpu without enabling
+# additional defaults; the engine's gles feature above controls backend inclusion.
+wgpu = { version = "29", default-features = false }
 rc-formats = { path = "../rc-formats" }
 rc-game = { path = "../rc-game" }
 # Going Commando's game logic (crate::rac2).
@@ -26,6 +41,13 @@ rc-data = { path = "../rc-data" }
 # The movies (FMV): MPEG-2 video decoder and PSS player core, ours (docs/formats/pss.md).
 rc-video = { path = "../rc-video" }
 anyhow.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+# Exercise the actual shader interfaces through the same composer and ES writer
+# as Bevy/wgpu, without requiring a window or a GPU in unit tests.
+naga = { version = "29", features = ["wgsl-in", "glsl-out"] }
+naga_oil = "0.22"
 
 # The save clock in the host's local time (crate::saves::clock_now: `localtime_r`; Windows calls kernel32 directly).
 [target.'cfg(unix)'.dependencies]

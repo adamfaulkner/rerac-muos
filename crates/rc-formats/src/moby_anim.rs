@@ -25,6 +25,7 @@ use crate::buf::{invalid, Buf, Result};
 use crate::moby::MobyClass;
 use crate::tfrag_light::ps2;
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 
 /// Four VU lanes as raw f32 bits.
 pub type V4 = [u32; 4];
@@ -115,7 +116,7 @@ pub struct TransRec {
 
 /// One keyframe: the header, one quaternion per joint (s16 x, y, z, w in 1.15) and the sparse scale
 /// and translation records in disc order (the order matters for the post-scale list quirk).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MobyFrame {
     pub header: MobyFrameHeader,
     pub quats: Vec<[i16; 4]>,
@@ -138,11 +139,27 @@ impl MobyFrame {
     }
 }
 
+impl Clone for MobyFrame {
+    fn clone(&self) -> Self {
+        Self { header: self.header, quats: self.quats.clone(), scales: self.scales.clone(), trans: self.trans.clone(), payload: self.payload.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.header = source.header;
+        self.quats.clone_from(&source.quats);
+        self.scales.clone_from(&source.scales);
+        self.trans.clone_from(&source.trans);
+        self.payload.clone_from(&source.payload);
+    }
+}
+
 /// One animation sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MobySequence {
     pub header: MobySequenceHeader,
-    pub frames: Vec<MobyFrame>,
+    /// Immutable keys shared by class copies (gameplay, menus and scene actors).
+    /// Playback state and installed sequence slots remain owned by each user.
+    pub frames: Arc<[MobyFrame]>,
     /// Trigger words after the frame pointers: lo16 = sound id, hi16 = time in 1/16 of a key interval
     /// units (`index·16 + ⌊16·t⌋`). Not played by the port.
     pub triggers: Vec<u32>,
@@ -176,7 +193,7 @@ pub fn parse_sequence_joints(base: &[u8], offset: usize, joints: Option<usize>) 
             _ => return invalid(format!("moby sequence: frame pointer {p:#x} has a non-zero top nibble")),
         }
     }
-    Ok(MobySequence { header, frames, triggers })
+    Ok(MobySequence { header, frames: frames.into(), triggers })
 }
 
 /// Going Commando's compressed keyframe (L00 `0x313fa8`), decoded into the plain frame (header + payload) the
@@ -327,6 +344,20 @@ pub struct MobyAnimClass {
 }
 
 impl MobyAnimClass {
+    /// Bytes reachable through this class, including shared immutable keys.
+    /// Excludes the class object, Arc/allocator metadata and other class copies;
+    /// summing classes can count the same shared frame storage more than once.
+    pub fn retained_bytes(&self) -> usize {
+        fn reserved<T>(values: &Vec<T>) -> usize { values.capacity() * std::mem::size_of::<T>() }
+        reserved(&self.skeleton) + reserved(&self.rest) + reserved(&self.parent_word) + reserved(&self.sequences)
+            + self.sequences.iter().flatten().map(|sequence| {
+                std::mem::size_of_val(sequence.frames.as_ref()) + reserved(&sequence.triggers)
+                    + sequence.frames.iter().map(|frame| {
+                        reserved(&frame.quats) + reserved(&frame.scales) + reserved(&frame.trans) + reserved(&frame.payload)
+                    }).sum::<usize>()
+            }).sum::<usize>()
+    }
+
     pub fn new(class: &MobyClass, sequences: Vec<Option<MobySequence>>) -> Self {
         let jc = class.header.joint_count as usize;
         let sk = &class.skeleton;
@@ -404,9 +435,14 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
     let (sp, r) = (s.speed.to_bits(), s.rate.to_bits());
     s.flags = 0;
     if r == 0 { return false; }
+    // A zero-tick blend advances by one tick of the target key's rate.
+    let mut instant = cfg!(feature = "native-math") && r == INSTANT_BLEND_RATE;
     // Same sequence: adda.s ACC = 0 + t; madd.s t' = ACC + s·r. Transition: add.s t' = t + r.
-    let mut t = if s.seq_a == s.seq_b { ps2::add(ps2::add(0, s.t.to_bits()), ps2::mul(sp, r)) } else { ps2::add(s.t.to_bits(), r) };
+    let mut t = if instant { ONE }
+        else if s.seq_a == s.seq_b { ps2::add(ps2::add(0, s.t.to_bits()), ps2::mul(sp, r)) }
+        else { ps2::add(s.t.to_bits(), r) };
     if sp == 0 { return false; }
+    if cfg!(feature = "native-math") && !f32::from_bits(t).is_finite() { return false; }
     let ti = t as i32;
     // Snap window: 0x3f7f0000 ≤ bits ≤ 0x3f808000 (signed compare; negatives never snap).
     let snap = (0x3f7f_0000..=0x3f80_8000).contains(&ti);
@@ -431,7 +467,8 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
                 s.trigger_count = seq.header.trigger_count;
                 s.seq_a = s.seq_b;
             }
-            t = ps2::div(t, r);
+            t = if instant { ONE } else { ps2::div(t, r) };
+            instant = false;
             flags |= 1;
             if fc - new_b <= 0 { new_b = 0; flags |= 2; }
             // Rate: the sequence override, else the new key A's own rate (= the old B frame).
@@ -439,6 +476,7 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
                 match seq.frames.get(new_a as usize) { Some(f) => f.header.rate.to_bits(), None => return false }
             };
             t = ps2::mul(t, r);
+            if cfg!(feature = "native-math") && !f32::from_bits(t).is_finite() { return false; }
             s.frame_a = new_a;
             s.frame_b = new_b as u8;
             s.rate = f32::from_bits(r);
@@ -457,9 +495,10 @@ pub fn advance(s: &mut AnimState, class: &MobyAnimClass) -> bool {
                 match seq.frames.get(new_a as usize) { Some(f) => f.header.rate.to_bits(), None => return false }
             };
             t = ps2::mul(t, r);
+            t = ps2::add(t, ONE);
+            if cfg!(feature = "native-math") && !f32::from_bits(t).is_finite() { return false; }
             s.frame_a = new_a as u8;
             s.frame_b = new_b;
-            t = ps2::add(t, ONE);
             s.rate = f32::from_bits(r);
             s.t = f32::from_bits(t);
             if t & ps2::SIGN == 0 { break; }
@@ -515,6 +554,10 @@ pub fn set_sequence(s: &mut AnimState, class: &MobyAnimClass, seq: u8, frame: i3
     set_sequence_ex(s, class, seq, frame, blend_ticks, snapshot_frame, false)
 }
 
+// The original rate slot stores the saturated quotient. Native builds use a
+// finite marker and handle the landing directly in advance().
+pub(crate) const INSTANT_BLEND_RATE: u32 = if cfg!(feature = "native-math") { f32::MAX.to_bits() } else { ps2::MAX };
+
 /// `MobyAnimBlendEx` 0x26c7a8 (boot `0x2130d8`): [`set_sequence`] whose snapshot is also taken when no blend runs
 /// with `force` (its flag 4). Its flags 1 / 2 (the snapshot's 0x100 / 0x200: skip the pose-layer lists) change nothing
 /// here (the port's snapshots carry no layers). [L] The frame is clamped as the plain blend does (the game passes it
@@ -538,7 +581,11 @@ pub fn set_sequence_ex(s: &mut AnimState, class: &MobyAnimClass, seq: u8, frame:
     s.speed = 1.0;
     s.t = 0.0;
     s.flags &= !2;
-    s.rate = f32::from_bits(ps2::div(ONE, (blend_ticks as f32).to_bits()));
+    s.rate = f32::from_bits(if blend_ticks == 0 {
+        INSTANT_BLEND_RATE
+    } else {
+        ps2::div(ONE, (blend_ticks as f32).to_bits())
+    });
     true
 }
 
@@ -571,6 +618,7 @@ pub fn loop_sound_of(class: &MobyAnimClass, seq: u8) -> u8 { class.sequence(seq)
 /// VU `ftoiN`: `x · 2^n` truncated toward zero, saturated to the s32 range (exponent 0 = 0; the PS2's
 /// exponent-255 values are ordinary huge numbers and saturate).
 fn ftoi(x: u32, n: i32) -> i32 {
+    if cfg!(feature = "native-math") { return (f32::from_bits(x) * 2.0_f32.powi(n)) as i32; }
     let e = ((x >> 23) & 0xff) as i32;
     if e == 0 { return 0; }
     let neg = x & ps2::SIGN != 0;
@@ -1265,7 +1313,7 @@ mod tests {
         );
         let seq = MobySequence {
             header: MobySequenceHeader { frame_count: 2, loop_sound: 0xff, rate_override: 0.0, ..Default::default() },
-            frames: vec![f0, f1],
+            frames: vec![f0, f1].into(),
             triggers: vec![],
         };
         MobyAnimClass {
@@ -1275,6 +1323,40 @@ mod tests {
             parent_word: vec![0, 0x7000_0000],
             sequences: vec![Some(seq)],
         }
+    }
+
+    #[test]
+    fn singleton_joint_chains_match_overlapping_prefixes() {
+        let class = class747();
+        let joints: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for (frame_a, frame_b, t) in [(0, 0, 0.0), (0, 1, 0.5), (1, 0, 0.25)] {
+            let state = AnimState { seq_a: 0, frame_a, seq_b: 0, frame_b, t, ..AnimState::spawn(&class) };
+            for count in [1usize, 2, 4, 16, 128, 256] {
+                let prefixes: Vec<&[u8]> = (1..=count).map(|n| &joints[..n]).collect();
+                let singles: Vec<&[u8]> = joints[..count].iter().map(std::slice::from_ref).collect();
+                assert_eq!(joint_translations(&class, &state, None, &singles),
+                           joint_translations(&class, &state, None, &prefixes), "count {count}, t {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn class_copies_share_keys_with_independent_sequence_slots_and_lifetimes() {
+        let original = class747();
+        let mut copy = original.clone();
+        let state = AnimState { seq_a: 0, frame_a: 1, seq_b: 0, frame_b: 1, t: 0.0, ..AnimState::spawn(&original) };
+        let expected = evaluate(&original, &state);
+        assert_eq!(evaluate(&copy, &state), expected);
+        assert!(Arc::ptr_eq(&original.sequence(0).unwrap().frames, &copy.sequence(0).unwrap().frames));
+        copy.sequences[0].as_mut().unwrap().header.loop_sound = 7;
+        assert_eq!(original.sequence(0).unwrap().header.loop_sound, 0xff);
+        let keys = copy.sequence(0).unwrap().frames.clone();
+        copy.sequences[0] = None;
+        assert_eq!(evaluate(&original, &state), expected);
+        drop(copy);
+        drop(original);
+        assert_eq!(keys[0].quat_at(0), Q_ID);
+        assert_eq!(keys[1].scales[0].scale, [0x1000, 0x1000, 0x0cd6]);
     }
 
     #[test]
@@ -1313,7 +1395,7 @@ mod tests {
         assert_eq!((s.frame_a, s.frame_b, s.flags), (14, 0, 3));
         assert!(close(s.t, 0.875, 1e-6), "{}", s.t);
         // Static class: one sequence with ≤ 1 frame and no loop sound → speed 0 and mode 0x40.
-        let st = MobySequence { header: MobySequenceHeader { frame_count: 1, loop_sound: 0xff, ..Default::default() }, frames: vec![frame(vec![Q_ID], vec![], vec![], 1.0)], triggers: vec![] };
+        let st = MobySequence { header: MobySequenceHeader { frame_count: 1, loop_sound: 0xff, ..Default::default() }, frames: vec![frame(vec![Q_ID], vec![], vec![], 1.0)].into(), triggers: vec![] };
         let sc = MobyAnimClass { sequences: vec![Some(st)], ..c.clone() };
         let s = AnimState::spawn(&sc);
         assert!(s.speed == 0.0 && s.skip_advance);
@@ -1358,7 +1440,7 @@ mod tests {
             frame(vec![Q_ID, Q_ID], vec![], vec![], 0.5),
             frame(vec![q24, Q_ID], vec![], vec![TransRec { trans: [0, 0, 21000], joint: 1, pad: 0 }], 0.75),
         ];
-        c.sequences.push(Some(MobySequence { header: MobySequenceHeader { frame_count: 3, loop_sound: 0xff, ..Default::default() }, frames, triggers: vec![] }));
+        c.sequences.push(Some(MobySequence { header: MobySequenceHeader { frame_count: 3, loop_sound: 0xff, ..Default::default() }, frames: frames.into(), triggers: vec![] }));
         c
     }
 
@@ -1385,7 +1467,7 @@ mod tests {
         assert!(set_sequence(&mut s, &c, 1, 0, 0, &mut snap));
         assert!(snap.is_none(), "t = 0: no snapshot, key A kept");
         assert_eq!((s.seq_a, s.frame_a, s.seq_b, s.frame_b, s.t, s.speed), (0, 0, 1, 0, 0.0, 1.0));
-        assert_eq!(s.rate.to_bits(), ps2::MAX, "1 / 0 on the FPU");
+        assert_eq!(s.rate.to_bits(), INSTANT_BLEND_RATE);
         advance(&mut s, &c);
         assert_eq!((s.seq_a, s.frame_a, s.seq_b, s.frame_b, s.t, s.rate), (1, 0, 1, 1, 0.5, 0.5));
         // Five ticks: rate 1/5, t reaches 1 after five advances (then the target's own rate).
@@ -1652,6 +1734,40 @@ pub fn evaluate_chains_posed(class: &MobyAnimClass, s: &AnimState, snap: Option<
     chains.iter().map(|c| rec[(*c.last().unwrap() as usize).min(CHAIN_RECORDS - 1)].map(|r| r.map(f32::from_bits))).collect()
 }
 
+/// Whether union-marked chain evaluation is identical to evaluating every
+/// chain independently. Each consumed parent must be earlier and present in
+/// that same chain; merely being present in another chain is insufficient.
+fn independent_chains_batchable(class: &MobyAnimClass, chains: &[&[u8]]) -> bool {
+    let limit = class.joint_count.min(CHAIN_RECORDS);
+    if chains.is_empty() || limit == 0 || class.rest.len() < limit || class.parent_word.len() < limit { return false; }
+    chains.iter().all(|chain| {
+        let Some(&last) = chain.last() else { return false };
+        let mut seen = [false; CHAIN_RECORDS];
+        for &j in *chain {
+            let j = j as usize;
+            if j >= limit || j > last as usize { return false; }
+            match class.parent(j) {
+                Some(parent) if parent < j && seen[parent] => {}
+                None if class.parent_word[j] == 0 => {}
+                _ => return false,
+            }
+            seen[j] = true;
+        }
+        true
+    })
+}
+
+/// Evaluate chains with the semantics of separate calls. Share work only
+/// when each chain contains its own earlier ancestors; otherwise keep the
+/// individual evaluations, including empty or malformed chains.
+pub fn evaluate_independent_chains_posed(class: &MobyAnimClass, s: &AnimState, snap: Option<&MobyFrame>, chains: &[&[u8]], layers: &[PoseLayer], mods: &[JointModifier]) -> Vec<Rows> {
+    if layers.is_empty() && independent_chains_batchable(class, chains) {
+        evaluate_chains_posed(class, s, snap, chains, layers, mods)
+    } else {
+        chains.iter().map(|chain| evaluate_chains_posed(class, s, snap, &[*chain], layers, mods)[0]).collect()
+    }
+}
+
 /// [`evaluate_chains`] for one chain (`fun_0020cca8`'s `fun_00210850(moby, 1, &list, out)`).
 pub fn evaluate_chain(class: &MobyAnimClass, s: &AnimState, snap: Option<&MobyFrame>, chain: &[u8]) -> Rows {
     evaluate_chains(class, s, snap, &[chain])[0]
@@ -1750,7 +1866,7 @@ mod chain_tests {
             vec![ScaleRec { scale: [0x1000, 0x1000, 0x0cd6], joint: 0, flags: 0 }, ScaleRec { scale: [0x1200, 0x1000, 0x1000], joint: 0, flags: 0x80 }],
             vec![TransRec { trans: [0, 0, 21048], joint: 1, pad: 0 }],
         );
-        let seq = MobySequence { header: MobySequenceHeader { frame_count: 2, loop_sound: 0xff, ..Default::default() }, frames: vec![f0, f1], triggers: vec![] };
+        let seq = MobySequence { header: MobySequenceHeader { frame_count: 2, loop_sound: 0xff, ..Default::default() }, frames: vec![f0, f1].into(), triggers: vec![] };
         let mut s1 = IDENTITY;
         s1[3] = [0.0, 0.0, -27067.32, 1.0];
         MobyAnimClass {
@@ -1788,6 +1904,46 @@ mod chain_tests {
         let st = AnimState { seq_a: 0, frame_a: 0, seq_b: 0, frame_b: 1, t: 0.5, ..AnimState::spawn(&c) };
         let both = evaluate_chains(&c, &st, None, &[&[0], &[0, 1]]);
         assert_eq!(both[1], evaluate_chain(&c, &st, None, &[0, 1]));
+    }
+
+    #[test]
+    fn independent_chain_batching_matches_separate_evaluation_and_falls_back() {
+        let c = class747();
+        let sets: &[&[&[u8]]] = &[
+            &[&[0], &[0, 1]], // complete shared ancestry
+            &[&[0, 1], &[0, 1]],
+            &[&[1], &[0]], // another chain must not supply a missing parent
+            &[&[], &[0, 1]], // an empty chain must not erase the other output
+            &[&[1, 0], &[0]], // last joint is not the maximum
+            &[&[0, 2], &[0]], // outside this class
+        ];
+        assert!(independent_chains_batchable(&c, sets[0]));
+        assert!(independent_chains_batchable(&c, sets[1]));
+        for set in &sets[2..] { assert!(!independent_chains_batchable(&c, set)); }
+        let modifier = JointModifier { trans: [3.0, -2.0, 1.0], scale: [0.5, 1.5, 1.0], ..JointModifier::compose(0) };
+        let snapshot = c.frame(0, 0).unwrap().clone();
+        for (seq, frame_a, frame_b, t, snap) in [
+            (0, 0, 1, 0.0, None), (0, 0, 1, 0.5, None),
+            (0, 1, 0, 0.25, None), (SNAPSHOT_SEQ, 0, 1, 0.75, Some(&snapshot)),
+            (SNAPSHOT_SEQ, 0, 1, 0.5, None), // missing snapshot
+        ] {
+            let state = AnimState { seq_a: seq, frame_a, seq_b: 0, frame_b, t, ..AnimState::spawn(&c) };
+            for mods in [&[][..], &[modifier][..]] {
+                for chains in sets {
+                    let batched = evaluate_independent_chains_posed(&c, &state, snap, chains, &[], mods);
+                    let separate: Vec<_> = chains.iter().map(|chain| evaluate_chains_posed(&c, &state, snap, &[*chain], &[], mods)[0]).collect();
+                    for (a, b) in batched.iter().zip(&separate) {
+                        assert_eq!(a.map(|row| row.map(f32::to_bits)), b.map(|row| row.map(f32::to_bits)));
+                    }
+                }
+            }
+        }
+        let mut forward = c.clone();
+        forward.parent_word[0] = 0x7000_0040;
+        assert!(!independent_chains_batchable(&forward, sets[0]));
+        let mut malformed = c.clone();
+        malformed.parent_word[1] = 0x7000_0001;
+        assert!(!independent_chains_batchable(&malformed, sets[0]));
     }
 
     #[test]

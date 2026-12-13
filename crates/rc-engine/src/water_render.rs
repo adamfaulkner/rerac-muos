@@ -62,6 +62,8 @@
 //! Elsewhere: 1848's env overlay is drawn by crate::sea_render (the shared liquid mesh path), the drips 787 are mobys
 //! (`rc_game::moby_update::classes::units::drip`) drawn by the moby renderer.
 
+#[cfg(not(feature = "vertex-data-textures"))]
+use bevy::render::render_resource::AsBindGroup;
 use crate::game_camera::{game_eye, GameFog, GameProjection, TfragFog};
 use crate::fx_draw::{FxPrimMaterial, FxPrimParams, PrimBuf};
 use crate::gs_state::GsPass;
@@ -73,9 +75,9 @@ use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, Primit
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+    RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
-use bevy::render::storage::ShaderBuffer;
+use crate::render_data::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use rc_formats::level_overlay::{LevelOverlay, Relocation};
 use rc_formats::water::{self as wf, StripAnim, StripClass, StripDescriptor, SUB_STRIP_LEN};
@@ -176,24 +178,38 @@ const RIPPLE_VERTEX: usize = 6;
 const RIPPLE_UV_AT: usize = RIPPLE_HEAD + VG * VG * RIPPLE_VERTEX;
 const RIPPLE_WORDS: usize = RIPPLE_UV_AT + SUB_STRIP_LEN * 2;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[derive(Asset, TypePath, Debug, Clone)]
+#[cfg_attr(not(feature = "vertex-data-textures"), derive(AsBindGroup))]
 pub struct WaterMaterial {
-    #[texture(0)]
-    #[sampler(1)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), texture(0))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), sampler(1))]
     pub texture: Handle<Image>,
-    #[uniform(2)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(2))]
     pub fog: TfragFog,
-    #[uniform(3)]
+    #[cfg_attr(not(feature = "vertex-data-textures"), uniform(3))]
     pub params: WaterParams,
     /// Per-frame values of every slot (see [`FRAME_RECORD`]).
-    #[storage(4, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(4, read_only, visibility(vertex)))]
     pub frame: Handle<ShaderBuffer>,
     /// Per-frame ripple patch data (see [`RIPPLE_WORDS`]).
-    #[storage(5, read_only, visibility(vertex))]
+    #[cfg_attr(not(feature = "vertex-data-textures"), storage(5, read_only, visibility(vertex)))]
     pub ripple: Handle<ShaderBuffer>,
     /// Callback-order slot (Transparent3d position).
     pub slot: u32,
 }
+
+#[cfg(feature = "vertex-data-textures")]
+crate::vertex_data_material!(WaterMaterial, WaterMaterialTextureBindings, (), |_: &WaterMaterial| (),
+    {
+        #[texture(0)] #[sampler(1)] texture: Handle<Image>,
+        #[uniform(2)] fog: TfragFog,
+        #[uniform(3)] params: WaterParams,
+    },
+    {
+        4 => frame: bevy::render::render_resource::ShaderStages::VERTEX,
+        5 => ripple: bevy::render::render_resource::ShaderStages::VERTEX,
+    }
+);
 
 impl Material for WaterMaterial {
     fn vertex_shader() -> ShaderRef { SHADER_PATH.into() }
@@ -209,6 +225,7 @@ impl Material for WaterMaterial {
         layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        crate::render_compat::specialize(descriptor);
         descriptor.primitive.cull_mode = None;
         GsPass::BlendNoZ.specialize(descriptor);
         descriptor.vertex.buffers = vec![layout.0.get_layout(&[
@@ -680,7 +697,7 @@ fn draw_ripples(
         crate::asset_write::set_buffer(&mut *buffers, &st.ripple_buf, &st.ripple_bytes);
     }
     if st.stats && st.ticks.is_multiple_of(60) {
-        if let Some(s) = sim.as_deref() { println!("water: tick {} active patches {active} clock {:?} render buffer {}", st.ticks, s.clock, s.render); }
+        if let Some(s) = sim.as_deref() { println!("water: tick {} active patches {active} phase {} render buffer {}", st.ticks, s.clock_phase(), s.render); }
     }
 }
 
@@ -877,6 +894,8 @@ fn draw_fire_fields(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<FxPrimMaterial>>,
+    #[cfg(feature = "vertex-data-textures")]
+    dummy_bank: Res<crate::fx_draw::FxDummyBank>,
     mut vis: Query<&mut Visibility>,
 ) {
     let Some(mut st) = state else { return };
@@ -936,7 +955,16 @@ fn draw_fire_fields(
                         q.write(&mut m);
                         let mesh = meshes.add(m);
                         let params = FxPrimParams::blend(g == 0);
-                        let mat = materials.add(FxPrimMaterial { texture: img.clone(), fog, params, order: LIST2_BIAS + (slot_no * 3 + g as u32) as f32 });
+                        let mat = materials.add(FxPrimMaterial { texture: img.clone(), fog, params, grid_height: false, order: LIST2_BIAS + (slot_no * 3 + g as u32) as f32,
+                            #[cfg(feature = "vertex-data-textures")]
+                            vertex_bank: dummy_bank.0.clone(),
+                            #[cfg(feature = "vertex-data-textures")]
+                            retained: false,
+                            #[cfg(feature = "vertex-data-textures")]
+                            large_bank: false,
+                            #[cfg(feature = "vertex-data-textures")]
+                            pool_scroll: false,
+                        });
                         let e = commands
                             .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::IDENTITY, NoFrustumCulling, Visibility::Inherited, crate::display_blend::DisplayEffect, Name::new(format!("fire field {slot_no} group {g}"))))
                             .id();

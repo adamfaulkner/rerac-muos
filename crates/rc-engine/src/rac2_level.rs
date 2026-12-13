@@ -101,6 +101,6 @@ pub fn load(root: &Path, index: u32) -> Result<LoadedLevel> {
     );
     Ok(LoadedLevel {
         tfrags, textures, fog, background, mobys, ties, shrubs, sky, occlusion, tfrag_lod, particles, hud: None,
-        water: Default::default(), sea: Default::default(), collision, death_z, audio: None, gameplay, moby_class_order, timings: t,
+        water: Default::default(), sea: Default::default(), collision: collision.map(std::sync::Arc::new), death_z, audio: None, gameplay, moby_class_order, timings: t,
     })
 }

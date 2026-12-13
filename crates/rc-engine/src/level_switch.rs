@@ -8,7 +8,7 @@
 //!   level to go to, Quit Game with −1 (`crate::media_render::request_level_exit` feeds it too).
 //! * [`LevelChange::start_load`] / [`LevelChange::loaded`] / [`LevelChange::swap`]: the loader the transition drives
 //!   (`read_file_entry_with_retry(level)` / `FUN_00257dc8` / the new overlay's `entry`). Every change goes through the
-//!   transition (crate::travel_render); there is no second path.
+//!   transition (crate::travel_render) or the save-state restore below.
 //!
 //! **What a change does** ([`apply_switch`], an exclusive system at the end of the frame the transition asks for it):
 //! 1. The new level was loaded on a worker thread ([`load_bundle`]: the level data, the loader's moby spawn pass with the
@@ -48,14 +48,28 @@ pub struct LevelPostStartup;
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LevelUnload;
 
+/// Frame-boundary lifecycle: flush all Update/PostUpdate entity writes before
+/// retiring the outgoing world, then start/commit the destination load.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LevelEndFrame { Retire, Switch }
+
 /// An entity a level change keeps (the main camera, the movie UI).
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct KeepAcrossLevels;
 
 /// The level generation: 0 at the boot, +1 per change. The lazy per-level set-ups re-run when it changes
 /// (`Res<LevelGeneration>::is_changed`).
-#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq, bevy::render::extract_resource::ExtractResource)]
 pub struct LevelGeneration(pub u64);
+
+pub(crate) fn light_title_boot(generation: u64) -> bool {
+    generation == 0 && crate::saves::front_end_requested()
+        && std::env::var("RC_TITLE_BOOT_LIGHT").as_deref() != Ok("0")
+}
+
+pub(crate) fn build_boot_world(generation: Res<LevelGeneration>) -> bool {
+    !light_title_boot(generation.0)
+}
 
 /// A level's data as the loader leaves it (crate::main at the boot, [`LevelChange`] at a change).
 pub struct LevelBundle {
@@ -72,7 +86,7 @@ pub fn load_bundle(root: &std::path::Path, index: u32, save: &rc_formats::moby_s
     if crate::disc_source::game(root) == crate::disc_source::Game::Rac2 {
         // Going Commando: no load-pass spawn rules (no mobys yet) and no fog zones (its section is not mapped yet).
         let spawn = crate::moby_spawn::MobySpawn { enabled: false, states: Vec::new(), ship: None };
-        let data = crate::fog_state::FogLevelData { zones: Default::default(), mesh: level.collision.clone(), lights: Default::default() };
+        let data = crate::fog_state::FogLevelData { zones: Default::default(), mesh: level.collision.as_deref().cloned(), lights: Default::default() };
         let fog = crate::fog_state::FogState::new(data, &level.fog);
         return Ok(LevelBundle { index, level, spawn, fog });
     }
@@ -85,8 +99,16 @@ pub fn load_bundle(root: &std::path::Path, index: u32, save: &rc_formats::moby_s
 #[derive(Resource, Default)]
 pub struct LevelChange {
     load: Option<Load>,
+    pending: Option<PendingLoad>,
     /// The swap was asked for: done at the end of the frame once the load is ready.
     swap: bool,
+    restore: Option<crate::save_states::Restore>,
+}
+
+struct PendingLoad {
+    index: u32,
+    save: rc_formats::moby_spawn::SpawnSave,
+    frames: u8,
 }
 
 struct Load {
@@ -95,10 +117,42 @@ struct Load {
     result: Option<anyhow::Result<LevelBundle>>,
 }
 
+/// Replay the handheld's retirement/delayed-load ordering on a local GLES
+/// renderer. The diagnostic override is disabled whenever a save card is enabled.
+pub(crate) fn handheld_lifecycle() -> bool {
+    cfg!(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64"))
+        || (cfg!(feature = "vertex-data-textures")
+            && std::env::var("RC_SAVE_DIR").as_deref() == Ok("0")
+            && std::env::var("RERAC_TEST_HANDHELD_LIFECYCLE").as_deref() == Ok("1"))
+}
+
 impl LevelChange {
+    pub(crate) fn start_restore(&mut self, restore: crate::save_states::Restore) -> bool {
+        if self.load.is_some() || self.pending.is_some() { return false; }
+        let index = restore.state.global.level as u32;
+        self.start_load(index, crate::gameplay::level_spawn_save(Some(&restore.state), index));
+        self.restore = Some(restore);
+        true
+    }
+
+    pub(crate) fn restoring(&self) -> bool { self.restore.is_some() }
+
     /// `read_file_entry_with_retry(level)` and the async loader: level `index` loads on a worker thread.
     pub fn start_load(&mut self, index: u32, save: rc_formats::moby_spawn::SpawnSave) {
-        if self.load.as_ref().is_some_and(|l| l.index == index) { return; }
+        if self.load.as_ref().is_some_and(|l| l.index == index)
+            || self.pending.as_ref().is_some_and(|l| l.index == index) { return; }
+        if handheld_lifecycle() {
+            // Allow the blanked title's deferred despawns and render assets to
+            // retire before allocating the next level on the worker thread.
+            self.load = None;
+            self.pending = Some(PendingLoad { index, save, frames: 3 });
+            self.swap = false;
+            return;
+        }
+        self.launch(index, save);
+    }
+
+    fn launch(&mut self, index: u32, save: rc_formats::moby_spawn::SpawnSave) {
         crate::level_load::level_change_started();
         let root: PathBuf = crate::level_load::extracted_root();
         let t = std::thread::Builder::new().name(format!("level {index:02} load")).spawn(move || load_bundle(&root, index, &save));
@@ -145,8 +199,51 @@ impl Plugin for LevelSwitchPlugin {
             .init_resource::<LevelGeneration>()
             .init_resource::<LevelChange>()
             .add_systems(PostStartup, run_level_startup)
-            .add_systems(Last, apply_switch);
+            .configure_sets(Last, (LevelEndFrame::Retire, LevelEndFrame::Switch).chain())
+            .add_systems(Last, launch_pending.before(apply_switch).in_set(LevelEndFrame::Switch))
+            .add_systems(Last, apply_switch.in_set(LevelEndFrame::Switch));
+        #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+        {
+            app.add_systems(Last, reclaim_loading_heap.before(apply_switch));
+            crate::heap_reclaim::install(app);
+        }
     }
+}
+
+fn launch_pending(mut change: ResMut<LevelChange>) {
+    let Some(pending) = change.pending.as_mut() else { return };
+    if pending.frames > 0 {
+        pending.frames -= 1;
+        return;
+    }
+    let pending = change.pending.take().unwrap();
+    #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+    {
+        rc_data::global().forget_unused(&crate::level_load::extracted_root());
+        crate::heap_reclaim::release_unused_pages("before next level", 0);
+    }
+    change.launch(pending.index, pending.save);
+}
+
+/// The zero-storage GLES path runs on memory-constrained Linux devices. Parsing
+/// and preparing a level leaves temporary allocations in glibc's arenas even
+/// after their Rust owners are gone. At the first completed main-world update
+/// of each level, evict source lumps with no remaining consumers and return
+/// unused pages to the kernel. Live Arcs remain cached. Later scene requests
+/// reload evicted source data normally; do not evict it on every frame.
+#[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_env = "gnu"))]
+fn reclaim_loading_heap(
+    generation: Res<LevelGeneration>,
+    device: Res<bevy::render::renderer::RenderDevice>,
+    mut previous: Local<Option<u64>>,
+) {
+    if device.limits().max_storage_buffers_per_shader_stage != 0 || *previous == Some(generation.0) { return; }
+    *previous = Some(generation.0);
+    let (entries, bytes) = rc_data::global().forget_unused(&crate::level_load::extracted_root());
+    if std::env::var("RC_RENDER_DIAG").is_ok_and(|value| value.trim() == "1") {
+        println!("level lump reclaim: generation {}, released {entries} unused entries / {bytes} payload bytes (not RSS); live consumers retained", generation.0);
+    }
+    crate::heap_reclaim::release_unused_pages("level", generation.0);
 }
 
 /// The boot's level start: [`LevelStartup`] then [`LevelPostStartup`] (after the app's `Startup`: the main camera).
@@ -157,15 +254,26 @@ fn run_level_startup(world: &mut World) {
 
 /// The swap (module docs).
 fn apply_switch(world: &mut World) {
+    if world.resource::<LevelChange>().restoring() {
+        let mut change = world.resource_mut::<LevelChange>();
+        if !change.loaded() { return; }
+        change.swap();
+    }
     let due = world.get_resource::<LevelChange>().is_some_and(|c| c.swap && c.load.as_ref().is_some_and(|l| l.result.is_some()));
     if !due { return; }
-    let load = world.resource_mut::<LevelChange>().load.take().unwrap();
-    world.resource_mut::<LevelChange>().swap = false;
+    let (load, restore) = {
+        let mut change = world.resource_mut::<LevelChange>();
+        change.swap = false;
+        (change.load.take().unwrap(), change.restore.take())
+    };
     let bundle = match load.result.unwrap() {
         Ok(b) => b,
         Err(e) => {
             // The game has no failure path (the disc read retries forever): the port stays on the old level.
             eprintln!("level switch: level {:02} not loaded ({e:#}); staying on level {:02}", load.index, crate::level_load::level_index());
+            if restore.is_some() {
+                world.resource_mut::<crate::save_states::Controls>().notice("Could not load save state");
+            }
             return;
         }
     };
@@ -185,16 +293,30 @@ fn apply_switch(world: &mut World) {
     world.insert_resource(fog);
     world.insert_resource(spawn);
     world.insert_resource(crate::Level(level));
+    if let Some(restore) = restore {
+        world.insert_resource(crate::gameplay::Persistent(restore.state));
+        world.insert_resource(crate::gameplay::Session(restore.session));
+        world.insert_resource(restore.pose);
+        world.resource_mut::<crate::save_states::Controls>().notice(format!("Loaded state {}", restore.slot + 1));
+    }
+    #[cfg(all(feature = "vertex-data-textures", target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+    {
+        // Replacing Level and running LevelUnload just dropped the outgoing
+        // planet's remaining CPU data. Release its now-unused source lumps and
+        // allocator pages before destination meshes and textures are built.
+        rc_data::global().forget_unused(&crate::level_load::extracted_root());
+        crate::heap_reclaim::release_unused_pages("between levels", world.resource::<LevelGeneration>().0);
+    }
     world.resource_mut::<LevelGeneration>().0 += 1;
     world.run_schedule(LevelStartup);
     world.run_schedule(LevelPostStartup);
     println!("level switch: level {old:02} → {index:02} in {:.1} ms (generation {})", t0.elapsed().as_secs_f64() * 1e3, world.resource::<LevelGeneration>().0);
 }
 
-/// Despawns every mesh, camera and UI root of the old level (module docs): entities with `Mesh3d`, `Mesh2d`, a
-/// `Camera` or a UI `Node` that are not [`KeepAcrossLevels`] and have no kept ancestor.
+/// Despawns every mesh (including suspended ones), camera and UI root of the old level.
+/// Kept entities and descendants of [`KeepAcrossLevels`] are preserved.
 fn despawn_level_entities(world: &mut World) {
-    let mut q = world.query_filtered::<Entity, (Or<(With<Mesh3d>, With<Mesh2d>, With<Camera>, With<Node>)>, Without<KeepAcrossLevels>)>();
+    let mut q = world.query_filtered::<Entity, (Or<(With<Mesh3d>, With<crate::hidden_world::DormantMesh>, With<Mesh2d>, With<Camera>, With<Node>)>, Without<KeepAcrossLevels>)>();
     let candidates: Vec<Entity> = q.iter(world).collect();
     let mut gone = 0usize;
     for e in candidates {
@@ -212,4 +334,56 @@ fn despawn_level_entities(world: &mut World) {
         if world.get_entity(e).is_ok() && world.despawn(e) { gone += 1; }
     }
     println!("level switch: {gone} entities of the old level despawned");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_follows_deferred_frame_writes_and_precedes_destination_spawn() {
+        #[derive(Component)]
+        struct Outgoing;
+        #[derive(Component)]
+        struct Updated;
+        #[derive(Component)]
+        struct Destination;
+        fn write(mut commands: Commands, entities: Query<Entity, With<Outgoing>>) {
+            for entity in &entities { commands.entity(entity).insert(Updated); }
+        }
+        fn retire(mut commands: Commands, entities: Query<(Entity, Has<Updated>), With<Outgoing>>) {
+            for (entity, updated) in &entities {
+                assert!(updated, "frame writes must be applied before retirement");
+                commands.entity(entity).despawn();
+            }
+        }
+        fn switch(mut commands: Commands, outgoing: Query<Entity, With<Outgoing>>) {
+            assert!(outgoing.is_empty(), "retirement commands must apply before the swap");
+            commands.spawn(Destination);
+        }
+        let mut app = App::new();
+        let old = app.world_mut().spawn(Outgoing).id();
+        app.configure_sets(Last, (LevelEndFrame::Retire, LevelEndFrame::Switch).chain())
+            .add_systems(PostUpdate, write)
+            .add_systems(Last, retire.in_set(LevelEndFrame::Retire))
+            .add_systems(Last, switch.in_set(LevelEndFrame::Switch));
+        app.update();
+        assert!(app.world().get_entity(old).is_err());
+        assert_eq!(app.world_mut().query_filtered::<Entity, With<Destination>>().iter(app.world()).count(), 1);
+    }
+
+    #[test]
+    fn dormant_meshes_unload_with_their_level_and_keep_rules_still_apply() {
+        use crate::hidden_world::DormantMesh;
+        let mut world = World::new();
+        let old = world.spawn(Mesh3d::default()).id();
+        let sleeping = world.spawn(DormantMesh(Mesh3d::default())).id();
+        let kept = world.spawn((DormantMesh(Mesh3d::default()), KeepAcrossLevels)).id();
+        let parent = world.spawn(KeepAcrossLevels).id();
+        let child = world.spawn((DormantMesh(Mesh3d::default()), ChildOf(parent))).id();
+        despawn_level_entities(&mut world);
+        assert!(world.get_entity(old).is_err());
+        assert!(world.get_entity(sleeping).is_err());
+        for entity in [kept, parent, child] { assert!(world.get_entity(entity).is_ok()); }
+    }
 }

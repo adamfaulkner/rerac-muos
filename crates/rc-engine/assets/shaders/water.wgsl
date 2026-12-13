@@ -41,8 +41,38 @@ struct FrameRecord {
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var tex_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var<uniform> fog: WaterFog;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<uniform> params: WaterParams;
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var frame_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var<storage, read> frame: array<FrameRecord>;
+#endif
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var ripple_data: texture_2d<u32>;
+#else
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> ripple: array<u32>;
+#endif
+
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+#import rerac::vertex_data::{data_words, data_u32, data_vec2u, data_vec4u, data_vec2f, data_vec3f, data_vec4f, data_mat4f}
+#endif
+
+fn read_frame(index: u32) -> FrameRecord {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    let o = index * 20u;
+    return FrameRecord(data_vec4f(frame_data, o), array<vec4<f32>, 4>(data_vec4f(frame_data, o + 4u), data_vec4f(frame_data, o + 8u), data_vec4f(frame_data, o + 12u), data_vec4f(frame_data, o + 16u)));
+#else
+    return frame[index];
+#endif
+}
+
+fn read_ripple(index: u32) -> u32 {
+#ifdef RERAC_VERTEX_DATA_TEXTURES
+    return data_u32(ripple_data, index);
+#else
+    return ripple[index];
+#endif
+}
+
 
 struct WaterVertex {
     @location(0) position: vec3<f32>,
@@ -55,8 +85,16 @@ struct WaterVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     // Gouraud RGB bytes / 128 and GS F / 255, screen-space linear like the GS.
+#ifdef RERAC_GLES
+    @location(1) color: vec3<f32>,
+#else
     @location(1) @interpolate(linear) color: vec3<f32>,
+#endif
+#ifdef RERAC_GLES
+    @location(2) fog: f32,
+#else
     @location(2) @interpolate(linear) fog: f32,
+#endif
 }
 
 fn wobble(f: FrameRecord, g: u32) -> vec2<f32> {
@@ -74,7 +112,7 @@ fn vertex(v: WaterVertex) -> WaterVertexOutput {
     var c = v.tag.x;
     var drop = false;
     if (kind < 2u) {
-        let f = frame[params.ids.x];
+        let f = read_frame(params.ids.x);
         let w = f.misc.x;
         z = v.position.z * w + v.z1 * (1.0 - w);
         let wob = wobble(f, v.tag.y & 7u);
@@ -82,16 +120,16 @@ fn vertex(v: WaterVertex) -> WaterVertexOutput {
     } else {
         let base = params.ids.y;
         // A sub-block outside the patch's mask is dropped (below).
-        drop = ((ripple[base] >> (v.tag.x & 0xffu)) & 1u) == 0u;
+        drop = ((read_ripple(base) >> (v.tag.x & 0xffu)) & 1u) == 0u;
         let g = base + 4u + v.tag.y * 6u;
-        pos = vec3<f32>(bitcast<f32>(ripple[g]), bitcast<f32>(ripple[g + 1u]), bitcast<f32>(ripple[g + 2u]));
+        pos = vec3<f32>(bitcast<f32>(read_ripple(g)), bitcast<f32>(read_ripple(g + 1u)), bitcast<f32>(read_ripple(g + 2u)));
         z = pos.z;
         let k = base + params.ids.z + (v.tag.x >> 8u) * 2u;
-        uv = vec2<f32>(bitcast<f32>(ripple[k]), bitcast<f32>(ripple[k + 1u]));
+        uv = vec2<f32>(bitcast<f32>(read_ripple(k)), bitcast<f32>(read_ripple(k + 1u)));
         if (kind == 3u) {
-            uv = vec2<f32>(bitcast<f32>(ripple[g + 3u]), bitcast<f32>(ripple[g + 4u]));
+            uv = vec2<f32>(bitcast<f32>(read_ripple(g + 3u)), bitcast<f32>(read_ripple(g + 4u)));
         }
-        c = ripple[g + 5u];
+        c = read_ripple(g + 5u);
     }
     // Game (x, y, z) -> Bevy (x, z, -y).
     let p = vec3<f32>(pos.x, z, -pos.y);
@@ -105,6 +143,11 @@ fn vertex(v: WaterVertex) -> WaterVertexOutput {
         // All vertices of the sub-block on one point outside the clip volume: no fragments.
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
+#ifdef RERAC_GLES
+    // Cancel perspective interpolation for the GS screen-space attributes.
+    out.color *= out.position.w;
+    out.fog *= out.position.w;
+#endif
     return out;
 }
 
@@ -115,7 +158,13 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment(in: WaterVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(raw: WaterVertexOutput) -> @location(0) vec4<f32> {
+    var in = raw;
+#ifdef RERAC_GLES
+    // Fragment position.w is reciprocal clip w, not vertex clip w.
+    in.color *= raw.position.w;
+    in.fog *= raw.position.w;
+#endif
     let t = textureSample(tex, tex_sampler, in.uv);
     // MODULATE on the display bytes: floor(Ct·Cv / 128), clamped to 255.
     let ct = round(t.rgb * 255.0);

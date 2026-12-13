@@ -265,14 +265,91 @@ pub fn front_end(lang: u32, rand: i32) -> rc_game::frontend::FrontEnd {
     }
     match crate::disc_source::read(&root, "global/irx.bin").map_err(|e| e.to_string()).and_then(|b| BootPictures::parse(&b).map_err(|e| e.to_string())) {
         Ok(p) => {
-            fe.still_tex = p.picture(BootPicture::Still { pal: false }).ok().map(Arc::new);
+            fe.still_tex = p.picture(BootPicture::Still { pal: false }).ok().map(opaque_boot_picture).map(Arc::new);
             let warn = if check == 2 { BootPicture::NoSpace { lang } } else { BootPicture::NoCard { lang } };
-            fe.warning_tex = p.picture(warn).ok().map(Arc::new);
+            fe.warning_tex = p.picture(warn).ok().map(opaque_boot_picture).map(Arc::new);
         }
         Err(e) => eprintln!("saves: the boot pictures not read ({e})"),
     }
     println!("saves: front end: card check {check}, first attract movie {}", fe.attract_next);
     fe
+}
+
+/// The boot copied these PSMCT32 frames straight into the GS framebuffer, so
+/// their stored alpha was unused (the retail pictures contain zero). The port
+/// samples them through the menu's blending shader instead: use opaque GS
+/// alpha there while retaining every RGB byte. Title logos keep their own alpha.
+fn opaque_boot_picture(mut picture: rc_formats::texture::Texture) -> rc_formats::texture::Texture {
+    for pixel in picture.rgba.chunks_exact_mut(4) { pixel[3] = 0x80; }
+    picture
+}
+
+#[cfg(test)]
+mod boot_picture_tests {
+    use super::opaque_boot_picture;
+    use rc_formats::frontend::{BootPicture, BootPictures, FRAME_H, FRAME_W, TitleWad};
+    use rc_formats::texture::Texture;
+
+    fn assert_opaque_rgb(raw: Texture) {
+        let got = opaque_boot_picture(raw.clone());
+        assert_eq!((got.width, got.height), (raw.width, raw.height));
+        assert_eq!(got.rgba.len(), raw.rgba.len());
+        for (before, after) in raw.rgba.chunks_exact(4).zip(got.rgba.chunks_exact(4)) {
+            assert_eq!(&after[..3], &before[..3]);
+            assert_eq!(after[3], 0x80);
+        }
+    }
+
+    #[test]
+    fn decoded_boot_frame_uses_opaque_alpha_without_changing_rgb() {
+        let rgba: Vec<u8> = (0..FRAME_W * FRAME_H)
+            .flat_map(|i| [(i % 251) as u8, 0x55, 0xa3, if i % 2 == 0 { 0 } else { 0x23 }])
+            .collect();
+        // A complete boot-frame WAD, with literal packets separated by empty
+        // dummy packets. Decode through the production IRX and WAD readers.
+        let mut wad = vec![0; 16];
+        wad[..3].copy_from_slice(b"WAD");
+        for chunk in rgba.chunks(272) {
+            assert!((18..=273).contains(&chunk.len()));
+            wad.extend_from_slice(&[0, (chunk.len() - 18) as u8]);
+            wad.extend_from_slice(chunk);
+            wad.extend_from_slice(&[0x11, 0, 0]);
+        }
+        let size = wad.len() as u32;
+        wad[3..7].copy_from_slice(&size.to_le_bytes());
+        let mut irx = vec![0; 0x70];
+        irx[0x10..0x14].copy_from_slice(&0x70u32.to_le_bytes());
+        irx[0x14..0x18].copy_from_slice(&size.to_le_bytes());
+        irx.extend_from_slice(&wad);
+        let raw = BootPictures::parse(&irx).unwrap().picture(BootPicture::NoCard { lang: 0 }).unwrap();
+        assert_eq!(raw.rgba, rgba, "the format reader retains the stored pixels");
+        assert_opaque_rgb(raw);
+    }
+
+    #[test]
+    fn extracted_boot_frames_are_visible_and_title_alpha_is_preserved() {
+        let root = rc_formats::test_data::root();
+        let Ok(irx) = std::fs::read(root.join("global/irx.bin")) else {
+            eprintln!("skipped: no extracted boot pictures");
+            return;
+        };
+        let pictures = BootPictures::parse(&irx).unwrap();
+        for kind in [BootPicture::Still { pal: false }, BootPicture::NoCard { lang: 0 }, BootPicture::NoSpace { lang: 0 }] {
+            let raw = pictures.picture(kind).unwrap();
+            assert!(raw.rgba.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]));
+            assert!(raw.rgba.chunks_exact(4).any(|p| p[3] == 0));
+            assert_opaque_rgb(raw);
+        }
+        // The title logo follows a different draw path; retain its genuine
+        // transparency instead of applying the boot-frame conversion to it.
+        let lump = std::fs::read(root.join("global/unknown_14e8.bin")).unwrap();
+        let bytes = if rc_formats::wad::is_wad(&lump) { rc_formats::wad::decompress(&lump).unwrap() } else { lump.clone() };
+        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+        let start = word(1) + word(0x21);
+        let logo = TitleWad::parse(&lump).unwrap().logo;
+        assert_eq!(logo.rgba, bytes[start..start + logo.rgba.len()]);
+        assert!(logo.rgba.chunks_exact(4).any(|p| p[3] != 0x80));
+    }
 }
 
 #[cfg(test)]

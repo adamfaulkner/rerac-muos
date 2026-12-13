@@ -143,10 +143,17 @@ fn composite(in: UiVertexOutput) -> @location(0) vec4<f32> {
     // lock markers) adds its colour, as the GS adds it onto the frame (in linear light: exact over black). Discarding
     // those dropped every additive draw outside the HUD's covered areas.
     // Above 1: `composite_over_sub` / `composite_over_out` (the GS blend with As > 1 subtracts the frame).
+#ifdef HUD_EXACT_ALPHA
     if c.a > 1.0 {
         discard;
     }
+#endif
+    // Without the two overflow passes, keep these pixels visible as opaque straight colour (legacy HUD).
+    // The additive path below is unchanged.
     if c.a <= 0.0 {
+#ifdef HUD_EARLY_BLACK
+        if max(c.r, max(c.g, c.b)) <= 0.0 { discard; }
+#endif
         let add = to_linear(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
         if max(add.r, max(add.g, add.b)) <= 0.0 {
             discard;
@@ -192,6 +199,9 @@ fn composite_over_out(in: UiVertexOutput) -> @location(0) vec4<f32> {
 fn composite_static(in: UiVertexOutput) -> @location(0) vec4<f32> {
     // The target's own size: 512×416, wider in 16:9 (crate::display; crate::hud_render widens the layer).
     let c = sample_layer(in.uv);
+#ifdef HUD_EARLY_BLACK
+    if c.a <= 0.0 && max(c.r, max(c.g, c.b)) <= 0.0 { discard; }
+#endif
     let rgb = to_linear(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     let a = clamp(c.a, 0.0, 1.0);
     if a <= 0.0 && max(rgb.r, max(rgb.g, rgb.b)) <= 0.0 {

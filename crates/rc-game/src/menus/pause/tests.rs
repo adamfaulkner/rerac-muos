@@ -526,5 +526,3 @@ fn port_page_from_the_disc() {
     m.tick(&press(button::TRIANGLE), &mut g, &env);
     assert_eq!(m.target, port::OPTIONS);
 }
-
-

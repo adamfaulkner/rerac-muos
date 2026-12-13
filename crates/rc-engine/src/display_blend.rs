@@ -33,7 +33,7 @@
 //! **Cost.** When a view has effect items: two full-frame conversion passes (and the MSAA resolve of the effect
 //! target); none otherwise. Measured in docs/plan/particles.md "Display-space blending".
 
-use bevy::core_pipeline::core_3d::{main_transparent_pass_3d, Transparent3d};
+use bevy::core_pipeline::core_3d::{main_transparent_pass_3d, Transparent3d, CORE_3D_DEPTH_FORMAT};
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
@@ -42,7 +42,7 @@ use bevy::render::render_phase::{SortedRenderPhase, ViewSortedRenderPhases};
 use bevy::render::render_resource::binding_types::texture_2d;
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor, BlendOperation, BlendState,
-    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FragmentState, LoadOp, MultisampleState, Operations,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, DepthStencilState, Extent3d, FragmentState, LoadOp, MultisampleState, Operations,
     PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, StoreOp, TextureDescriptor,
     TextureDimension, TextureFormat, TextureSampleType, TextureUsages, VertexState,
 };
@@ -64,12 +64,19 @@ pub const PREMULTIPLIED: BlendState = BlendState {
     alpha: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::OneMinusSrcAlpha, operation: BlendOperation::Add },
 };
 
+/// Experimental handheld tradeoff: blend effects in the main linear-light target.
+fn fast_effects() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RC_FAST_EFFECTS").as_deref() == Ok("1"))
+}
+
 /// Makes a material pipeline an effect pipeline: the display-encoded target and [`PREMULTIPLIED`]. The entity drawn
 /// with it must carry [`DisplayEffect`] (it is drawn only by [`effect_pass`]).
 pub fn specialize(descriptor: &mut RenderPipelineDescriptor) {
     if let Some(f) = descriptor.fragment.as_mut() {
+        if fast_effects() { f.shader_defs.push("RC_FAST_EFFECTS".into()); }
         for t in f.targets.iter_mut().flatten() {
-            t.format = EFFECT_FORMAT;
+            if !fast_effects() { t.format = EFFECT_FORMAT; }
             t.blend = Some(PREMULTIPLIED);
         }
     }
@@ -103,6 +110,7 @@ pub struct DisplayBlendPlugin;
 
 impl Plugin for DisplayBlendPlugin {
     fn build(&self, app: &mut App) {
+        if fast_effects() { info!("effects: experimental linear-light blending enabled"); }
         let import = app.world().resource::<AssetServer>().load(IMPORT_PATH);
         app.insert_resource(DisplayBlendShader(import));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
@@ -163,6 +171,15 @@ impl EffectPipelines {
                     entry_point: Some(if to_display { "to_display" } else { "to_linear" }.into()),
                     targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
                 }),
+                // The first fullscreen conversion shares a pass with the
+                // depth-tested effects, but must leave scene depth untouched.
+                depth_stencil: to_display.then_some(DepthStencilState {
+                    format: CORE_3D_DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: default(),
+                    bias: default(),
+                }),
                 multisample: MultisampleState { count: samples, ..default() },
                 ..default()
             })
@@ -198,6 +215,7 @@ fn prepare_targets(
     mut textures: ResMut<TextureCache>,
     views: Query<(Entity, &ExtractedCamera, &ExtractedView, &ViewTarget)>,
 ) {
+    if fast_effects() { return; }
     let Some(pipes) = pipes else { return };
     for (e, cam, view, target) in &views {
         let has = phases.get(&view.retained_view_entity).is_some_and(|p| p.items.keys().any(|k| set.0.contains(&k.1)));
@@ -263,6 +281,19 @@ fn effect_pass(
     let stash = world.resource::<EffectStash>();
     let guard = stash.0.lock().unwrap_or_else(|e| e.into_inner());
     let Some(phase) = guard.get(&view_entity).filter(|p| !p.items.is_empty()) else { return };
+    if fast_effects() {
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("effects: linear-light blend"),
+            color_attachments: &[Some(target.get_color_attachment())],
+            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(v) = camera.viewport.as_ref() { pass.set_camera_viewport(v); }
+        if let Err(err) = phase.render(&mut pass, world, view_entity) { error!("effects: {err:?}"); }
+        return;
+    }
     let (Some(pipes), Some(t)) = (pipes, targets) else { return };
     let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
     let format = target.main_texture_format();
@@ -280,12 +311,13 @@ fn effect_pass(
         Some(ms) => (&ms.default_view, Some(&t.res.default_view)),
         None => (&t.res.default_view, None),
     };
-    // 1. The frame (resolved) as display bytes.
+    // 1–2. Convert the entire frame, then blend effects against scene depth.
+    // Resolve only after the effects, just as in the separate-pass path.
     {
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("effects: frame to display bytes"),
-            color_attachments: &[Some(RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: None, ops: Operations { load: LoadOp::Load, store: StoreOp::Store } })],
-            depth_stencil_attachment: None,
+            label: Some("effects: frame conversion and display-space blend"),
+            color_attachments: &[Some(RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: resolve.map(|v| &**v), ops: Operations { load: LoadOp::Load, store: StoreOp::Store } })],
+            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -293,17 +325,6 @@ fn effect_pass(
         pass.set_render_pipeline(to_display);
         pass.set_bind_group(0, &from_frame, &[]);
         pass.draw(0..3, 0..1);
-    }
-    // 2. The effects, blended by the hardware on those bytes, depth-tested against the scene.
-    {
-        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("effects: display-space blend"),
-            color_attachments: &[Some(RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: resolve.map(|v| &**v), ops: Operations { load: LoadOp::Load, store: StoreOp::Store } })],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
         if let Some(v) = camera.viewport.as_ref() { pass.set_camera_viewport(v); }
         if let Err(err) = phase.render(&mut pass, world, view_entity) { error!("effects: {err:?}"); }
     }

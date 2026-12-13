@@ -27,6 +27,8 @@
 //!   mode): indirect mode orders the instances of each instanced draw with GPU atomics, see
 //!   [`no_indirect_drawing`];
 //! - the blended (Transparent3d) phase breaks equal-distance ties by entity, see [`stable_transparent_order`].
+//! - depth-writing alpha-mask batches use scene entity order rather than GPU resource IDs,
+//!   see [`crate::mask_order`].
 //!
 //! The capture also refuses to fire while the render world still has pipelines compiling (Bevy compiles
 //! them asynchronously, so a mesh whose pipeline is not ready is silently skipped): if frame N is reached
@@ -55,7 +57,8 @@ use bevy::core_pipeline::core_3d::Transparent3d;
 use bevy::math::FloatOrd;
 use bevy::prelude::*;
 use bevy::render::render_phase::{sort_phase_system, ViewSortedRenderPhases};
-use bevy::render::render_resource::PipelineCache;
+use bevy::render::render_resource::{CachedPipelineState, ComputePipelineId, Pipeline, PipelineCache, PipelineDescriptor, RenderPipelineId};
+use bevy::render::renderer::RenderDevice;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::OnMonitor;
 use bevy::render::view::NoIndirectDrawing;
@@ -105,11 +108,89 @@ pub fn dump_realtime() -> bool { env("RC_DUMP_REALTIME").as_deref() == Some("1")
 
 /// Pipeline cache state as seen by the render world at the end of its last frame.
 #[derive(Resource, Clone, Default)]
-struct PipelineStatus(Arc<[AtomicU64; 2]>);
+pub(crate) struct PipelineStatus(Arc<[AtomicU64; 2]>);
 
 impl PipelineStatus {
     /// (pipelines known, pipelines still waiting to be created).
-    fn get(&self) -> (u64, u64) { (self.0[0].load(Ordering::Acquire), self.0[1].load(Ordering::Acquire)) }
+    pub(crate) fn get(&self) -> (u64, u64) { (self.0[0].load(Ordering::Acquire), self.0[1].load(Ordering::Acquire)) }
+    #[cfg(all(test, feature = "vertex-data-textures"))]
+    pub(crate) fn set_for_test(&self, known: u64, waiting: u64) {
+        self.0[0].store(known, Ordering::Release);
+        self.0[1].store(waiting, Ordering::Release);
+    }
+}
+
+/// Shared by captures and retained HUD rendering in ordinary play. Install
+/// once, so caching has the same readiness protection outside a benchmark.
+pub(crate) fn ensure_pipeline_status(app: &mut App) {
+    if app.world().contains_resource::<PipelineStatus>() { return; }
+    let status = PipelineStatus::default();
+    if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+        render_app.insert_resource(status.clone()).add_systems(Render, record_pipelines.in_set(RenderSystems::Cleanup));
+        if env("RC_PIPELINE_TRACE").as_deref() == Some("1") {
+            render_app.add_systems(Render, trace_pipeline_changes.in_set(RenderSystems::Cleanup));
+        }
+    }
+    app.insert_resource(status);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TracedPipelineState {
+    Queued,
+    Creating,
+    WaitingForShader,
+    Error,
+    Render(RenderPipelineId),
+    Compute(ComputePipelineId),
+}
+
+/// Diagnostic only: record new or replaced pipeline variants after the render
+/// queue has been processed. It identifies variants, not individual timings.
+fn trace_pipeline_changes(
+    cache: Res<PipelineCache>, server: Res<AssetServer>, device: Res<RenderDevice>,
+    mut previous: Local<Vec<TracedPipelineState>>, mut frame: Local<u64>,
+    mut started: Local<Option<std::time::Instant>>,
+) {
+    let elapsed = started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+    *frame += 1;
+    let frame_number = *frame;
+    if previous.len() > cache.pipelines().count() { previous.clear(); }
+    let shader_path = |shader: &Handle<bevy::shader::Shader>| {
+        server.get_path(shader.id()).map(|path| path.to_string()).unwrap_or_else(|| format!("{:?}", shader.id()))
+    };
+    for (id, pipeline) in cache.pipelines().enumerate() {
+        let state = match &pipeline.state {
+            CachedPipelineState::Queued => TracedPipelineState::Queued,
+            CachedPipelineState::Creating(_) => TracedPipelineState::Creating,
+            CachedPipelineState::Err(bevy::shader::ShaderCacheError::ShaderNotLoaded(_)
+                | bevy::shader::ShaderCacheError::ShaderImportNotYetAvailable) => TracedPipelineState::WaitingForShader,
+            CachedPipelineState::Err(_) => TracedPipelineState::Error,
+            CachedPipelineState::Ok(Pipeline::RenderPipeline(p)) => TracedPipelineState::Render(p.id()),
+            CachedPipelineState::Ok(Pipeline::ComputePipeline(p)) => TracedPipelineState::Compute(p.id()),
+        };
+        if previous.get(id) == Some(&state) { continue; }
+        if id == previous.len() { previous.push(state); } else { previous[id] = state; }
+        if disabled_sparse_placeholder(&pipeline.descriptor, device.limits().max_storage_buffers_per_shader_stage) { continue; }
+        let status = match state {
+            TracedPipelineState::Queued => "queued", TracedPipelineState::Creating => "creating",
+            TracedPipelineState::WaitingForShader => "waiting_shader",
+            TracedPipelineState::Error => "error", TracedPipelineState::Render(_) | TracedPipelineState::Compute(_) => "ready",
+        };
+        match &pipeline.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(d) => println!(
+                "pipeline trace: frame={frame_number} elapsed={elapsed:.3}s id={id} state={status} label={:?} vertex={} vertex_defs={:?} fragment={:?} fragment_defs={:?} depth_write={:?} msaa={} strides={:?} targets={:?}",
+                d.label, shader_path(&d.vertex.shader), d.vertex.shader_defs,
+                d.fragment.as_ref().map(|f| shader_path(&f.shader)), d.fragment.as_ref().map(|f| &f.shader_defs),
+                d.depth_stencil.as_ref().map(|s| s.depth_write_enabled), d.multisample.count,
+                d.vertex.buffers.iter().map(|b| b.array_stride).collect::<Vec<_>>(),
+                d.fragment.as_ref().map(|f| f.targets.iter().map(|t| t.as_ref().map(|t| t.format)).collect::<Vec<_>>()),
+            ),
+            PipelineDescriptor::ComputePipelineDescriptor(d) => println!(
+                "pipeline trace: frame={frame_number} elapsed={elapsed:.3}s id={id} state={status} label={:?} compute={} defs={:?}",
+                d.label, shader_path(&d.shader), d.shader_defs,
+            ),
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -143,7 +224,9 @@ fn no_live_input(
     mut motion: ResMut<bevy::input::mouse::AccumulatedMouseMotion>,
     mut scroll: ResMut<bevy::input::mouse::AccumulatedMouseScroll>,
     mut pads: Query<&mut bevy::input::gamepad::Gamepad>,
+    edges: Option<ResMut<crate::input_map::TickButtons>>,
 ) {
+    if let Some(mut edges) = edges { edges.suppress(); }
     keys.reset_all();
     mouse.reset_all();
     motion.delta = Vec2::ZERO;
@@ -168,7 +251,7 @@ impl Plugin for DeterminismPlugin {
             app.insert_resource(Time::<Fixed>::from_hz(TICK_HZ)).insert_resource(TimeUpdateStrategy::FixedTimesteps(1));
             // No live input in frame-exact mode: a key the OS delivers to the new window (a stray R respawned Ratchet in
             // one of ten identical captures) must not change the run. Scripted pads (`RC_PLAY_SCRIPT`) are not device input.
-            app.add_systems(PreUpdate, no_live_input.after(bevy::input::InputSystems));
+            app.add_systems(PreUpdate, no_live_input.in_set(crate::input_map::InputPhase::Clear).after(bevy::input::InputSystems));
             match tick_pattern() {
                 Some(p) => {
                     app.add_systems(First, pattern_steps.before(bevy::time::TimeSystems));
@@ -183,9 +266,10 @@ impl Plugin for DeterminismPlugin {
                 stable_transparent_order.after(sort_phase_system::<Transparent3d>).in_set(RenderSystems::PhaseSort),
             );
         }
+        crate::mask_order::install(app);
         let dump = dump_frames();
         let frame = screenshot_frame();
-        if frame.is_none() && dump.is_none() { return; }
+        if frame.is_none() && dump.is_none() && !crate::performance::enabled() { return; }
         let path = std::env::var_os("RC_SCREENSHOT");
         if frame.is_some() && path.is_none() {
             eprintln!("RC_SCREENSHOT_FRAME is set without RC_SCREENSHOT: no capture");
@@ -195,11 +279,7 @@ impl Plugin for DeterminismPlugin {
         // the window (the frame presented on black).
         let target = (env("RC_CAPTURE_WINDOW").as_deref() != Some("1")).then(|| app.world().resource::<crate::display::GameFrame>().image.clone());
         if target.is_some() { println!("determinism: capturing the game frame (RC_CAPTURE_WINDOW=1 captures the window)"); }
-        let status = PipelineStatus::default();
-        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.insert_resource(status.clone()).add_systems(Render, record_pipelines.in_set(RenderSystems::Cleanup));
-        }
-        app.insert_resource(status);
+        ensure_pipeline_status(app);
         if let Some(range) = dump {
             let dir = PathBuf::from(std::env::var_os("RC_DUMP_DIR").unwrap_or_else(|| "frames".into()));
             if let Err(e) = std::fs::create_dir_all(&dir) { eprintln!("RC_DUMP_FRAMES: cannot create {}: {e}", dir.display()); }
@@ -264,9 +344,54 @@ fn stable_transparent_order(mut phases: ResMut<ViewSortedRenderPhases<Transparen
     }
 }
 
-fn record_pipelines(cache: Res<PipelineCache>, status: Res<PipelineStatus>) {
+/// Bevy 0.19.1 queues this null-shader placeholder even when its capability
+/// guard disables sparse updates. No jobs can reach it: their preparation
+/// returns at the absent bind-group layout. Do not wait forever for it, and do
+/// not exempt any real shader or any other compute/render pipeline.
+pub(crate) fn disabled_sparse_placeholder(descriptor: &PipelineDescriptor, storage_limit: u32) -> bool {
+    matches!(descriptor, PipelineDescriptor::ComputePipelineDescriptor(d)
+        if storage_limit < 3 && d.label.as_deref() == Some("sparse buffer update pipeline")
+            && d.shader == Handle::<bevy::shader::Shader>::default() && d.layout.is_empty())
+}
+
+fn record_pipelines(
+    cache: Res<PipelineCache>, status: Res<PipelineStatus>, device: Res<RenderDevice>,
+    slabs: Option<Res<bevy::render::mesh::allocator::MeshAllocator>>,
+    mut slab_diagnostic: Local<Option<(usize, u64)>>,
+    mut diagnostic: Local<Option<(std::time::Instant, Vec<String>)>>,
+) {
     status.0[0].store(cache.pipelines().count() as u64, Ordering::Release);
-    status.0[1].store(cache.waiting_pipelines().count() as u64, Ordering::Release);
+    let storage_limit = device.limits().max_storage_buffers_per_shader_stage;
+    let waiting = cache.pipelines().filter(|pipeline|
+        !matches!(pipeline.state, CachedPipelineState::Ok(_))
+            && !disabled_sparse_placeholder(&pipeline.descriptor, storage_limit)).count();
+    status.0[1].store(waiting as u64, Ordering::Release);
+    if env("RC_RENDER_DIAG").as_deref() != Some("1") { return; }
+    if let Some(slabs) = slabs {
+        let capacity = (slabs.slab_count(), slabs.slabs_size());
+        if *slab_diagnostic != Some(capacity) {
+            info!("render mesh slabs: {} buffers, {} bytes capacity (current mesh vertex/index/morph buffers only; excludes retired buffers, staging, textures and driver allocations)", capacity.0, capacity.1);
+            *slab_diagnostic = Some(capacity);
+        }
+    }
+    if diagnostic.as_ref().is_some_and(|(when, _)| when.elapsed().as_secs() < 5) { return; }
+    let pending: Vec<_> = cache.pipelines().enumerate().filter_map(|(index, pipeline)| {
+        if matches!(pipeline.state, CachedPipelineState::Ok(_)) { return None; }
+        if disabled_sparse_placeholder(&pipeline.descriptor, storage_limit) { return None; }
+        let description = match &pipeline.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(d) => format!("render {:?}, vertex {:?}, fragment {:?}", d.label, d.vertex.shader, d.fragment.as_ref().map(|f| &f.shader)),
+            PipelineDescriptor::ComputePipelineDescriptor(d) => format!("compute {:?}, shader {:?}", d.label, d.shader),
+        };
+        Some(format!("{index}: {description}: {:?}", pipeline.state))
+    }).collect();
+    if diagnostic.as_ref().is_none_or(|(_, previous)| *previous != pending) {
+        for line in &pending { info!("pending pipeline {line}"); }
+        if pending.is_empty() {
+            let disabled = cache.pipelines().filter(|p| disabled_sparse_placeholder(&p.descriptor, storage_limit)).count();
+            info!("all {} active pipelines ready; {} disabled null sparse-update placeholders", cache.pipelines().count() - disabled, disabled);
+        }
+    }
+    *diagnostic = Some((std::time::Instant::now(), pending));
 }
 
 /// See the module docs ("Monitor blips"): a window must not be despawned with a monitor entity.
@@ -366,4 +491,61 @@ fn frame_screenshot(
             exit.write(AppExit::Success);
         },
     );
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use bevy::render::render_resource::ComputePipelineDescriptor;
+    use bevy::shader::Shader;
+
+    #[test]
+    fn platform_input_is_observed_before_filter_and_gameplay_samples_after_it() {
+        use crate::input_map::{self, InputPhase, PadFrame};
+        #[derive(Resource, Default)]
+        struct Observed([u8; 18]);
+        fn observe(
+            keys: Res<ButtonInput<KeyCode>>,
+            mouse: Res<ButtonInput<MouseButton>>,
+            motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
+            pads: Query<&Gamepad>,
+            mut result: ResMut<Observed>,
+        ) {
+            result.0 = input_map::sample(&keys, &mouse, &motion, pads.iter().next()).bytes();
+        }
+        for filtered in [false, true] {
+            let mut app = App::new();
+            app.add_plugins(bevy::input::InputPlugin)
+                .init_resource::<Observed>()
+                .init_resource::<PadFrame>();
+            input_map::configure_sampling(&mut app);
+            app.add_systems(PreUpdate, observe.in_set(InputPhase::Observe))
+                .add_systems(PreUpdate, input_map::sample_system.after(InputPhase::Clear));
+            if filtered { app.add_systems(PreUpdate, no_live_input.in_set(InputPhase::Clear)); }
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+            let mut pad = Gamepad::default();
+            pad.digital_mut().press(GamepadButton::South);
+            pad.analog_mut().set(GamepadAxis::LeftStickX, 0.75);
+            app.world_mut().spawn(pad);
+            app.update();
+            let observed = [255, 191, 127, 127, 255, 128, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0];
+            let neutral = [255, 255, 127, 127, 127, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(app.world().resource::<Observed>().0, observed);
+            assert_eq!(app.world().resource::<PadFrame>().0.bytes(), if filtered { neutral } else { observed });
+        }
+    }
+
+    #[test]
+    fn capture_exempts_only_the_disabled_null_sparse_updater() {
+        let mut descriptor = ComputePipelineDescriptor { label: Some("sparse buffer update pipeline".into()), ..default() };
+        let pipeline = |d: &ComputePipelineDescriptor| PipelineDescriptor::ComputePipelineDescriptor(Box::new(d.clone()));
+        assert!(disabled_sparse_placeholder(&pipeline(&descriptor), 0));
+        assert!(disabled_sparse_placeholder(&pipeline(&descriptor), 2));
+        assert!(!disabled_sparse_placeholder(&pipeline(&descriptor), 3));
+        descriptor.label = Some("another compute pipeline".into());
+        assert!(!disabled_sparse_placeholder(&pipeline(&descriptor), 0));
+        descriptor.label = Some("sparse buffer update pipeline".into());
+        descriptor.shader = Assets::<Shader>::default().add(Shader::from_wgsl("", "synthetic-sparse.wgsl"));
+        assert!(!disabled_sparse_placeholder(&pipeline(&descriptor), 0));
+    }
 }

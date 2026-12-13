@@ -7,7 +7,7 @@
 //! | [`AntiAliasing`] | Original (the game's own softening passes: the AA blit and the display copy), Off, 2x / 4x / 8x multisampling | crate::aa_blit, crate::render_settings (the samples) |
 //! | [`Hud`] | Original (the 512×416 HUD scaled up smoothly, as the TV showed it), Sharp pixels | crate::hud_render composite |
 //! | [`Textures`] | Original (the GS mip rule, one level per pixel), Smooth (blended levels), Sharp (the GPU's own choice, anisotropic) | the world shaders, through crate::game_camera's shared fog buffer |
-//! | [`Detail`] | Original (the game's LOD distances), Far (×2), Farther (×4), Maximum (the full model whenever it is drawn) | crate::tfrag_lod, crate::tie_lod, crate::moby_render, crate::shrub_render (drawing only: the game logic keeps its own decisions) |
+//! | [`Detail`] | Minimal (×0.25), Reduced (×0.5), Original (the game's LOD distances), Far (×2), Farther (×4), Maximum (the full model whenever it is drawn) | crate::tfrag_lod, crate::tie_lod, crate::moby_render, crate::shrub_render (drawing only: the game logic keeps its own decisions) |
 //!
 //! Persisted in the port settings file (`crate::render_settings::save_key`); `RC_HUD`-style switches are not used here
 //! (`RC_HUD=0` already hides the HUD): `RC_GFX_ANTI_ALIASING`, `RC_GFX_HUD`, `RC_GFX_TEXTURES`, `RC_GFX_DETAIL` (the
@@ -109,6 +109,44 @@ pub enum Textures {
     Sharp,
 }
 
+/// The Original path can discard the unused gradient/filtering branches on GLES.
+/// Keep this in the material key so changing Port Options re-specializes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorldMaterialKey {
+    pub pass: crate::gs_state::GsPass,
+    pub original_textures: bool,
+}
+
+impl WorldMaterialKey {
+    pub fn specialize_world(self, descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
+        self.pass.specialize_world(descriptor);
+        if self.original_textures {
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push("RERAC_ORIGINAL_TEXTURES".into());
+            }
+        }
+    }
+}
+
+pub(crate) trait WorldTextureMaterial: Asset {
+    fn original_textures(&self) -> bool;
+    fn set_original_textures(&mut self, value: bool);
+}
+
+fn sync_texture_mode<M: WorldTextureMaterial>(
+    graphics: Res<GraphicsSettings>,
+    materials: Option<ResMut<Assets<M>>>,
+) {
+    let Some(mut materials) = materials else { return };
+    if !graphics.is_changed() && !materials.is_changed() { return; }
+    let original = cfg!(feature = "vertex-data-textures") && graphics.textures == Textures::Original;
+    // Do not use iter_mut: that would dirty every material every frame and
+    // repeatedly rebuild its GPU bindings. Also handles newly loaded levels.
+    let changed: Vec<_> = materials.iter()
+        .filter_map(|(id, material)| (material.original_textures() != original).then_some(id)).collect();
+    for id in changed { materials.get_mut(id).unwrap().set_original_textures(original); }
+}
+
 impl GfxOption for Textures {
     const ALL: &'static [Self] = &[Textures::Original, Textures::Smooth, Textures::Sharp];
     const KEY: &'static str = "textures";
@@ -129,6 +167,10 @@ pub enum Detail {
     Far,
     Farther,
     Maximum,
+    /// Reach the existing lower LODs sooner; simulation distances stay intact.
+    Reduced,
+    /// Prefer existing cheaper geometry at a quarter of the original distances.
+    Minimal,
 }
 
 impl Detail {
@@ -140,12 +182,15 @@ impl Detail {
             Detail::Far => 2.0,
             Detail::Farther => 4.0,
             Detail::Maximum => 1000.0,
+            Detail::Reduced => 0.5,
+            Detail::Minimal => 0.25,
         }
     }
 }
 
 impl GfxOption for Detail {
-    const ALL: &'static [Self] = &[Detail::Original, Detail::Far, Detail::Farther, Detail::Maximum];
+    // Append new options so every previously saved/UI index stays unchanged.
+    const ALL: &'static [Self] = &[Detail::Original, Detail::Far, Detail::Farther, Detail::Maximum, Detail::Reduced, Detail::Minimal];
     const KEY: &'static str = "detail";
     fn key(self) -> &'static str {
         match self {
@@ -153,6 +198,8 @@ impl GfxOption for Detail {
             Detail::Far => "far",
             Detail::Farther => "farther",
             Detail::Maximum => "maximum",
+            Detail::Reduced => "reduced",
+            Detail::Minimal => "minimal",
         }
     }
 }
@@ -200,6 +247,14 @@ impl GraphicsSettings {
     /// The settings file's values, then the `RC_GFX_*` switches over them.
     pub fn startup() -> Self {
         let mut s = GraphicsSettings::default();
+        #[cfg(feature = "vertex-data-textures")]
+        if std::env::var("RC_HANDHELD_REDUCED_DETAIL").as_deref() == Ok("1") {
+            s.detail = Detail::Reduced;
+        }
+        #[cfg(feature = "vertex-data-textures")]
+        if std::env::var("RC_HANDHELD_MINIMAL_DETAIL").as_deref() == Ok("1") {
+            s.detail = Detail::Minimal;
+        }
         if let Ok(p) = std::env::var("RC_GFX_PRESET") {
             match p.trim() {
                 "enhanced" => s = s.with_preset(Preset::Enhanced),
@@ -252,7 +307,11 @@ impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
         let s = GraphicsSettings::startup();
         if s != GraphicsSettings::default() { println!("graphics: {s:?} ({:?})", s.preset()); }
-        app.insert_resource(s).add_systems(PreUpdate, (apply_detail, apply_samples));
+        app.insert_resource(s).add_systems(PreUpdate, (apply_detail, apply_samples))
+            .add_systems(PostUpdate, (
+                sync_texture_mode::<crate::tfrag_render::TfragMaterial>,
+                sync_texture_mode::<crate::tie_render::TieMaterial>,
+            ).before(bevy::asset::AssetEventSystems));
     }
 }
 
@@ -276,6 +335,36 @@ fn apply_detail(g: Res<GraphicsSettings>) {
 mod tests {
     use super::*;
 
+    #[derive(Asset, TypePath)]
+    struct TextureProbe(bool);
+    impl WorldTextureMaterial for TextureProbe {
+        fn original_textures(&self) -> bool { self.0 }
+        fn set_original_textures(&mut self, value: bool) { self.0 = value; }
+    }
+
+    #[test]
+    fn texture_specialization_tracks_menu_changes_and_new_materials() {
+        let mut app = App::new();
+        app.insert_resource(GraphicsSettings::default())
+            .init_resource::<Assets<TextureProbe>>()
+            .add_systems(Update, sync_texture_mode::<TextureProbe>);
+        let first = app.world_mut().resource_mut::<Assets<TextureProbe>>().add(TextureProbe(false));
+        for mode in [Textures::Original, Textures::Smooth, Textures::Sharp, Textures::Original] {
+            app.world_mut().resource_mut::<GraphicsSettings>().textures = mode;
+            app.update();
+            let expected = cfg!(feature = "vertex-data-textures") && mode == Textures::Original;
+            assert_eq!(app.world().resource::<Assets<TextureProbe>>().get(&first).unwrap().0, expected);
+        }
+        // A level loads new materials even when the user's texture setting stays unchanged.
+        let second = app.world_mut().resource_mut::<Assets<TextureProbe>>().add(TextureProbe(false));
+        app.update();
+        assert_eq!(app.world().resource::<Assets<TextureProbe>>().get(&second).unwrap().0,
+                   cfg!(feature = "vertex-data-textures"));
+        app.update();
+        assert_eq!(app.world().resource::<Assets<TextureProbe>>().get(&first).unwrap().0,
+                   cfg!(feature = "vertex-data-textures"));
+    }
+
     #[test]
     fn presets_round_trip() {
         let o = GraphicsSettings::default();
@@ -293,6 +382,19 @@ mod tests {
         for &v in Hud::ALL { assert_eq!(Hud::parse(v.key()), Some(v)); }
         for &v in Textures::ALL { assert_eq!(Textures::parse(v.key()), Some(v)); }
         for &v in Detail::ALL { assert_eq!(Detail::parse(v.key()), Some(v)); }
+        assert_eq!(&Detail::ALL[..5], &[Detail::Original, Detail::Far, Detail::Farther, Detail::Maximum, Detail::Reduced]);
+        assert_eq!(Detail::Reduced.lod_scale(), 0.5);
+        assert_eq!(Detail::Minimal.lod_scale(), 0.25);
+        // Mesh, billboard and CPU culling use the same integer fade distance.
+        assert_eq!(crate::shrub_render::detail_fade(33.0, 500.0, 0.5), 16.0);
+        assert_eq!(crate::shrub_render::detail_fade(1.0, 500.0, 0.5), 0.0);
+        assert_eq!(crate::shrub_render::detail_fade(20.0, 32.0, 0.5), 10.0);
+        assert_eq!(crate::shrub_render::detail_fade(20.0, 32.0, 2.0), -1.0);
+        assert_eq!(crate::shrub_render::detail_fade(-1.0, 32.0, 0.5), -1.0);
+        assert_eq!(crate::shrub_render::detail_fade(33.0, 500.0, 0.25), 8.0);
+        assert_eq!(crate::shrub_render::detail_fade(3.0, 500.0, 0.25), 0.0);
+        assert_eq!(crate::shrub_render::detail_fade(20.0, 32.0, 0.25), 5.0);
+        assert_eq!(crate::shrub_render::detail_fade(-1.0, 32.0, 0.25), -1.0);
         assert_eq!(Detail::from_index(9), Detail::Original);
         assert_eq!(AntiAliasing::from_samples(0), AntiAliasing::Off);
         assert_eq!(AntiAliasing::from_samples(4).samples(), 4);

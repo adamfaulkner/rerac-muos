@@ -4,6 +4,7 @@
 
 use super::*;
 use rc_formats::collision::{CollisionFace, CollisionLeafHeader, PackedCollisionVertex};
+use std::sync::Arc;
 
 /// A cell at cell coordinates `c` holding world-space vertices `verts` (exactly representable at
 /// 1/16 in x/y and 1/64 in z relative to the cell centre), triangles `tris` and quads `quads`
@@ -63,6 +64,124 @@ fn line_hit_and_miss() {
     // Zero length (same x1024 integer point) never hits.
     assert!(coll_line(&m, [9.0, 9.0, 10.0], [9.0, 9.0, 10.0], QueryFlags::TWO_SIDED).is_none());
     assert!(cells_for_line([9.0, 9.0, 10.0], [9.0, 9.0, 10.0002]).is_none());
+}
+
+#[test]
+fn immutable_line_cache_matches_raw_queries_and_replaces_mesh_identity() {
+    let a = [9.0, 9.0, 11.0];
+    let b = [9.0, 9.0, 8.0];
+    let m = Arc::new(floor(10.0, 0x21));
+    let expected = coll_line(&m, a, b, QueryFlags::NONE);
+    {
+        let _scope = immutable_line_cache_scope(&m);
+        assert_eq!(coll_line(&m, a, b, QueryFlags::NONE), expected);
+        assert_eq!(coll_line(&m, a, b, QueryFlags::NONE), expected);
+        assert!(coll_line(&m, a, b, QueryFlags::SKIP_WORLD).is_none());
+        assert!(coll_line(&m, a, b, QueryFlags::exclude_surface(1)).is_none());
+    }
+    let mut raw = floor(10.0, 0x21);
+    assert_eq!(coll_line(&raw, a, b, QueryFlags::NONE), expected);
+    raw.cells[0].faces[0].surface = 0x22;
+    assert_eq!(coll_line(&raw, a, b, QueryFlags::NONE).unwrap().kind, 0x1022);
+    let replacement = Arc::new(floor(9.0, 0x23));
+    let expected_replacement = coll_line(&replacement, a, b, QueryFlags::NONE);
+    let _scope = immutable_line_cache_scope(&replacement);
+    assert_eq!(coll_line(&replacement, a, b, QueryFlags::NONE), expected_replacement);
+    assert_ne!(expected, expected_replacement);
+}
+
+#[test]
+fn immutable_line_cache_preserves_long_vertical_ground_probes() {
+    let mesh = Arc::new(floor(10.0, 0x21));
+    let a = [9.0, 9.0, 200.0];
+    let b = [9.0, 9.0, 0.01];
+    assert!(cells_for_line(a, b).unwrap().len() > 16);
+    let expected = coll_line(&mesh, a, b, QueryFlags::NONE);
+    assert!(expected.is_some());
+    let _scope = immutable_line_cache_scope(&mesh);
+    assert_eq!(coll_line(&mesh, a, b, QueryFlags::NONE), expected);
+    assert!(line_cache::contains(a, b, QueryFlags::NONE), "long vertical probe must be cached");
+    assert_eq!(coll_line(&mesh, a, b, QueryFlags::NONE), expected);
+    assert!(coll_line(&mesh, a, b, QueryFlags::SKIP_WORLD).is_none());
+}
+
+#[test]
+fn immutable_line_cache_evicts_least_recently_used_without_changing_results() {
+    let mesh = Arc::new(floor(10.0, 0x21));
+    let ray = |i: usize| {
+        let x = 8.125 + i as f32 / 2048.0;
+        ([x, 9.0, 11.0], [x, 9.0, 9.0])
+    };
+    let expected: Vec<_> = (0..514).map(|i| {
+        let (a, b) = ray(i);
+        coll_line(&mesh, a, b, QueryFlags::NONE)
+    }).collect();
+    let _scope = immutable_line_cache_scope(&mesh);
+    for (i, want) in expected.iter().enumerate().take(512) {
+        let (a, b) = ray(i);
+        assert_eq!(&coll_line(&mesh, a, b, QueryFlags::NONE), want);
+    }
+    let (a0, b0) = ray(0);
+    assert_eq!(coll_line(&mesh, a0, b0, QueryFlags::NONE), expected[0]); // refresh oldest
+    for i in 512..514 {
+        let (a, b) = ray(i);
+        assert_eq!(coll_line(&mesh, a, b, QueryFlags::NONE), expected[i]);
+    }
+    assert!(line_cache::contains(a0, b0, QueryFlags::NONE));
+    for i in 1..=2 {
+        let (a, b) = ray(i);
+        assert!(!line_cache::contains(a, b, QueryFlags::NONE), "untouched entry {i} should be evicted");
+    }
+    // Reinsert evicted slots and compare their full collision results again.
+    for (i, want) in expected.iter().enumerate() {
+        let (a, b) = ray(i);
+        assert_eq!(&coll_line(&mesh, a, b, QueryFlags::NONE), want);
+    }
+}
+
+#[test]
+fn immutable_line_cache_recycles_multiple_cell_budget_evictions_and_resets_owner() {
+    let mesh = Arc::new(floor(10.0, 0x21));
+    let ray = |i: usize, top: f32| {
+        let x = 8.125 + i as f32 / 4096.0;
+        ([x, 9.0, top], [x, 9.0, 0.01])
+    };
+    let (a0, b0) = ray(0, 200.0);
+    let expected = coll_line(&mesh, a0, b0, QueryFlags::NONE);
+    let expected_rays: Vec<_> = (0..160)
+        .map(|i| {
+            let (a, b) = ray(i, 200.0);
+            coll_line(&mesh, a, b, QueryFlags::NONE)
+        })
+        .collect();
+    let (long_a, long_b) = ray(500, 900.0);
+    let long_expected = coll_line(&mesh, long_a, long_b, QueryFlags::NONE);
+    {
+        let _scope = immutable_line_cache_scope(&mesh);
+        // Each of 160 distinct vertical rays spans 51 cells; together they
+        // nearly fill the cell budget while remaining below the entry limit.
+        for (i, expected_ray) in expected_rays.iter().enumerate() {
+            let (a, b) = ray(i, 200.0);
+            assert_eq!(&coll_line(&mesh, a, b, QueryFlags::NONE), expected_ray);
+        }
+        assert!(line_cache::contains(a0, b0, QueryFlags::NONE));
+        // This 226-cell ray requires several old slots to be evicted at once.
+        assert_eq!(coll_line(&mesh, long_a, long_b, QueryFlags::NONE), long_expected);
+        for i in 0..3 {
+            let (a, b) = ray(i, 200.0);
+            assert!(!line_cache::contains(a, b, QueryFlags::NONE));
+        }
+        assert!(line_cache::contains(long_a, long_b, QueryFlags::NONE));
+        // Reinsert into a recycled slot while other free slots remain.
+        assert_eq!(coll_line(&mesh, a0, b0, QueryFlags::NONE), expected);
+        assert!(line_cache::contains(a0, b0, QueryFlags::NONE));
+    }
+    let replacement = Arc::new(floor(9.0, 0x23));
+    let replacement_expected = coll_line(&replacement, a0, b0, QueryFlags::NONE);
+    let _scope = immutable_line_cache_scope(&replacement);
+    assert!(!line_cache::contains(a0, b0, QueryFlags::NONE));
+    assert_eq!(coll_line(&replacement, a0, b0, QueryFlags::NONE), replacement_expected);
+    assert_ne!(replacement_expected, expected);
 }
 
 #[test]
@@ -243,6 +362,19 @@ fn sphere_takes_the_closest_face() {
 }
 
 #[test]
+fn coincident_contacts_keep_the_centre() {
+    let mesh = floor(10.0, 3);
+    let centre = [9.0, 9.0, 10.0];
+    let sphere = coll_sphere(&mesh, centre, 0.5, QueryFlags::NONE).unwrap();
+    let capsule = coll_capsule(&mesh, centre, 1.5, 0.5, QueryFlags::NONE).unwrap();
+    for hit in [sphere, capsule] {
+        assert_eq!(hit.best, 0.0);
+        assert_eq!(hit.point, centre);
+        assert_eq!(hit.pushed_centre, Some(centre));
+    }
+}
+
+#[test]
 fn capsule_floor_wall_and_height() {
     let m = floor(10.0, 1);
     // Base 0.3 above the floor, radius 0.5: pushed up to touch.
@@ -283,6 +415,33 @@ use std::sync::Mutex;
 struct Fixed<'a> {
     table: &'a MobyTable,
     joints: HashMap<usize, Vec<[u32; 4]>>,
+}
+
+#[test]
+fn moby_line_walk_keeps_consecutive_cell_order_and_end_boundary() {
+    #[derive(Default)]
+    struct Traced(std::cell::RefCell<Vec<usize>>);
+    impl MobySource for Traced {
+        fn moby(&self, id: usize) -> Option<CollMoby> { self.0.borrow_mut().push(id); None }
+        fn joints(&self, _: usize, _: usize) -> Vec<[u32; 4]> { unreachable!("no moby exists") }
+    }
+    let src = Traced::default();
+    let mut grid = MobyGrid::new();
+    grid.cells[0].push(1);
+    grid.cells[1].push(2);
+    let classes = HashMap::new();
+    let cache = Mutex::new(PoseCache::default());
+    let sc = MobyScene { mobys: &src, grid: &grid, classes: &classes, cache: &cache };
+    let list = [(0, [0, 0, 0]), (0x3e80_0000, [0, 0, 1]), (0x3f00_0000, [4, 0, 0]),
+                (0x3f20_0000, [4, 0, 1]), (0x3f40_0000, [0, 0, 0]),
+                (ONE, [4, 0, 0]), (0x3f60_0000, [4, 0, 0])];
+    let mut best = ONE;
+    assert!(super::mobys::line_pass(&sc, 0, [0; 3], [0; 3], [0; 3], &list, None, &mut best, None).is_none());
+    assert_eq!(&*src.0.borrow(), &[1, 2, 1]);
+    src.0.borrow_mut().clear();
+    let first_is_end = [(ONE, [0, 0, 0]), (ONE, [4, 0, 0])];
+    assert!(super::mobys::line_pass(&sc, 0, [0; 3], [0; 3], [0; 3], &first_is_end, None, &mut best, None).is_none());
+    assert_eq!(&*src.0.borrow(), &[1], "the first cell is visited even when its t is one");
 }
 
 impl MobySource for Fixed<'_> {
@@ -356,6 +515,64 @@ macro_rules! scene {
 }
 
 #[test]
+fn discarded_sphere_hits_preserve_pose_cache_order_and_contents() {
+    let mut w = World::new();
+    let mut mobys: Vec<_> = (0..12).map(|i| {
+        let mut m = moby(i, 502, [68.0 + (i % 4) as f32, 68.0 + (i / 4) as f32, 20.0], 3.5);
+        m.uid_hi = i + 1;
+        m
+    }).collect();
+    // One class has no pose, one is absent from the class table, and the
+    // remaining posed mobys exceed the eight-entry round-robin cache.
+    mobys[0].o_class = 500;
+    mobys[1].o_class = 999;
+    w.table = MobyTable::new(mobys, 0);
+    w.grid = MobyGrid::build(&mut w.table);
+    w.joints = (0..12).map(|i| (i, vec![[(i as f32 * 100.0).to_bits(), 0, 1024.0f32.to_bits(), 0],
+                                         [0, (i as f32 * 200.0).to_bits(), 3072.0f32.to_bits(), 0]])).collect();
+    let src = Fixed { table: &w.table, joints: w.joints.clone() };
+    let optimized_cache = Mutex::new(PoseCache::default());
+    let filtered_cache = Mutex::new(PoseCache::default());
+    for cache in [&w.cache, &optimized_cache, &filtered_cache] {
+        let mut cache = cache.lock().unwrap();
+        cache.next = 4;
+        cache.keys[0] = 3;
+        cache.slots[0][0] = [99.0f32.to_bits(), 0, 0, 0]; // stale pose for a live key
+        for (i, slot) in cache.slots.iter_mut().enumerate() { slot[127] = [i as u32 + 100; 4]; }
+    }
+    let full = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &w.cache };
+    let fast = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &optimized_cache };
+    let filtered = MobyScene { mobys: &src, grid: &w.grid, classes: &w.classes, cache: &filtered_cache };
+    let matches = |id| id % 3 == 2;
+    let mut matching_hit = false;
+    for (center, radius, flags, ignore) in [
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags::NONE, None),
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags(0x2), Some(3)),
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags(0x4), None),
+        ([1.0, 1.0, 1.0], 15.0, QueryFlags::NONE, None),
+        ([70.0, 70.0, 21.0], 15.0, QueryFlags::NONE, None),
+    ] {
+        let expected = coll_sphere_mobys(&full, center, radius, flags, ignore).into_iter().any(matches);
+        touch_sphere_moby_poses(&fast, center, radius, flags, ignore);
+        assert_eq!(sphere_touches_moby_matching(&filtered, center, radius, flags, ignore, matches), expected);
+        matching_hit |= expected;
+        let a = w.cache.lock().unwrap();
+        for cache in [&optimized_cache, &filtered_cache] {
+            let b = cache.lock().unwrap();
+            assert_eq!((a.next, &a.keys, &a.slots), (b.next, &b.keys, &b.slots));
+        }
+    }
+    assert!(matching_hit, "test must exercise a matching collision");
+    assert!(w.cache.lock().unwrap().keys.iter().any(|&key| (4..=12).contains(&key)), "test must exercise posed mobys");
+    let center = [70.0, 70.0, 21.0];
+    assert_eq!(coll_sphere_mobys(&full, center, 15.0, QueryFlags::NONE, None),
+               coll_sphere_mobys(&fast, center, 15.0, QueryFlags::NONE, None));
+    let a = w.cache.lock().unwrap();
+    let b = optimized_cache.lock().unwrap();
+    assert_eq!((a.next, &a.keys, &a.slots), (b.next, &b.keys, &b.slots));
+}
+
+#[test]
 fn moby_grid_registration() {
     let w = World::new();
     // The box's bounding sphere (9,9) r 1.5 spans x/y 7.5..10.5: cell (0, 0) only.
@@ -398,13 +615,22 @@ use super::mobys::GRID_NONE;
 fn moby_mesh_line_hits_top_face_after_the_world() {
     let w = World::new();
     scene!(w, src, sc);
-    let none = Collision::default();
+    let none = Arc::new(Collision::default());
     let h = coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, None).expect("box top");
     assert_eq!((h.moby, h.primitive, h.kind), (Some(0), None, 0x1021));
     assert_eq!(h.point, [9.2, 9.1, 5.0]);
     assert_eq!(h.tri[0], [9.5, 8.5, 5.0]); // the second top triangle (2, 1, 3)
     assert!(coll_line_m(&none, None, [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, None).is_none());
     assert!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, Some(0)).is_none(), "ignored");
+    {
+        let _scope = immutable_line_cache_scope(&none);
+        assert_eq!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, None), Some(h));
+        assert!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags::NONE, Some(0)).is_none(), "cached world seed must still check live moby ignore");
+        let (a, b) = ([9.2, 9.1, 200.0], [9.2, 9.1, 3.0]);
+        assert_eq!(coll_line_m(&none, Some(&sc), a, b, QueryFlags::NONE, None).unwrap().moby, Some(0));
+        assert!(line_cache::contains(a, b, QueryFlags::NONE));
+        assert!(coll_line_m(&none, Some(&sc), a, b, QueryFlags::NONE, Some(0)).is_none(), "cached long probe still checks live moby ignore");
+    }
     // Flag 0x1 (and 0x8) restrict the line's moby pass to mode 0x4000.
     assert!(coll_line_m(&none, Some(&sc), [9.2, 9.1, 7.0], [9.2, 9.1, 3.0], QueryFlags(0x9), None).is_none());
     // The world floor at z 10 over [8,12]^2 is nearer from above; from below it the box wins.
@@ -464,6 +690,43 @@ fn moby_sphere_primitive_line_sphere_capsule() {
     assert_eq!(coll_sphere_mobys(&sc, [40.0, 40.0, 22.7], 0.5, QueryFlags::NONE, None), [1]);
     assert!(coll_sphere_mobys(&sc, [40.0, 40.0, 22.7], 0.4, QueryFlags::NONE, None).is_empty());
     assert_eq!(coll_sphere_mobys(&sc, [9.0, 9.0, 5.2], 0.5, QueryFlags(0x2), None), [0]);
+}
+
+#[test]
+fn native_math_centered_actor_contacts_still_hit() {
+    let w = World::new();
+    scene!(w, src, sc);
+    let none = Collision::default();
+    let flags = QueryFlags::NONE;
+    let centre = [40.0, 40.0, 22.0];
+    let base = [40.0, 40.0, 21.5];
+    let sphere = coll_sphere_m(&none, Some(&sc), centre, 0.5, flags, None).expect("centered sphere hit");
+    let capsule = coll_capsule_m(&none, Some(&sc), base, 1.0, 0.5, flags, None).expect("centered capsule hit");
+    for (hit, pushed) in [(sphere, centre), (capsule, base)] {
+        assert_eq!((hit.moby, hit.primitive), (Some(1), Some(0)));
+        assert_eq!(hit.best, 0.0);
+        assert_eq!(hit.point, centre);
+        assert_eq!(hit.normal, [0.0; 3]);
+        assert_eq!(hit.pushed_centre, Some(pushed));
+    }
+    assert_eq!(coll_sphere_mobys(&sc, centre, 0.5, flags, None), vec![1], "area hit lists the actor");
+}
+
+#[test]
+fn native_math_degenerate_actor_faces_do_not_make_contacts() {
+    let mut w = World::new();
+    w.classes.insert(500, MobyCollision {
+        vertices: vec![[-512, 0, 1024, 0], [512, 0, 1024, 0], [0, 0, 1024, 0]],
+        faces: vec![[0, 1, 1, 0xe9], [0, 1, 2, 0xe9]],
+        ..Default::default()
+    });
+    scene!(w, src, sc);
+    let none = Collision::default();
+    let centre = [9.0, 9.0, 5.0];
+    let flags = QueryFlags(0x24);
+    assert!(coll_sphere_m(&none, Some(&sc), centre, 0.5, flags, None).is_none());
+    assert!(coll_capsule_m(&none, Some(&sc), centre, 1.0, 0.5, flags, None).is_none());
+    assert!(coll_sphere_mobys(&sc, centre, 0.5, flags, None).is_empty());
 }
 
 #[test]

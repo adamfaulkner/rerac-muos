@@ -56,7 +56,6 @@ use crate::moby_update::classes::crate_::bolt_burst;
 use crate::moby_update::classes::flyer::{self as fl, Path, DEG, DT, DT2, K};
 use crate::moby_update::creature::fx::{beam_explosion, break_piece_with, polar, Beam};
 use crate::moby_update::creature::{add, dist3, scale};
-use crate::moby_update::scheduler::group_ids;
 use crate::moby_update::services::{fast_dec_timer_s16, fast_dec_timer_u8, pvar as p, World};
 use crate::particles::type22;
 
@@ -179,10 +178,14 @@ fn release_loop(w: &mut World, id: MobyId) {
 /// for `ticks(5)`.
 pub fn group_freeze(w: &mut World, id: MobyId) {
     let (g, st) = (w.m(id).group, w.m(id).state);
-    if g == -1 || st == 0 || st == 3 { return; }
-    let members: Vec<MobyId> = group_ids(w, g).into_iter().filter(|&m| w.table.mobys.get(m).is_some_and(|q| (q.state as i8) >= 0)).collect();
-    if members.first() != Some(&id) { return; }
-    if members.iter().any(|&m| !fl::culled(w, m)) { return; }
+    if g < 0 || st == 0 || st == 3 { return; }
+    let Some(Some(group)) = w.svc.groups.lists.get(g as usize) else { return };
+    let live = || group.iter().map(|&m| m as MobyId)
+        .filter(|&m| w.table.mobys.get(m).is_some_and(|q| (q.state as i8) >= 0));
+    if live().next() != Some(id) || live().any(|m| !fl::culled(w, m)) { return; }
+    // Borrow the group for the common nonleader/visible cases; allocate only
+    // when its live members are actually about to be changed.
+    let members: Vec<MobyId> = live().collect();
     let t = w.ticks(5);
     for m in members {
         let mm = w.mm(m);
@@ -340,7 +343,7 @@ fn fly(w: &mut World, id: MobyId, culled: bool) {
         p::set_v4f(&mut m.pvars, pv::P0, c0);
         p::set_v4f(&mut m.pvars, pv::P1, next);
     }
-    let pv_ = w.m(id).pvars.clone();
+    let pv_ = &w.m(id).pvars;
     let phase = p::ff(&pv_, pv::BOB_PHASE);
     let (p0, p1, m0, m1) = (p::v4f(&pv_, pv::P0), p::v4f(&pv_, pv::P1), p::v4f(&pv_, pv::M0), p::v4f(&pv_, pv::M1));
     let dt = (p::ff(&pv_, pv::SPEED) + p::ff(&pv_, pv::BOB_AMP) * phase.sin()) / p0[3];
@@ -374,7 +377,7 @@ fn fly(w: &mut World, id: MobyId, culled: bool) {
 
 /// 0x29cff0 (module doc): yaw, pitch and roll of a flyer in view.
 fn rotate(w: &mut World, id: MobyId) {
-    let pv_ = w.m(id).pvars.clone();
+    let pv_ = &w.m(id).pvars;
     let (cur, prev) = (p::v4f(&pv_, pv::CUR), p::v4f(&pv_, pv::PREV));
     let rot = w.m(id).rotation;
     let off = p::i16(&pv_, pv::YAW_OFF) as f32 * DEG;
@@ -385,12 +388,16 @@ fn rotate(w: &mut World, id: MobyId) {
     let pitch = fl::atan((v[0] * v[0] + v[1] * v[1]).sqrt(), v[2]);
     let g = p::ff(&pv_, pv::PITCH_GAIN);
     let mut vel = p::ff(&pv_, pv::PITCH_VEL);
+    // These values were read from a snapshot before writing PITCH_VEL.
+    // Retain that ordering without cloning the entire pvar block.
+    let (roll_a, roll_b, roll_gain, roll_vel) = (p::ff(&pv_, pv::ROLL_A), p::ff(&pv_, pv::ROLL_B),
+        p::ff(&pv_, pv::ROLL_GAIN), p::ff(&pv_, pv::ROLL_VEL));
     let ry = fl::spring_turn(rot[1], -pitch, g * 10.0 * DEG * DT2, g * 5.0 * DEG * DT2, g * DEG * DT, &mut vel);
     p::set_ff(&mut w.mm(id).pvars, pv::PITCH_VEL, vel);
-    let x = fl::wrap_frac(step * p::ff(&pv_, pv::ROLL_A));
-    let tgt = fl::wrap_frac(fl::sub_rot(rot[0], x) * p::ff(&pv_, pv::ROLL_B));
-    let g = p::ff(&pv_, pv::ROLL_GAIN);
-    let mut vel = p::ff(&pv_, pv::ROLL_VEL);
+    let x = fl::wrap_frac(step * roll_a);
+    let tgt = fl::wrap_frac(fl::sub_rot(rot[0], x) * roll_b);
+    let g = roll_gain;
+    let mut vel = roll_vel;
     let rx = fl::spring_turn(rot[0], tgt, g * 10.0 * DEG * DT2, g * 5.0 * DEG * DT2, g * DEG * DT, &mut vel);
     let m = w.mm(id);
     p::set_ff(&mut m.pvars, pv::ROLL_VEL, vel);
@@ -409,8 +416,11 @@ fn dec_u8(w: &mut World, id: MobyId, o: usize) -> i32 {
 /// One burst of type-22 puffs at joint list `list` (or 0) of the moby: `n` puffs, speed `sp`·dt, `share`·d.
 #[allow(clippy::too_many_arguments)]
 fn puffs(w: &mut World, id: MobyId, n: usize, joints: &[usize], sp: f32, d: [f32; 4], size: f32, c1: u32, life: i32) {
+    // Particle spawns do not change the owner's pose, so repeated puffs from
+    // one joint can share its exact evaluated point without changing RNG order.
+    let shared = if n > 0 && joints.len() == 1 { Some(w.joint_point(id, joints[0])) } else { None };
     for k in 0..n {
-        let at = w.joint_point(id, joints[k % joints.len()]);
+        let at = shared.unwrap_or_else(|| w.joint_point(id, joints[k % joints.len()]));
         let (a, b) = (w.rng.rand_angle(), w.rng.rand_angle());
         let vel = add(polar(DT * sp, a, b), d);
         let life = w.ticks(life);

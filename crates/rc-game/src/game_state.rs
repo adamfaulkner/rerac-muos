@@ -313,7 +313,15 @@ impl SessionState {
         *self = SessionState { hp: max_hp, tick_scale: self.tick_scale, ..SessionState::default() };
     }
     /// `fun_001f96f8`: `(int)((float)t · scale + 0.5)` in PS2 float arithmetic.
-    pub fn scale_ticks(&self, t: i32) -> i32 { (Pf::from_i32(t) * Pf::f(self.tick_scale) + Pf::b(0x3f00_0000)).to_i32() }
+    pub fn scale_ticks(&self, t: i32) -> i32 {
+        if self.tick_scale == 1.0 && t >= 0 {
+            // NTSC takes the whole tick count. Preserve the original loss of
+            // low bits once that count exceeds a float's 24 significant bits.
+            let drop = (32 - t.leading_zeros()).saturating_sub(24);
+            return (t >> drop) << drop;
+        }
+        (Pf::from_i32(t) * Pf::f(self.tick_scale) + Pf::b(0x3f00_0000)).to_i32()
+    }
 }
 
 /// Typed view of the options (`docs/plan/game_state.md` §5).
