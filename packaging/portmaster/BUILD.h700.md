@@ -1,15 +1,18 @@
 # Build ReRAC for H700 handhelds
 
-Build and run the release checks inside the repository's pinned handheld Podman image. The package build cross-compiles the engine and extractor without disc input or a training profile. It also builds the EGL, pacing and meshoptimizer helpers, using the MIT seatd candidate from the existing handheld build workflow.
+Build with the pinned handheld container recipe. This cross-compiles ReRAC, the extractor, the native bridge helpers and seatd from their source. A game disc is only needed when running the installed port.
 
-From the game repository, use a fresh output directory. Set `SEATD_CANDIDATE` to the candidate's path as seen inside the container. It should contain the executable, license and original source manifest.
+From the repository root, build the container and run the release scripts in it. Use a fresh output directory for each build.
 
 ```sh
-podman exec rerac-handheld-device python3 -B packaging/portmaster/prepare_h700.py \
-  work/handheld/h700-rc1/stage --seatd "$SEATD_CANDIDATE"
-podman exec rerac-handheld-device python3 -B packaging/portmaster/package_h700.py \
-  work/handheld/h700-rc1/stage work/handheld/h700-rc1/rerac.zip --version 0.1.0-rc.1
-podman exec rerac-handheld-device cargo xtask test-handheld harness
+podman build -t localhost/rerac-release .devcontainer/handheld
+podman run --rm --userns keep-id --user "$(id -u):$(id -g)" \
+  -v "$PWD:/workspace/rerac:Z" localhost/rerac-release sh -eu -c '
+    python3 -B packaging/portmaster/prepare_h700.py dist/stage
+    python3 -B packaging/portmaster/package_h700.py dist/stage dist/rerac.zip --version 0.1.0
+    cd dist
+    sha256sum rerac.zip > SHA256SUMS
+  '
 ```
 
 The ZIP contains the engine, extractor, launchers, bridge, shader sources, notices and PortMaster metadata. The build reports the Cargo dependencies which compiled for the two binaries. Review that inventory and embedded resources for license obligations before distributing the ZIP. Westonpack and the OS libraries come from the handheld.

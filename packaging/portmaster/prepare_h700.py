@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 
 from package_h700 import HERE, ROOT, TARGET, hexdigest, json_bytes, read_file
 
@@ -19,6 +21,12 @@ BUILD_ARGS = [
 UPSTREAM_BASE = 'ae1e3432a0d5e21bd08d3872d3b04afef98be666'
 SEATD_COMMIT = '3e9ef69f14f630a719dd464f3c90a7932f1c8296'
 SEATD_ARCHIVE_SHA256 = '5c77f8b7c4cea65197ea734217ebd3d7304ff550a6e8eb837c0417bcf892e17a'
+SEATD_SOURCE = f'https://codeload.github.com/kennylevinsen/seatd/tar.gz/{SEATD_COMMIT}'
+SEATD_SERVER = (
+    'common/log.c', 'common/linked_list.c', 'common/terminal.c', 'common/connection.c',
+    'common/evdev.c', 'common/drm.c', 'common/wscons.c', 'seatd/poller.c', 'seatd/seat.c',
+    'seatd/client.c', 'seatd/server.c', 'seatd/seatd.c',
+)
 
 
 def command(*args):
@@ -109,7 +117,40 @@ def stage_seatd(stage, seatd):
         output.write_bytes(contents)
 
 
-def prepare(stage, seatd):
+def build_seatd(stage, source_archive=None):
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        if source_archive is None:
+            source_archive = directory / 'seatd.tar.gz'
+            subprocess.run(['curl', '--fail', '--location', '--retry', '2', '--max-time', '90',
+                            '--output', str(source_archive), SEATD_SOURCE], check=True)
+        if hexdigest(read_file(source_archive)) != SEATD_ARCHIVE_SHA256:
+            raise ValueError('Seatd source archive does not match the pinned upstream revision')
+
+        source = directory / f'seatd-{SEATD_COMMIT}'
+        with tarfile.open(source_archive) as archive:
+            for member in archive:
+                relative = Path(member.name)
+                if relative.parts[0] != source.name or '..' in relative.parts or not (member.isfile() or member.isdir()):
+                    raise ValueError('Unexpected file in the pinned seatd source')
+                path = directory / relative
+                if member.isdir():
+                    path.mkdir(parents=True, exist_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as original, path.open('xb') as output:
+                        shutil.copyfileobj(original, output)
+
+        args = ['/usr/local/bin/handheld-linker', '-std=c11', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+                '-D_XOPEN_SOURCE=700', '-D__BSD_VISIBLE', '-D_NETBSD_SOURCE', '-DSEATD_VERSION="0.8.0"',
+                '-DSEATD_DEFAULTPATH="/run/seatd.sock"', '-DREL_SRC_DIR=""',
+                '-I', str(source / 'include'), '-I', str(source)]
+        subprocess.run([*args, *(str(source / name) for name in SEATD_SERVER), '-o',
+                        stage / 'bin/seatd.aarch64', '-lrt'], check=True)
+        shutil.copyfile(source / 'LICENSE', stage / 'licenses/seatd-MIT.txt')
+
+
+def prepare(stage, seatd, seatd_source=None):
     source_paths = ('Cargo.lock', 'Cargo.toml', 'crates', 'packaging/portmaster', 'vendor')
     if command('git', 'status', '--porcelain', '--untracked-files=normal', '--', *source_paths):
         raise ValueError('Commit the product and packaging sources before producing a candidate')
@@ -117,7 +158,10 @@ def prepare(stage, seatd):
     stage.mkdir(parents=True)
     (stage / 'bin').mkdir()
     (stage / 'licenses').mkdir()
-    stage_seatd(stage, seatd)
+    if seatd is None:
+        build_seatd(stage, seatd_source)
+    else:
+        stage_seatd(stage, seatd)
     products, package_ids = compile_engine()
     for name, path in products.items():
         shutil.copyfile(path, stage / 'bin' / ('rerac.aarch64' if name == 'rerac' else name))
@@ -149,10 +193,12 @@ def prepare(stage, seatd):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', type=Path)
-    parser.add_argument('--seatd', type=Path, required=True)
+    seatd_input = parser.add_mutually_exclusive_group()
+    seatd_input.add_argument('--seatd', type=Path, help='reuse a validated seatd build')
+    seatd_input.add_argument('--seatd-source', type=Path, help='use a local copy of the pinned upstream archive')
     args = parser.parse_args()
     try:
-        prepare(args.stage.resolve(), args.seatd.resolve())
+        prepare(args.stage.resolve(), args.seatd, args.seatd_source)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         sys.exit(1)
