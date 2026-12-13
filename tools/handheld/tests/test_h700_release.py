@@ -116,7 +116,9 @@ class H700ProfileTest(unittest.TestCase):
     def test_public_profiles_use_separate_game_data_and_save_paths(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            profiles = {client.MUOS_PROFILE: root / 'sd2', client.MUOS_ANDROMEDA_PROFILE: root / 'sd1'}
+            profiles = {client.MUOS_PROFILE: root / 'sd2',
+                        client.MUOS_RG40_ANDROMEDA_PROFILE: root / 'sd2-andromeda',
+                        client.MUOS_ANDROMEDA_PROFILE: root / 'sd1'}
             with patch.object(client, 'PUBLIC_CARDS', profiles):
                 for profile, card in profiles.items():
                     player = card / 'rerac/player'
@@ -129,6 +131,11 @@ class H700ProfileTest(unittest.TestCase):
                                      str(player / 'memcard'))
                 with self.assertRaisesRegex(ValueError, 'approved directory'):
                     client.validate_game(game, root, args, port_profile=client.MUOS_PROFILE, public=True)
+
+    def test_andromeda_uses_each_devices_virtual_controller_id(self):
+        for profile, product in client.MUOS_ANDROMEDA_PRODUCTS.items():
+            guid = f'060000006d750000{bytes.fromhex(product)[::-1].hex()}00006f730000'
+            self.assertTrue(client.platform_environment(profile)['SDL_GAMECONTROLLERCONFIG'].startswith(guid + ','))
 
 
 class H700PackageTest(unittest.TestCase):

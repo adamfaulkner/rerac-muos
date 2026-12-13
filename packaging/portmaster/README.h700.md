@@ -7,6 +7,7 @@ The package uses PortMaster and the AArch64 Westonpack 0.2 runtime. The public i
 | Handheld | muOS | Port and game data card |
 |---|---|---|
 | RG40XX H | 2601.0 Jacaranda | SD2 |
+| RG40XX H | 2606.0 Andromeda | SD2 |
 | RG35XX H | 2606.0 Andromeda | SD1 |
 
 1. Start with about 10 GiB free on the card listed above. Place the unopened `rerac_h700.zip` in PortMaster's autoinstall directory. The path is `ports/autoinstall/` on the games card or `MUOS/PortMaster/autoinstall/` on older installations.

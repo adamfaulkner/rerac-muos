@@ -150,18 +150,19 @@ class EmergencyKeys:
 
     CODES = {
         client.MUOS_PROFILE: (312, 311),  # Jacaranda raw pad
-        client.MUOS_ANDROMEDA_PROFILE: (316, 315),  # Andromeda BTN_MODE and BTN_START
+        **{profile: (316, 315) for profile in client.MUOS_ANDROMEDA_PRODUCTS},  # BTN_MODE and BTN_START
     }
 
     def __init__(self, profile):
         self.menu, self.start = self.CODES[profile]
         devices = [p for p in Path('/sys/class/input').glob('event*')
                    if (p / 'device/name').read_text().strip() == 'muOS-Keys']
-        if profile == client.MUOS_ANDROMEDA_PROFILE:
+        if profile in client.MUOS_ANDROMEDA_PRODUCTS:
             # muinput hides the raw H700 node but its sysfs entry can remain.
             devices = [p for p in devices if all(
                 (p / 'device/id' / key).read_text().strip() == value
-                for key, value in [('bustype', '0006'), ('vendor', '756d'), ('product', '0706')])]
+                for key, value in [('bustype', '0006'), ('vendor', '756d'),
+                                   ('product', client.MUOS_ANDROMEDA_PRODUCTS[profile])])]
         if len(devices) != 1:
             raise RuntimeError('Emergency exit requires the built-in muOS-Keys controller')
         self.fd = os.open('/dev/input/' + devices[0].name,

@@ -11,9 +11,12 @@ import weston
 DATASETS = Path('/mnt/sdcard/rerac/gamedata/datasets')
 MUOS_PROFILE = 'rg40xx-h/muos-2601.0'
 MUOS_ANDROMEDA_PROFILE = 'rg35xx-h/muos-2606.0'
+MUOS_RG40_ANDROMEDA_PROFILE = 'rg40xx-h/muos-2606.0'
+MUOS_ANDROMEDA_PRODUCTS = {MUOS_ANDROMEDA_PROFILE: '0706', MUOS_RG40_ANDROMEDA_PROFILE: '070a'}
 PORT_ROOTS = {MUOS_PROFILE: Path('/mnt/sdcard/rerac/port'),
               MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc/ports/rerac')}
-PUBLIC_CARDS = {MUOS_PROFILE: Path('/mnt/sdcard'), MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc')}
+PUBLIC_CARDS = {MUOS_PROFILE: Path('/mnt/sdcard'), MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc'),
+                MUOS_RG40_ANDROMEDA_PROFILE: Path('/mnt/sdcard')}
 PUBLIC_DATA = Path('data/v1-scus-97199')
 PUBLIC_CONTROL = Path('/mnt/mmc/MUOS/PortMaster')
 PUBLIC_RUNTIME = PUBLIC_CONTROL / 'libs/weston_pkg_0.2.squashfs'
@@ -41,7 +44,9 @@ MUOS_ANDROMEDA_MAPPING = (
     'leftx:a0,lefty:a1,leftstick:b11,rightx:a2,righty:a3,rightstick:b12,platform:Linux,'
 )
 MUOS_GILRS_MAPPINGS = {MUOS_PROFILE: MUOS_GILRS_MAPPING,
-                      MUOS_ANDROMEDA_PROFILE: MUOS_ANDROMEDA_MAPPING}
+                      MUOS_ANDROMEDA_PROFILE: MUOS_ANDROMEDA_MAPPING,
+                      MUOS_RG40_ANDROMEDA_PROFILE: MUOS_ANDROMEDA_MAPPING.replace(
+                          '060000006d750000060700006f730000', '060000006d7500000a0700006f730000', 1)}
 
 
 def platform_environment(profile):

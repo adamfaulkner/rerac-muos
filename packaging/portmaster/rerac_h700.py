@@ -126,11 +126,12 @@ def run():
     version = Path('/opt/muos/config/system/version').read_text().strip()
     profiles = {
         ('rg40xx-h', '2601.0_JACARANDA'): client.MUOS_PROFILE,
+        ('rg40xx-h', '2606.0_ANDROMEDA'): client.MUOS_RG40_ANDROMEDA_PROFILE,
         ('rg35xx-h', '2606.0_ANDROMEDA'): client.MUOS_ANDROMEDA_PROFILE,
     }
     profile = profiles.get((sys.argv[1], version)) if len(sys.argv) == 2 else None
     if profile is None:
-        raise InstallError('Use muOS 2601.0 Jacaranda on RG40XX H or 2606.0 Andromeda on RG35XX H.')
+        raise InstallError('Use muOS 2601.0 or 2606.0 on RG40XX H, or 2606.0 on RG35XX H.')
     card = client.PUBLIC_CARDS[profile]
     if PORT != card / 'ports/rerac_h700':
         raise InstallError('Reinstall the port on the card selected for this handheld.')
