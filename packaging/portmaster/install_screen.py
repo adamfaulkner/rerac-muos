@@ -44,7 +44,7 @@ class Screen:
             self.ttf_ready = function(self.ttf, 'TTF_Init', number)() == 0
             self.check(self.ttf_ready)
             new_window = function(self.sdl, 'SDL_CreateWindow', pointer, text, number, number, number, number, C.c_uint32)
-            self.window = new_window(b'ReRAC H700 installer', 0, 0, 640, 480, 1)
+            self.window = new_window(b'ReRAC installer', 0, 0, 640, 480, 1)
             self.check(self.window)
             new_renderer = function(self.sdl, 'SDL_CreateRenderer', pointer, pointer, number, C.c_uint32)
             self.renderer = new_renderer(self.window, -1, 1)  # SDL_RENDERER_SOFTWARE
@@ -116,7 +116,7 @@ class Screen:
     def show(self, message, percent=None):
         self.set_color(self.renderer, 16, 29, 36, 255)
         self.clear(self.renderer)
-        self.label('ReRAC H700', 36, 38, title=True)
+        self.label('ReRAC', 36, 38, title=True)
         self.rectangle(Rect(36, 100, 568, 2), (86, 165, 160))
         for row, line in enumerate(textwrap.wrap(message, width=51)):
             self.label(line, 36, 138 + row * 29)

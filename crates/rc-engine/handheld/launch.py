@@ -114,7 +114,7 @@ def validate(request):
     if (public and image != expected_image) or (image.parent != root and not (interactive and image == expected_image)):
         raise ValueError('Runtime image must be the unique copy directly in the owned run')
     if public:
-        install = client.PUBLIC_CARDS[port_profile] / 'ports/rerac_h700'
+        install = client.PUBLIC_CARDS[port_profile] / client.PUBLIC_INSTALL
         expected = {'executable': install / 'engine/rerac.aarch64',
                     'seatd': install / 'bridge/seatd.aarch64',
                     'module': client.PUBLIC_CONTROL / 'mod_muOS.txt'}

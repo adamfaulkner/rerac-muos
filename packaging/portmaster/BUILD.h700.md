@@ -1,4 +1,4 @@
-# Build a ReRAC H700 package
+# Build ReRAC for H700 handhelds
 
 Build and run the release checks inside the repository's pinned handheld Podman image. The package build cross-compiles the engine and extractor without disc input or a training profile. It also builds the EGL, pacing and meshoptimizer helpers, using the MIT seatd candidate from the existing handheld build workflow.
 
@@ -8,7 +8,7 @@ From the game repository, use a fresh output directory. Set `SEATD_CANDIDATE` to
 podman exec rerac-handheld-device python3 -B packaging/portmaster/prepare_h700.py \
   work/handheld/h700-rc1/stage --seatd "$SEATD_CANDIDATE"
 podman exec rerac-handheld-device python3 -B packaging/portmaster/package_h700.py \
-  work/handheld/h700-rc1/stage work/handheld/h700-rc1/rerac_h700.zip --version 0.1.0-rc.1
+  work/handheld/h700-rc1/stage work/handheld/h700-rc1/rerac.zip --version 0.1.0-rc.1
 podman exec rerac-handheld-device cargo xtask test-handheld harness
 ```
 

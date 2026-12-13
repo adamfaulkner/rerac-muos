@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gameList>
   <game>
-    <path>./ReRAC H700.sh</path>
-    <name>ReRAC H700</name>
+    <path>./ReRAC.sh</path>
+    <name>ReRAC</name>
     <desc>Unofficial ReRAC handheld port. Requires a supported disc image supplied by the player.</desc>
     <genre>Platformer</genre>
   </game>

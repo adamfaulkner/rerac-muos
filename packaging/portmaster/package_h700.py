@@ -1,4 +1,4 @@
-"""Assemble the ReRAC H700 PortMaster package from explicitly selected files."""
+"""Assemble the ReRAC PortMaster package from explicitly selected files."""
 
 import argparse
 import hashlib
@@ -14,9 +14,9 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = 'aarch64-unknown-linux-gnu'
-NAME = 'rerac_h700.zip'
-ENTRY = 'ReRAC H700.sh'
-PORT = 'rerac_h700'
+PORT = 'rerac'
+NAME = f'{PORT}.zip'
+ENTRY = 'ReRAC.sh'
 RUNTIME = 'weston_pkg_0.2.squashfs'
 MODULE_DIGEST = 'fb5da57e28bd9bf2a5826a1a280dd16a44e614da8aed7f71b310bb819f3b0b5f'
 RUNTIME_DIGEST = '0bccaeebc11296bb1fe4278c9677cb82965c5a04bcd63745fa09d78228bc1a93'
@@ -112,7 +112,7 @@ def assemble(stage, output, version):
         raise ValueError('The embedded Fira Mono attribution differs from the pinned Bevy notice')
     add(f'{PORT}/licenses/FiraMono-OFL.txt', fira_notice)
 
-    add(ENTRY, read_file(HERE / ENTRY), 0o755)
+    add(ENTRY, read_file(HERE / 'launch_h700.sh'), 0o755)
     for name in ('rerac_h700.py', 'disc_install.py', 'install_screen.py', 'README.h700.md', 'gameinfo.h700.xml'):
         member = {'README.h700.md': 'README.md', 'gameinfo.h700.xml': 'gameinfo.xml'}.get(name, name)
         add(f'{PORT}/{member}', read_file(HERE / name))
@@ -130,8 +130,8 @@ def assemble(stage, output, version):
     }))
     add(f'{PORT}/port.json', json_bytes({
         'version': 2, 'name': NAME, 'items': [ENTRY, PORT], 'items_opt': None,
-        'attr': {'title': 'ReRAC H700', 'desc': 'Unofficial ReRAC port for RG40XX H and RG35XX H on muOS.',
-                 'inst': 'Copy one owned SCUS-97199 v1.00 ISO into rerac/ on the same card as the port and start ReRAC H700.',
+        'attr': {'title': 'ReRAC', 'desc': 'Unofficial ReRAC port for RG40XX H and RG35XX H on muOS.',
+                 'inst': 'Copy one owned SCUS-97199 v1.00 ISO into rerac/ on the same card as the port and start ReRAC.',
                  'genres': ['platformer'], 'arch': ['aarch64'], 'rtr': False,
                  'runtime': [RUNTIME], 'reqs': []},
     }))

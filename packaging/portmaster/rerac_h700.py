@@ -16,7 +16,7 @@ import time
 PORT = Path(__file__).absolute().parent
 RUNTIME = PORT / 'bridge/runtime'
 if any(path.is_symlink() for root in (PORT, RUNTIME) for path in (root, *root.parents)):
-    raise SystemExit('ReRAC H700 install folders must be regular directories on the port card.')
+    raise SystemExit('ReRAC install folders must be regular directories on the port card.')
 # Python is started with -I so neither the working directory nor user-installed
 # modules affect a process launched by the muOS foreground supervisor.
 sys.path[:0] = [str(PORT), str(RUNTIME)]
@@ -47,7 +47,7 @@ def verify_runtime(config):
     require_digest(client.PUBLIC_CONTROL / 'mod_muOS.txt', config['module_sha256'],
                    'This PortMaster muOS module is incompatible. See the release guide for the tested version.')
     require_digest(PORT / 'engine/rerac-extract', config['extractor_sha256'],
-                   'The disc extractor is missing or damaged. Reinstall the ReRAC H700 ZIP.')
+                   'The disc extractor is missing or damaged. Reinstall rerac.zip with PortMaster.')
 
 
 def launch_game(data, config, profile, player):
@@ -133,7 +133,7 @@ def run():
     if profile is None:
         raise InstallError('Use muOS 2601.0 or 2606.0 on RG40XX H, or 2606.0 on RG35XX H.')
     card = client.PUBLIC_CARDS[profile]
-    if PORT != card / 'ports/rerac_h700':
+    if PORT != card / client.PUBLIC_INSTALL:
         raise InstallError('Reinstall the port on the card selected for this handheld.')
     require_mount(card)
     player = card / 'rerac/player'

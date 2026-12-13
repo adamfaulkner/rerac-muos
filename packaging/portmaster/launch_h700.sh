@@ -1,5 +1,5 @@
 #!/bin/sh
-# PORTMASTER: rerac_h700.zip, ReRAC H700.sh
+# PORTMASTER: rerac.zip, ReRAC.sh
 set -u
 [ "$(uname -m)" = aarch64 ] && [ -f /opt/muos/script/var/func.sh ] || exit 1
 set +u
@@ -8,13 +8,13 @@ board="$(GET_VAR device board/name)"
 case "$board" in
     rg40xx-h) card=/mnt/sdcard ;;
     rg35xx-h) card=/mnt/mmc ;;
-    *) printf '%s\n' 'This handheld is not supported by ReRAC H700.' >&2; exit 1 ;;
+    *) printf '%s\n' 'This handheld is not supported by this ReRAC package.' >&2; exit 1 ;;
 esac
 case "$(realpath "$0")" in
     "$card"/*|/mnt/union/*) ;;
-    *) printf 'Install ReRAC H700 on %s.\n' "$card" >&2; exit 1 ;;
+    *) printf 'Install ReRAC on %s.\n' "$card" >&2; exit 1 ;;
 esac
-port="$card/ports/rerac_h700"
+port="$card/ports/rerac"
 # Verify the selected card before running the firmware launcher.
 awk -v card="$card" '$2 == card && $4 ~ /(^|,)rw(,|$)/ { mounted=1 } END { exit !mounted }' /proc/mounts || exit 1
 action_file="${ACT_GO:-/tmp/act_go}"

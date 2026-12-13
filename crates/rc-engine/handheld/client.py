@@ -18,6 +18,7 @@ PORT_ROOTS = {MUOS_PROFILE: Path('/mnt/sdcard/rerac/port'),
 PUBLIC_CARDS = {MUOS_PROFILE: Path('/mnt/sdcard'), MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc'),
                 MUOS_RG40_ANDROMEDA_PROFILE: Path('/mnt/sdcard')}
 PUBLIC_DATA = Path('data/v1-scus-97199')
+PUBLIC_INSTALL = Path('ports/rerac')
 PUBLIC_CONTROL = Path('/mnt/mmc/MUOS/PortMaster')
 PUBLIC_RUNTIME = PUBLIC_CONTROL / 'libs/weston_pkg_0.2.squashfs'
 # Distilled from the pinned muOS controller row and observed evdev capabilities.

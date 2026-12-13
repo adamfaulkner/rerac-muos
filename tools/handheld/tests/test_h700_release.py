@@ -169,8 +169,11 @@ class H700PackageTest(unittest.TestCase):
             stray.unlink()
             package_h700.assemble(stage, output, '0.1.0-rc.1')
             with ZipFile(output) as archive:
-                self.assertIn(package_h700.ENTRY, archive.namelist())
-                metadata = json.loads(archive.read('rerac_h700/port.json'))
+                self.assertIn('ReRAC.sh', archive.namelist())
+                metadata = json.loads(archive.read('rerac/port.json'))
+                self.assertEqual((output.name, metadata['name']), ('rerac.zip', 'rerac.zip'))
+                self.assertEqual(metadata['items'], ['ReRAC.sh', 'rerac'])
+                self.assertEqual(metadata['attr']['title'], 'ReRAC')
                 self.assertFalse(metadata['attr']['rtr'])
                 self.assertEqual(metadata['attr']['runtime'], [package_h700.RUNTIME])
                 self.assertFalse(any(name.endswith(('.iso', '.squashfs')) or '/memcard/' in name
