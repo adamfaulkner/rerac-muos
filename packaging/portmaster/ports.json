@@ -1,0 +1,41 @@
+{
+  "ports": {
+    "rerac.zip": {
+      "attr": {
+        "arch": [
+          "aarch64"
+        ],
+        "desc": "Unofficial ReRAC port for RG40XX H and RG35XX H on muOS.",
+        "genres": [
+          "platformer"
+        ],
+        "inst": "Copy one owned SCUS-97199 v1.00 ISO into rerac/ on the same card as the port and start ReRAC.",
+        "reqs": [
+          "muos",
+          "rg35xx-h|rg40xx-h"
+        ],
+        "rtr": false,
+        "runtime": [
+          "weston_pkg_0.2.squashfs"
+        ],
+        "title": "ReRAC"
+      },
+      "items": [
+        "ReRAC.sh",
+        "rerac"
+      ],
+      "items_opt": null,
+      "name": "rerac.zip",
+      "source": {
+        "date_added": "2026-12-13",
+        "date_updated": "2026-12-13",
+        "md5": "2b78d39a06b7634cac628b35693877a9",
+        "release_id": "muos-0.1.0",
+        "size": 40620855,
+        "url": "https://github.com/adamfaulkner/rerac-muos/releases/download/muos-0.1.0/rerac.zip"
+      },
+      "version": 2
+    }
+  },
+  "utils": {}
+}

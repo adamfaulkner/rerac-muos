@@ -9,11 +9,29 @@ The package uses PortMaster and the AArch64 Westonpack 0.2 runtime.
 | RG35XX H | 2606.0 Andromeda | SD1 |
 | RG40XX H | 2606.0 Andromeda | SD2 |
 
+## Install and update over Wi-Fi
+
+### Add the ReRAC source once
+
+1. Use a current [muOS build of PortMaster](https://muos.dev/installation/portmaster) with `PortMasterV3` source support.
+2. Download [rerac.source.json](https://raw.githubusercontent.com/adamfaulkner/rerac-muos/refs/heads/main/packaging/portmaster/rerac.source.json). Save it as `MUOS/PortMaster/config/rerac.source.json` on the card where PortMaster is installed, usually SD1.
+3. Connect the handheld to Wi-Fi and open PortMaster. Find **ReRAC** in the ports list. This also enrolls an existing `rerac.zip` installation on the same game card.
+
+### Install or apply an update
+
+- For a fresh install, select **ReRAC** and install it, then follow [First launch](#first-launch). PortMaster prefers SD2 when present. Use an SD1-only setup for the RG35XX H and leave SD2 mounted on the RG40XX H.
+- For updates, exit ReRAC and open PortMaster while connected to Wi-Fi. Select **ReRAC** to apply the update when PortMaster makes it available. Launch ReRAC from **Explore Content → Ports** as usual.
+
+## Install from a ZIP
+
 1. Start with about 10 GiB free on the card listed above. Place the unopened `rerac.zip` in PortMaster's autoinstall directory. The path is `ports/autoinstall/` on the games card or `MUOS/PortMaster/autoinstall/` on older installations.
-2. Create `rerac/` at the root of that card and copy one plain `.iso` there.
-3. Open PortMaster and let it install the package. Then launch **ReRAC** from **Explore Content → Ports**. Keep the handheld powered on while it reads and installs the disc. Extraction took about nine minutes on the tested handheld. After a successful install, the ISO is optional for future launches.
+2. Open PortMaster and let it install the package. For a fresh install, follow [First launch](#first-launch).
 
 For offline installation, get AArch64 Westonpack 0.2 from [PortMaster's runtime list](https://portmaster.games/installation/runtimes/) and place it in `MUOS/PortMaster/libs/` on the PortMaster card before launching.
+
+## First launch
+
+Allow about 10 GiB free on the port card before copying the ISO. Create `rerac/` at the root of the card and copy one plain `.iso` there. Launch **ReRAC** from **Explore Content → Ports**. Keep the handheld powered on while it reads and installs the disc. Extraction took about nine minutes on the tested handheld. After a successful install, the ISO is optional for future launches.
 
 ## Controls and saves
 

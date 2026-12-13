@@ -53,12 +53,30 @@ git rebase --rebase-merges upstream/main
 
 ## Prepare a handheld release
 
-1. Build the engine, extractor, native helpers, and seatd using the
-   [handheld build guide](packaging/portmaster/BUILD.h700.md). Review the dependency notices
-   and inspect the full ZIP against the package manifest.
+1. Choose the package version, for example `0.1.1`. From the source commit you plan to
+   release, follow the [handheld build guide](packaging/portmaster/BUILD.h700.md) with that
+   version to produce `rerac.zip` and `SHA256SUMS`. Review the dependency notices and
+   inspect the ZIP against the package manifest. Keep the filename `rerac.zip` because
+   PortMaster uses it to identify existing installations.
 2. Use the [installation guide](packaging/portmaster/README.h700.md) to qualify PortMaster
    autoinstall, runtime setup, first-launch extraction, and relaunch using installed data.
    Record the muOS version, device, and storage card.
-3. Publish the tested ZIP, its SHA-256 checksum, and the build and device notes in a GitHub
-   release. Ship code and the reviewed runtime components. Keep the player's ISO, extracted
-   data, game captures, and device records out of the archive.
+3. On [GitHub Releases](https://github.com/adamfaulkner/rerac-muos/releases), tag the tested
+   source commit `muos-0.1.1` and publish the release with the tested `rerac.zip`,
+   `SHA256SUMS`, and release notes. Ship code and the reviewed runtime components. Keep
+   the player's ISO, extracted data, game captures, and device records out of the archive.
+4. On a branch based on `origin/main`, run the catalog generator with the published tag.
+   It downloads the ZIP and checksum, verifies the ZIP, and uses its embedded PortMaster
+   metadata. The `--check` command validates the generated catalog against GitHub.
+
+   ```sh
+   python3 -B packaging/portmaster/update_feed.py muos-0.1.1
+   python3 -B packaging/portmaster/update_feed.py muos-0.1.1 --check
+   ```
+
+5. Commit the generated `packaging/portmaster/ports.json` and open a PR into `main`. To
+   preview the update, point a copy of `rerac.source.json` at the branch's raw `ports.json`
+   URL. Test an in-place PortMaster upgrade from the previous release on both supported
+   card layouts and load an existing save. Merging the catalog PR makes the update
+   available to players when PortMaster refreshes. To offer the previous package again,
+   revert the catalog change and keep the previous release ZIP available.

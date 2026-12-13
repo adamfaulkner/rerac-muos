@@ -1,0 +1,9 @@
+{
+  "api": "PortMasterV3",
+  "name": "ReRAC for muOS",
+  "prefix": "rerac-muos",
+  "url": "https://raw.githubusercontent.com/adamfaulkner/rerac-muos/refs/heads/main/packaging/portmaster/ports.json",
+  "version": 2,
+  "last_checked": null,
+  "data": {}
+}
