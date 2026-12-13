@@ -558,7 +558,7 @@ def check_capture(run, root, dataset, level, *, performance=None, exploratory_se
         errors.append('Full-game graphics/runtime logs contain unexpected errors')
     if not re.search(r'level ' + f'{level:02}' + ' from ' + re.escape(dataset['device_path']) + r': [1-9][0-9]* tfrags, [1-9][0-9]* textures;', text):
         errors.append('Game did not load the requested real level from SD2')
-    if not re.search(r'GL adapter: Mali-G31', text) or not re.search(r'GL renderer:.*OpenGL ES 3.2.*; 0 storage buffers per shader stage', text):
+    if not re.search(r'GL adapter: Mali-G31', text) or not re.search(r'GL renderer:.*OpenGL ES 3\.[12].*; 0 storage buffers per shader stage', text):
         errors.append('Game lacks actual Mali-G31 ES 3.2/zero-storage renderer evidence')
     height = performance['height'] if performance else 480
     width = round(height * 4 / 3)

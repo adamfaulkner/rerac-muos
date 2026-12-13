@@ -13,17 +13,16 @@ ES-only machine, select `gl` explicitly instead. The explicit GL path preserves
 `WGPU_ADAPTER_NAME`, `WGPU_FORCE_FALLBACK_ADAPTER`, power preference and the normal
 device-feature policy.
 
-The GL path requests **OpenGL ES 3.2** when wgpu creates an ES context and checks
+The GL path requests **OpenGL ES 3.1** when wgpu creates an ES context and checks
 the actual driver's version at startup. On EGL implementations advertising both
 desktop OpenGL and OpenGL ES, wgpu first tries desktop OpenGL; its ES minor-version
 setting does not force the ES API. A successful desktop context therefore uses
 desktop OpenGL 4.3 or later. ES-only implementations naturally use the ES path.
-ReRAC additionally requires at least eight storage
-buffers per shader stage: animated characters use six custom vertex bindings,
-plus Bevy's mesh and visibility buffers. The ES 3.2 version alone does not
-guarantee enough storage bindings on every device. An insufficient version or
-binding limit produces a clear startup error. This is native GLES support;
-WebGL 2 cannot run these storage-buffer shaders.
+The default materials require eight storage buffers per shader stage. Animated
+characters use six custom vertex bindings plus Bevy's mesh and visibility
+buffers. The handheld build uses integer textures on devices with fewer
+storage bindings. On GLES 3.1 devices without sample variables, multisampled
+shadows use pixel coverage averaged across the samples.
 
 On GL, the startup log includes the actual GL version and configured storage
 buffer limit. wgpu's `AdapterInfo` should name the intended GPU and `backend: Gl`.
@@ -304,13 +303,13 @@ unequal-depth interpolation, including a homogeneous clip edge. Complete Bevy
 pipelines still need a real rendering run.
 The sample-index regression and particle-array allocation tests cover the two
 additional GL resource/shader failures found by the all-level and MSAA runs.
-The explicitly ignored `native_gles_upload_ranges` test requires a real ES 3.2
+The explicitly ignored `native_gles_upload_ranges` test requires a real ES 3.1+
 adapter. It checks offset/overlapping buffer writes, destination reuse across
 submissions, nonzero-offset mapped staging copies into an array texture,
 padded rows and exact GPU readback. Run it through the test entrypoint:
 
 ```sh
-podman exec -e MESA_GL_VERSION_OVERRIDE=3.2 -e RC_EXTRACTED=/game-data rerac-dev \
+podman exec -e MESA_GL_VERSION_OVERRIDE=3.2 -e MESA_GLES_VERSION_OVERRIDE=3.1 -e RC_EXTRACTED=/game-data rerac-dev \
   cargo xtask test-quick rc-engine --filter native_gles_upload_ranges --ignored --nocapture
 ```
 
@@ -321,7 +320,7 @@ capture the same frame with each backend on the private virtual display:
 mkdir -p work/gles-validation
 for backend in vulkan gl; do
   backend_args=(-e WGPU_BACKEND="$backend")
-  if [ "$backend" = gl ]; then backend_args+=(-e MESA_GL_VERSION_OVERRIDE=3.2); fi
+  if [ "$backend" = gl ]; then backend_args+=(-e MESA_GL_VERSION_OVERRIDE=3.2 -e MESA_GLES_VERSION_OVERRIDE=3.1); fi
   podman exec "${backend_args[@]}" \
     -e RC_LEVEL=1 -e RC_FRONTEND=0 -e RC_SCENE=0 -e RC_AUDIO=0 \
     -e RC_RESOLUTION=720 -e RC_ASPECT=4:3 -e RC_SCREENSHOT_FRAME=180 \
@@ -343,10 +342,9 @@ count, since device limits may clamp a request.
 On Mesa systems which normally select desktop GL, use
 `podman exec -e MESA_GL_VERSION_OVERRIDE=3.2 ...` for the `gl` capture to make
 wgpu's desktop 3.3 context request fail and exercise its native GLES fallback.
-This caps the **desktop** API only; leave `MESA_GLES_VERSION_OVERRIDE` unset.
-Confirm the game's actual adapter log reports `OpenGL ES 3.2`, rather than
-inferring ES use from `backend: Gl`. This is a Mesa-specific validation setting,
-not a portable forced-ES option in wgpu.
+Set `MESA_GLES_VERSION_OVERRIDE=3.1` to cap the returned ES context for
+minimum-version testing. Confirm the adapter log reports `OpenGL ES 3.1`.
+These overrides are specific to Mesa.
 
 For unattended captures or timing, use the container's private GPU-backed Weston
 output. A locked or occluded host desktop can throttle EGL presentation to about

@@ -47,7 +47,7 @@ With the image and extracted data ready, normal play starts from the **host**,
 at this checkout's root:
 
 ```sh
-MESA_GL_VERSION_OVERRIDE=3.2 .devcontainer/play.sh gl
+MESA_GL_VERSION_OVERRIDE=3.2 MESA_GLES_VERSION_OVERRIDE=3.1 .devcontainer/play.sh gl
 ```
 
 Tests follow [testing.md](docs/workflows/testing.md), with fixture-enabled
@@ -88,8 +88,20 @@ cargo xtask test-full       # the full suite
 More detail is in [`docs/workflows/`](docs/workflows/), for example
 [`game-data.md`](docs/workflows/game-data.md) for the extractor and
 [`dev-switches.md`](docs/workflows/dev-switches.md) for debugging options.
-For Linux development with container-only build dependencies and native GLES 3.2,
+For Linux development with container-only build dependencies and native GLES 3.1,
 see [`render-backends.md`](docs/workflows/render-backends.md).
+
+### Save states
+
+Use **F5** to save, **F6** to cycle through three slots, and **F7** to load.
+On a controller, hold **Select** and press D-pad **Up** to save, **Down** to
+load, or **Left/Right** to select the slot.
+
+Save while Ratchet is standing on solid ground. A state restores his location,
+health, and campaign progress after restarting the game. The level is rebuilt
+from that progress, so enemies and other temporary objects may reset. Each
+memory-card slot has three separate state files under the card root's
+`states/` directory.
 
 ## Repository layout
 

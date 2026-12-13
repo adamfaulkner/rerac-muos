@@ -191,7 +191,7 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
             env.pop(key)
     env.pop('RERAC_VALIDATION_REFRESH', None)
     env.update(
-        WGPU_BACKEND="gl", MESA_GL_VERSION_OVERRIDE="3.2", RC_LEVEL=str(level),
+        WGPU_BACKEND="gl", MESA_GL_VERSION_OVERRIDE="3.2", MESA_GLES_VERSION_OVERRIDE="3.1", RC_LEVEL=str(level),
         RC_FRONTEND="0", RC_SCENE="0", RC_AUDIO="0", RC_EXTRACTED=str(root), RC_DATA_DIR=str(root),
         RC_SETTINGS_FILE="0", RC_SAVE_DIR="0", RC_CACHE="0", RC_ASPECT="4:3", RC_RESOLUTION="window", RC_FULLSCREEN="1",
         RC_WINDOW_SIZE="640x480", RC_PIPELINE_SYNC="1" if sync_pipelines else "0",
@@ -478,10 +478,10 @@ def native(run, root, level, vertex_data_textures=True, no_sway=False, keep_stor
     bad = [line for line in log.splitlines() if re.search(r"\bERROR\b|panicked at|shader validation error|device lost|wgpu error|Validation Error", line, re.I)]
     if bad:
         errors.append("Renderer log contains errors; inspect log-audit.json")
-    reported = re.search(r"GL renderer:.*?; (\d+) storage buffers per shader stage", log)
+    reported = re.search(r"GL renderer: OpenGL ES 3\.1 .*?; (\d+) storage buffers per shader stage", log)
     adequate = reported is not None and (int(reported[1]) == 0 if vertex_data_textures and not keep_storage else int(reported[1]) >= 8)
-    if "OpenGL ES 3.2" not in log or not adequate:
-        errors.append("Missing actual ES 3.2/expected-storage renderer evidence")
+    if not adequate:
+        errors.append("Missing actual ES 3.1/expected-storage renderer evidence")
     if software and not re.search(r'GL adapter: llvmpipe \(', log):
         errors.append('Software control did not report an actual llvmpipe game adapter')
     if prefix:

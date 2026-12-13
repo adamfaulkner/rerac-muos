@@ -282,15 +282,14 @@ def prop_lod_native(run):
 
 def vertex_data_gpu(run):
     argv = [os.environ.get("CARGO", "cargo"), "test", "--workspace", "--locked", "--features", "rc-engine/dev,rc-engine/vertex-data-textures", "--bin", "rerac", "vertex_data::gpu_tests::", "--", "--ignored", "--test-threads=1", "--nocapture"]
-    env = dict(os.environ, RC_SETTINGS_FILE="0", RC_SAVE_DIR="0", RC_CACHE="0", RC_AUDIO="0", MESA_GL_VERSION_OVERRIDE="3.2")
-    env.pop("MESA_GLES_VERSION_OVERRIDE", None)
+    env = dict(os.environ, RC_SETTINGS_FILE="0", RC_SAVE_DIR="0", RC_CACHE="0", RC_AUDIO="0", MESA_GL_VERSION_OVERRIDE="3.2", MESA_GLES_VERSION_OVERRIDE="3.1")
     env.setdefault("WGPU_GLES_SKIP_TRANSFER_RESETS", "1")
     if env["WGPU_GLES_SKIP_TRANSFER_RESETS"] not in {"0", "1"}:
         raise ValueError("Transfer-reset probe expects an explicit 0 or 1")
     write_json(run / "command.json", {"argv": argv, "diagnostic_environment": {key: env.get(key) for key in ["WGPU_GLES_FRAMEBUFFER_CACHE", "WGPU_GLES_SKIP_EMPTY", "WGPU_GLES_FRAMEBUFFER_REUSE", "WGPU_GLES_COMMAND_TIMINGS", "WGPU_GLES_SKIP_TRANSFER_RESETS"]}, "scope": "Actual native GLES integer vertex readback and bounded slab bookkeeping overflow/free/readback; no scene/presentation/Mali acceptance"})
     status = run_logged(argv, run / "gpu-tests.log", timeout=1800, env=env)
     text = (run / "gpu-tests.log").read_text(errors="replace")
-    markers = ["OpenGL ES 3.2",
+    markers = ["OpenGL ES 3.1",
                "slab node capacity: overflow spill, three patterned GPU readbacks and full free passed",
                "actor normal uniform: all 256 packed pairs, both lanes and maximal-index zero bounds passed",
                "transfer reset boundary: dirty scissor, intervening uploads and mixed draw/readback preserve exact pixels",

@@ -78,7 +78,8 @@ honestly; do not weaken the personal-path guard to make unrelated failures pass.
 - Select exactly `WGPU_BACKEND=gl` for native GL presentation. Verify the actual
   adapter/version string: `Gl` alone can mean desktop OpenGL. On this Mesa setup,
   `MESA_GL_VERSION_OVERRIDE=3.2` caps desktop GL so wgpu falls back to genuine ES;
-  leave `MESA_GLES_VERSION_OVERRIDE` unset. This is not a portable forced-ES flag.
+  set `MESA_GLES_VERSION_OVERRIDE=3.1` when validating the minimum supported ES
+  version. These overrides are specific to Mesa.
 - Use `.devcontainer/with-validation-display.sh` **inside** the container for
   unattended GPU-backed Weston runs. Capture only the game frame/primary window
   (`RC_CAPTURE_WINDOW=1` for presentation), never the full host desktop. Do not

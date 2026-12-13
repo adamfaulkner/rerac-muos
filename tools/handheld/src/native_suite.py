@@ -26,22 +26,22 @@ def renderer_audit(log):
     adapter = re.search(r'GL adapter: (.+); vendor \d+; device type (\w+)', log)
     renderer = re.search(r'GL renderer: (.+?); 0 storage buffers per shader stage', log)
     hardware = adapter and adapter[2].lower() != 'cpu' and not SOFTWARE_ADAPTER.search(adapter[1])
-    gles32 = renderer and renderer[1].startswith('OpenGL ES 3.2 ')
+    gles31 = renderer and re.match(r'OpenGL ES 3\.[12](?: |$)', renderer[1])
     bad, probes = [], []
     startup = True
     for line in log.splitlines():
         if 'GL adapter:' in line:
             startup = False
         if RENDER_ERROR.search(line):
-            if startup and hardware and gles32 and MESA_CONTEXT_PROBE.fullmatch(line):
+            if startup and hardware and gles31 and MESA_CONTEXT_PROBE.fullmatch(line):
                 probes.append(line)
             else:
                 bad.append(line)
     errors = []
     if not hardware:
         errors.append('The suite requires a hardware GLES adapter')
-    if not gles32:
-        errors.append('Missing actual OpenGL ES 3.2 integer vertex-data renderer evidence')
+    if not gles31:
+        errors.append('Missing actual OpenGL ES 3.1 or 3.2 integer vertex-data renderer evidence')
     if bad:
         errors.append('Renderer log contains errors. See log-audit.json')
     return {'adapter': adapter[1] if adapter else None, 'renderer': renderer[1] if renderer else None,
@@ -84,7 +84,7 @@ def run_suite(run, args, script, first_level, timeout):
                RC_LEVEL=str(first_level),
                RC_PERF_REPORT=str(run / 'performance.json'), RC_PLAY_SCRIPT=script,
                WGPU_GLES_PROGRAM_CACHE_DIR=str(run.parent / 'native-suite-gl-programs'),
-               MESA_GL_VERSION_OVERRIDE='3.2', RERAC_TEST_HANDHELD_LIFECYCLE='1',
+               MESA_GL_VERSION_OVERRIDE='3.2', MESA_GLES_VERSION_OVERRIDE='3.1', RERAC_TEST_HANDHELD_LIFECYCLE='1',
                RERAC_VALIDATION_WIDTH='640', RERAC_VALIDATION_HEIGHT='480',
                RERAC_VALIDATION_LOG=str(run / 'weston.log'),
                RUST_LOG='info,wgpu=warn,wgpu_hal::gles::egl=info,naga=warn')

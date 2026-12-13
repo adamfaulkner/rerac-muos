@@ -1,3 +1,25 @@
+## Save states and GLES 3.1 release installed, December 11
+
+Ports selects the SD2 lab release `38f6daaf8ad2e8da1b9364495571988b9af9749d78c28719d54443d1d2dd83db`
+with executable SHA-256 `921360ea3686456b5775d652aed3452e6ae6a8da4a296c91cbdfbf4e9e043e8e`.
+The previous `58d99ac7fbde` release remains available. The installation,
+preceding selection and trainer-retirement receipts are in
+`work/handheld/20261211T071315Z-workflow-install-e926c008f1fa/`.
+Four on-device training passes and the optimized build are recorded in
+`work/handheld/20261211T062313Z-workflow-production-038ae321add9/`.
+The optimized build used eight engine code-generation units after the host
+ran out of memory with one unit.
+
+The Novalis installation smoke averaged 29.1 FPS with a 47.9 ms p95 frame
+time and no visual flags. The Mali driver reported ES 3.2 for the ES 3.1
+context request. Local Mesa QA exercised an actual ES 3.1 context, including
+4× MSAA and persistent same-planet and cross-planet restores. The local
+report and independent installation verification are in `work/save-state-qa/`.
+
+The first Ports slot in `/mnt/sdcard/rerac/port/memcard/BASCUS-97199RATCHET/`
+contains Ultra Nanotech and the Hoven Infobot. The original is saved alongside
+it as `save0.pre-orxon-20261210.bin`. Both save hashes matched after installation.
+
 ## H700 framebuffer pacing trade-off awaiting handheld playtest
 
 Commit `888bed1` introduced four-buffer pacing in the H700 runtime. In

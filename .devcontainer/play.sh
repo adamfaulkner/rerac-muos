@@ -12,7 +12,7 @@ usage: .devcontainer/play.sh [gl|vulkan|auto] [rerac arguments...]
 Start/reuse the separate controller-ready play container and run the release
 build with a persistent memory card in host work/play/memcard.
 RC_SAVE_DIR overrides the container save folder; explicit 0 or empty disables it.
-RC_NOVSYNC defaults to 1. MESA_GL_VERSION_OVERRIDE passes through when supplied.
+RC_NOVSYNC defaults to 1. Mesa GL and GLES version overrides pass through when supplied.
 Save timestamps use host TZ, or the host's /etc/localtime zoneinfo symlink.
 EOF
     exit 0 ;;
@@ -40,5 +40,8 @@ else
 fi
 if [ "${MESA_GL_VERSION_OVERRIDE+x}" ]; then
   exec_args+=(-e "MESA_GL_VERSION_OVERRIDE=$MESA_GL_VERSION_OVERRIDE")
+fi
+if [ "${MESA_GLES_VERSION_OVERRIDE+x}" ]; then
+  exec_args+=(-e "MESA_GLES_VERSION_OVERRIDE=$MESA_GLES_VERSION_OVERRIDE")
 fi
 exec podman "${exec_args[@]}" "$container" .devcontainer/run.sh "$backend" --release "$@"
