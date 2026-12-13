@@ -11,10 +11,16 @@ The package uses PortMaster and the AArch64 Westonpack 0.2 runtime.
 
 ## Install and update over Wi-Fi
 
-1. Use a current muOS build of PortMaster with `PortMasterV3` source support.
-2. Download [rerac.source.json](https://raw.githubusercontent.com/adamfaulkner/rerac-muos/refs/heads/main/packaging/portmaster/rerac.source.json) and copy it to `MUOS/PortMaster/config/` on the card where PortMaster is installed.
-3. Open PortMaster while connected to Wi-Fi. Find **ReRAC** in its ports list and install it. PortMaster prefers SD2 when present. Use an SD1-only setup for the RG35XX H and leave SD2 mounted on the RG40XX H.
-4. For a fresh install, follow [First launch](#first-launch). For future updates, exit ReRAC and reopen PortMaster to check for and apply an update. An existing `rerac.zip` installation on the same card can use this source.
+### Add the ReRAC source once
+
+1. Use a current [muOS build of PortMaster](https://muos.dev/installation/portmaster) with `PortMasterV3` source support.
+2. Download [rerac.source.json](https://raw.githubusercontent.com/adamfaulkner/rerac-muos/refs/heads/main/packaging/portmaster/rerac.source.json). Save it as `MUOS/PortMaster/config/rerac.source.json` on the card where PortMaster is installed, usually SD1.
+3. Connect the handheld to Wi-Fi and open PortMaster. Find **ReRAC** in the ports list. This also enrolls an existing `rerac.zip` installation on the same game card.
+
+### Install or apply an update
+
+- For a fresh install, select **ReRAC** and install it, then follow [First launch](#first-launch). PortMaster prefers SD2 when present. Use an SD1-only setup for the RG35XX H and leave SD2 mounted on the RG40XX H.
+- For updates, exit ReRAC and open PortMaster while connected to Wi-Fi. Select **ReRAC** to apply the update when PortMaster makes it available. Launch ReRAC from **Explore Content → Ports** as usual.
 
 ## Install from a ZIP
 
