@@ -44,9 +44,9 @@ def supported_disc(event):
 def select_iso(inbox):
     images = sorted(path for path in inbox.iterdir() if path.suffix.lower() == '.iso')
     if len(images) != 1:
-        raise InstallError('Put one PS2 ISO in the rerac folder on SD2. Move any extra ISOs out of that folder.')
+        raise InstallError('Put one PS2 ISO in the rerac folder on the port card. Move any extra ISOs out of that folder.')
     if not regular(images[0]):
-        raise InstallError('The ISO must be a regular file on SD2.')
+        raise InstallError('The ISO must be a regular file on the port card.')
     return images[0]
 
 
@@ -120,7 +120,7 @@ def extract_events(argv, screen, log):
                     child.wait()
     if pending or status or last != 'done' or disc is None:
         if status == 31:
-            raise InstallError('SD2 ran out of space. Free at least 5 GiB after copying your ISO.')
+            raise InstallError('The port card ran out of space. Free at least 5 GiB after copying your ISO.')
         if status in (10, 11, 20, 21, 40):
             raise InstallError('Disc verification failed. Use a complete plain ISO of SCUS-97199 version 1.00.')
         raise InstallError('Disc installation failed. See rerac/player/install.log for details.')
@@ -156,7 +156,7 @@ def install(extractor, inbox, destination, screen, log):
         raise InstallError('The game data directory contains a symbolic link.')
     remove_interrupted(parent)
     if shutil.disk_usage(parent).free < MINIMUM_FREE:
-        raise InstallError('Free 5 GiB on SD2 after copying the ISO and try again.')
+        raise InstallError('Free 5 GiB on the port card after copying the ISO and try again.')
     screen.show('Reading your PS2 disc', 0)
     extract_events([str(extractor), 'identify', '--iso', str(iso), '--json'], screen, log)
     argv = [str(extractor), 'extract', '--iso', str(iso), '--archive-only', '--threads', '1', '--json']

@@ -7,6 +7,7 @@ const PORT_CARDS: &[&str] = &[
     "/mnt/sdcard/rerac/port/memcard",
     "/mnt/mmc/ports/rerac/memcard",
     "/mnt/sdcard/rerac/player/memcard",
+    "/mnt/mmc/rerac/player/memcard",
 ];
 pub(crate) const RENDER_HEIGHT: u16 = 480;
 

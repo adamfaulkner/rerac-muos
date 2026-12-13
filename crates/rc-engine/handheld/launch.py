@@ -71,7 +71,7 @@ def validate(request):
     if type(interactive) is not bool:
         raise ValueError('Invalid interactive mode')
     public = request.get('public_port', False)
-    if type(public) is not bool or public and (not interactive or reuse or request.get('platform_profile') != client.MUOS_PROFILE):
+    if type(public) is not bool or public and (not interactive or reuse or request.get('platform_profile') not in client.PUBLIC_CARDS):
         raise ValueError('The public port requires the supported interactive muOS profile and verified inputs')
     maximum_deadline = 300 if request.get('game') is not None else 120
     if isinstance(request.get('game'), dict) and 'performance' in request['game']:
@@ -89,7 +89,7 @@ def validate(request):
     if not root.is_absolute() or not root.is_dir() or any(path.is_symlink() for path in [root, *root.parents]):
         raise ValueError('Presentation root must be an existing owned absolute directory')
     port_profile = request.get('platform_profile') if interactive else None
-    port = client.PUBLIC_PLAYER if public else client.PORT_ROOTS[port_profile or client.MUOS_PROFILE]
+    port = client.PUBLIC_CARDS[port_profile] / 'rerac/player' if public else client.PORT_ROOTS[port_profile or client.MUOS_PROFILE]
     if interactive and (root.parent != port / 'sessions'
                         or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9]+', root.name)
                         or request.get('brightness') not in ('0', '1', '2')
@@ -114,8 +114,9 @@ def validate(request):
     if (public and image != expected_image) or (image.parent != root and not (interactive and image == expected_image)):
         raise ValueError('Runtime image must be the unique copy directly in the owned run')
     if public:
-        expected = {'executable': client.PUBLIC_INSTALL / 'engine/rerac.aarch64',
-                    'seatd': client.PUBLIC_INSTALL / 'bridge/seatd.aarch64',
+        install = client.PUBLIC_CARDS[port_profile] / 'ports/rerac_h700'
+        expected = {'executable': install / 'engine/rerac.aarch64',
+                    'seatd': install / 'bridge/seatd.aarch64',
                     'module': client.PUBLIC_CONTROL / 'mod_muOS.txt'}
         if any(Path(request[key]) != path for key, path in expected.items()):
             raise ValueError('The public port requires installed engine, bridge and PortMaster paths')

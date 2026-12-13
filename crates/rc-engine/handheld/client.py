@@ -13,10 +13,8 @@ MUOS_PROFILE = 'rg40xx-h/muos-2601.0'
 MUOS_ANDROMEDA_PROFILE = 'rg35xx-h/muos-2606.0'
 PORT_ROOTS = {MUOS_PROFILE: Path('/mnt/sdcard/rerac/port'),
               MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc/ports/rerac')}
-PUBLIC_CARD = Path('/mnt/sdcard')
-PUBLIC_INSTALL = PUBLIC_CARD / 'ports/rerac_h700'
-PUBLIC_PLAYER = PUBLIC_CARD / 'rerac/player'
-PUBLIC_DATA = PUBLIC_PLAYER / 'data/v1-scus-97199'
+PUBLIC_CARDS = {MUOS_PROFILE: Path('/mnt/sdcard'), MUOS_ANDROMEDA_PROFILE: Path('/mnt/mmc')}
+PUBLIC_DATA = Path('data/v1-scus-97199')
 PUBLIC_CONTROL = Path('/mnt/mmc/MUOS/PortMaster')
 PUBLIC_RUNTIME = PUBLIC_CONTROL / 'libs/weston_pkg_0.2.squashfs'
 # Distilled from the pinned muOS controller row and observed evdev capabilities.
@@ -138,7 +136,7 @@ def validate_game(game, root, arguments, *, port_profile=None, public=False):
         raise ValueError('Fixed-tie raster diagnostic requires Kalebo with ties enabled')
     dataset = Path(game['dataset'])
     if public:
-        expected = PUBLIC_DATA
+        expected = PUBLIC_CARDS[port_profile] / 'rerac/player' / PUBLIC_DATA
     elif loose_data:
         expected = PORT_ROOTS[port_profile] / 'gamedata'
     else:
@@ -475,7 +473,7 @@ def play_environment(game, root, brightness, profile=None, *, public=False):
                  'RC_SCREENSHOT_FRAME', 'RC_CAPTURE_WINDOW', 'RC_RESOLUTION',
                  'RC_ASPECT', 'RC_GFX_ANTI_ALIASING', 'WGPU_GLES_TIMINGS'):
         env.pop(name, None)
-    port = PUBLIC_PLAYER if public else PORT_ROOTS[profile or MUOS_PROFILE]
+    port = PUBLIC_CARDS[profile] / 'rerac/player' if public else PORT_ROOTS[profile or MUOS_PROFILE]
     env.update(RC_SETTINGS_FILE=str(port / 'settings.toml'),
                RC_SAVE_DIR=str(port / 'memcard'),
                RC_AUDIO='1', RC_HANDHELD_EXIT_CHORD='1',

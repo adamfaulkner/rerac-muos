@@ -1,11 +1,16 @@
-# ReRAC H700 for RG40XX H
+# ReRAC H700 for muOS
 
 ReRAC H700 is an unofficial handheld port based on [ReRAC](https://github.com/re-rac/rerac). It requires your own copy of the original North American Ratchet & Clank PlayStation 2 disc, SCUS-97199 v1.00. The supported input is a plain ISO. See [ReRAC's disc guide](https://re-rac.github.io/docs/supported-versions/) for supported builds.
 
-This package targets RG40XX H with muOS 2601.0 Jacaranda, PortMaster 2026.06.23-0015 and a writable SD2. It uses the AArch64 Westonpack 0.2 runtime. The public installation procedure is pending clean-card hardware validation.
+The package uses PortMaster and the AArch64 Westonpack 0.2 runtime. The public installation procedure is pending hardware validation.
 
-1. Start with about 10 GiB free on SD2. Copy the unopened `rerac_h700.zip` release asset into PortMaster's `ports/autoinstall/` directory on SD2.
-2. Create `rerac/` at the root of SD2 and copy one plain `.iso` there.
+| Handheld | muOS | Port and game data card |
+|---|---|---|
+| RG40XX H | 2601.0 Jacaranda | SD2 |
+| RG35XX H | 2606.0 Andromeda | SD1 |
+
+1. Start with about 10 GiB free on the card listed above. Place the unopened `rerac_h700.zip` in PortMaster's autoinstall directory. The path is `ports/autoinstall/` on the games card or `MUOS/PortMaster/autoinstall/` on older installations.
+2. Create `rerac/` at the root of that card and copy one plain `.iso` there.
 3. Open PortMaster and let it install the package. Then launch **ReRAC H700** from **Explore Content → Ports**. Keep the handheld powered on while it reads and installs the disc. After a successful install, the ISO is optional for future launches.
 
 For offline installation, get AArch64 Westonpack 0.2 from [PortMaster's runtime list](https://portmaster.games/installation/runtimes/) and place it in `MUOS/PortMaster/libs/` on the PortMaster card before launching.
@@ -18,7 +23,7 @@ Back up `rerac/player/memcard/`, including its `states/` folder. The launcher us
 
 ## Troubleshooting
 
-If the installer reports low space, free at least 5 GiB on SD2 after copying the ISO. If it reports the wrong disc, check the region and version. A failed or interrupted install can be tried again from Ports.
+If the installer reports low space, free at least 5 GiB on the port card after copying the ISO. If it reports the wrong disc, check the region and version. A failed or interrupted install can be tried again from Ports.
 
 Report the release version, device, firmware, PortMaster version and failing step. Include the relevant error from `rerac/player/install.log` or `rerac/player/last-game.log` after removing personal paths. Keep your ISO, saves and extracted files private.
 

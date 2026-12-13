@@ -1,4 +1,4 @@
-"""Assemble the RG40XX H PortMaster package from explicitly selected files."""
+"""Assemble the ReRAC H700 PortMaster package from explicitly selected files."""
 
 import argparse
 import hashlib
@@ -130,8 +130,8 @@ def assemble(stage, output, version):
     }))
     add(f'{PORT}/port.json', json_bytes({
         'version': 2, 'name': NAME, 'items': [ENTRY, PORT], 'items_opt': None,
-        'attr': {'title': 'ReRAC H700', 'desc': 'Unofficial ReRAC handheld port for RG40XX H and muOS 2601.0.',
-                 'inst': 'Copy one owned SCUS-97199 v1.00 ISO into rerac/ on SD2 and start ReRAC H700.',
+        'attr': {'title': 'ReRAC H700', 'desc': 'Unofficial ReRAC port for RG40XX H and RG35XX H on muOS.',
+                 'inst': 'Copy one owned SCUS-97199 v1.00 ISO into rerac/ on the same card as the port and start ReRAC H700.',
                  'genres': ['platformer'], 'arch': ['aarch64'], 'rtr': False,
                  'runtime': [RUNTIME], 'reqs': []},
     }))

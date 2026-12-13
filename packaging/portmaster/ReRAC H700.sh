@@ -1,16 +1,22 @@
 #!/bin/sh
 # PORTMASTER: rerac_h700.zip, ReRAC H700.sh
 set -u
-port=/mnt/sdcard/ports/rerac_h700
-case "$(realpath "$0")" in
-    /mnt/sdcard/*|/mnt/union/*) ;;
-    *) printf '%s\n' 'ReRAC H700 requires PortMaster and the game on SD2.' >&2; exit 1 ;;
-esac
 [ "$(uname -m)" = aarch64 ] && [ -f /opt/muos/script/var/func.sh ] || exit 1
-# Verify SD2 before doing any work through the firmware launcher.
-awk '$2 == "/mnt/sdcard" && $4 ~ /(^|,)rw(,|$)/ { mounted=1 } END { exit !mounted }' /proc/mounts || exit 1
 set +u
 . /opt/muos/script/var/func.sh
+board="$(GET_VAR device board/name)"
+case "$board" in
+    rg40xx-h) card=/mnt/sdcard ;;
+    rg35xx-h) card=/mnt/mmc ;;
+    *) printf '%s\n' 'This handheld is not supported by ReRAC H700.' >&2; exit 1 ;;
+esac
+case "$(realpath "$0")" in
+    "$card"/*|/mnt/union/*) ;;
+    *) printf 'Install ReRAC H700 on %s.\n' "$card" >&2; exit 1 ;;
+esac
+port="$card/ports/rerac_h700"
+# Verify the selected card before running the firmware launcher.
+awk -v card="$card" '$2 == card && $4 ~ /(^|,)rw(,|$)/ { mounted=1 } END { exit !mounted }' /proc/mounts || exit 1
 action_file="${ACT_GO:-/tmp/act_go}"
 return_action="$(cat "$action_file" 2>/dev/null)"
 case "$return_action" in
@@ -33,5 +39,5 @@ case "$value" in
     *) [ "$value" -ge 160 ] || DISPLAY_WRITE disp0 setbl 160 ;;
 esac
 
-/usr/bin/python3 -I -B "$port/rerac_h700.py" "$(GET_VAR device board/name)"
+/usr/bin/python3 -I -B "$port/rerac_h700.py" "$board"
 exit $?

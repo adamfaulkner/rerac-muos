@@ -10,6 +10,8 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'packaging/portmaster'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'crates/rc-engine/handheld'))
+import client
 import disc_install
 import package_h700
 
@@ -108,6 +110,25 @@ print('{{"type":"done"}}', flush=True)
         self.install(self.fake_extractor())
         self.assertFalse(interrupted.exists())
         self.assertTrue(unrelated.is_dir())
+
+
+class H700ProfileTest(unittest.TestCase):
+    def test_public_profiles_use_separate_game_data_and_save_paths(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            profiles = {client.MUOS_PROFILE: root / 'sd2', client.MUOS_ANDROMEDA_PROFILE: root / 'sd1'}
+            with patch.object(client, 'PUBLIC_CARDS', profiles):
+                for profile, card in profiles.items():
+                    player = card / 'rerac/player'
+                    data = player / client.PUBLIC_DATA
+                    data.mkdir(parents=True)
+                    game = {'dataset': str(data), 'level': 0}
+                    args = ['--data-dir', str(data)]
+                    self.assertEqual(client.validate_game(game, root, args, port_profile=profile, public=True), data)
+                    self.assertEqual(client.play_environment(game, root, '2', profile, public=True)['RC_SAVE_DIR'],
+                                     str(player / 'memcard'))
+                with self.assertRaisesRegex(ValueError, 'approved directory'):
+                    client.validate_game(game, root, args, port_profile=client.MUOS_PROFILE, public=True)
 
 
 class H700PackageTest(unittest.TestCase):

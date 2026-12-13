@@ -79,14 +79,23 @@ fn sweep(cache: Res<PipelineCache>, server: Res<AssetServer>, mut seen: Local<us
 /// share the managed SD2 caches.
 pub fn configure(_fixed_ports_play: bool) {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    if (_fixed_ports_play || std::env::var("RC_SAVE_DIR").is_ok_and(|v| !v.is_empty() && v != "0"))
-        && std::fs::read_to_string("/proc/mounts").is_ok_and(|text| text.lines().any(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            fields.get(1) == Some(&"/mnt/sdcard") && fields.get(3).is_some_and(|v| v.split(',').any(|v| v == "rw"))
-        }))
     {
-        let public_port = std::env::var("RC_SAVE_DIR").as_deref() == Ok("/mnt/sdcard/rerac/player/memcard");
-        let base = if public_port { "/mnt/sdcard/rerac/player/cache" } else { "/mnt/sdcard/rerac/cache" };
+        let save_dir = std::env::var("RC_SAVE_DIR").unwrap_or_default();
+        let (card, base) = match save_dir.as_str() {
+            "/mnt/mmc/rerac/player/memcard" => ("/mnt/mmc", "/mnt/mmc/rerac/player/cache"),
+            "/mnt/sdcard/rerac/player/memcard" => ("/mnt/sdcard", "/mnt/sdcard/rerac/player/cache"),
+            _ => ("/mnt/sdcard", "/mnt/sdcard/rerac/cache"),
+        };
+        if !(_fixed_ports_play || (!save_dir.is_empty() && save_dir != "0")) {
+            return;
+        }
+        if !std::fs::read_to_string("/proc/mounts").is_ok_and(|text| text.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.get(1) == Some(&card) && fields.get(3).is_some_and(|v| v.split(',').any(|v| v == "rw"))
+        }))
+        {
+            return;
+        }
         for (key, directory) in [
             ("WGPU_GLES_PROGRAM_CACHE_DIR", "gl-programs-v1"),
             ("RC_RELOCATION_CACHE_DIR", "overlay-queries-v1"),

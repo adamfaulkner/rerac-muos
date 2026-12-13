@@ -1,4 +1,4 @@
-"""PortMaster entry point for the public RG40XX H package."""
+"""PortMaster entry point for the RG40XX H and RG35XX H package."""
 
 import ctypes
 import datetime
@@ -13,10 +13,10 @@ import subprocess
 import sys
 import time
 
-PORT = Path('/mnt/sdcard/ports/rerac_h700')
+PORT = Path(__file__).absolute().parent
 RUNTIME = PORT / 'bridge/runtime'
 if any(path.is_symlink() for root in (PORT, RUNTIME) for path in (root, *root.parents)):
-    raise SystemExit('ReRAC H700 install folders must be regular directories on SD2.')
+    raise SystemExit('ReRAC H700 install folders must be regular directories on the port card.')
 # Python is started with -I so neither the working directory nor user-installed
 # modules affect a process launched by the muOS foreground supervisor.
 sys.path[:0] = [str(PORT), str(RUNTIME)]
@@ -25,10 +25,10 @@ from disc_install import Cancelled, InstallError, install, installed, regular, u
 from install_screen import Screen
 
 
-def require_mount():
+def require_mount(card):
     rows = (line.split() for line in Path('/proc/mounts').read_text().splitlines())
-    if not any(row[1] == str(client.PUBLIC_CARD) and 'rw' in row[3].split(',') for row in rows):
-        raise InstallError('SD2 is missing or read-only. Reinsert your games card and restart muOS.')
+    if not any(row[1] == str(card) and 'rw' in row[3].split(',') for row in rows):
+        raise InstallError('The port card is missing or read-only. Reinsert it and restart muOS.')
 
 
 def file_hash(path):
@@ -50,8 +50,7 @@ def verify_runtime(config):
                    'The disc extractor is missing or damaged. Reinstall the ReRAC H700 ZIP.')
 
 
-def launch_game(data, config):
-    player = client.PUBLIC_PLAYER
+def launch_game(data, config, profile, player):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     root = player / 'sessions' / f'{stamp}-{os.getpid()}'
     root.mkdir(parents=True)
@@ -61,7 +60,7 @@ def launch_game(data, config):
     seatd = PORT / 'bridge/seatd.aarch64'
     request = {
         'schema': 1, 'kind': 'rerac-owned-presentation-request', 'public_port': True,
-        'root': str(root), 'platform_profile': client.MUOS_PROFILE, 'interactive': True,
+        'root': str(root), 'platform_profile': profile, 'interactive': True,
         'graphics': True, 'shell': 'desktop', 'allowed_frontends': ['rerac-launcher'],
         'arguments': ['--data-dir', str(data)], 'game': {'dataset': str(data), 'level': 0},
         'brightness': '2', 'executable': str(executable), 'seatd': str(seatd),
@@ -124,10 +123,19 @@ def open_owned(path, *, append=False):
 
 
 def run():
-    if sys.argv[1:] != ['rg40xx-h'] or Path('/opt/muos/config/system/version').read_text().strip() != '2601.0_JACARANDA':
-        raise InstallError('This package supports the RG40XX H with muOS 2601.0 Jacaranda.')
-    require_mount()
-    player = client.PUBLIC_PLAYER
+    version = Path('/opt/muos/config/system/version').read_text().strip()
+    profiles = {
+        ('rg40xx-h', '2601.0_JACARANDA'): client.MUOS_PROFILE,
+        ('rg35xx-h', '2606.0_ANDROMEDA'): client.MUOS_ANDROMEDA_PROFILE,
+    }
+    profile = profiles.get((sys.argv[1], version)) if len(sys.argv) == 2 else None
+    if profile is None:
+        raise InstallError('Use muOS 2601.0 Jacaranda on RG40XX H or 2606.0 Andromeda on RG35XX H.')
+    card = client.PUBLIC_CARDS[profile]
+    if PORT != card / 'ports/rerac_h700':
+        raise InstallError('Reinstall the port on the card selected for this handheld.')
+    require_mount(card)
+    player = card / 'rerac/player'
     for path in (player, player / 'memcard', player / 'cache', player / 'sessions'):
         if not unlinked(path):
             raise InstallError('The ReRAC player directory contains a symbolic link.')
@@ -139,13 +147,13 @@ def run():
             raise InstallError('ReRAC is already running or installing.') from None
         config = json.loads((PORT / 'installation.json').read_text())
         verify_runtime(config)
-        data = client.PUBLIC_DATA
+        data = player / client.PUBLIC_DATA
         if not installed(data):
             with open_owned(player / 'install.log') as log, Screen() as screen:
                 data = install(PORT / 'engine/rerac-extract', player.parent, data, screen, log)
-        require_mount()
-        if launch_game(data, config) != 0:
-            raise InstallError('ReRAC could not start. Check rerac/player/last-game.log on SD2.')
+        require_mount(card)
+        if launch_game(data, config, profile, player) != 0:
+            raise InstallError('ReRAC could not start. Check rerac/player/last-game.log on the port card.')
 
 
 def main():
